@@ -450,12 +450,12 @@ public class QueryDisambiguationService {
             String cleaned = sanitizeJson(raw);
 
             DisambiguationResult r = om.readValue(cleaned, DisambiguationResult.class);
-            if (r == null) {
+            if (r == null || r.getTargetObject() == null || r.getTargetObject().isBlank()) {
                 if (permit != null) {
-                    permit.completeSilentFailure("disambiguation", "null-result");
+                    permit.completeSilentFailure("disambiguation", r == null ? "null-result" : "missing-target");
                     permitCompleted = true;
                 }
-                log.warn("[Disambig] ObjectMapper produced null result, falling back. queryHash={} queryLength={}",
+                log.warn("[Disambig] Interpretation lacks a target, falling back. queryHash={} queryLength={}",
                         queryHash, queryLength);
                 return (seed != null) ? seed : fallback(query, history);
             }
@@ -909,13 +909,16 @@ public class QueryDisambiguationService {
                 try {
                     ChatModel apiModel = llmRouterAspect.apiAttempt(key, disambigApiTimeoutMs, disambigApiMaxTokens);
                     var res = apiModel == null ? null : apiModel.chat(List.of(UserMessage.from(prompt)));
-                    String out = res == null || res.aiMessage() == null || res.aiMessage().text() == null
+                    boolean incomplete = res != null && res.finishReason() != null
+                            && res.finishReason() != dev.langchain4j.model.output.FinishReason.STOP;
+                    String out = incomplete || res == null || res.aiMessage() == null || res.aiMessage().text() == null
                             ? "" : res.aiMessage().text();
                     try {
                         TraceStore.put("disambig.apiLane.used", true);
                         TraceStore.put("disambig.apiLane.route", SafeRedactor.traceLabelOrFallback(key, "api"));
                         TraceStore.put("disambig.apiLane.latencyMs", Math.max(0L, (System.nanoTime() - apiStarted) / 1_000_000L));
                         TraceStore.put("disambig.apiLane.blank", out.isBlank());
+                        if (incomplete) TraceStore.put("disambig.apiLane.skipReason", "incomplete_response");
                     } catch (RuntimeException traceFailure) {
                         traceSuppressed("apiLane.trace", traceFailure);
                     }

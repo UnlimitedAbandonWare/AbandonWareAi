@@ -562,6 +562,53 @@ test("a faster RAG-only draft cannot block the reopened conversation's execution
   }
 });
 
+test("switching conversations sends only the selected conversation's execution strategy", async () => {
+  const executionMode = {
+    value: "AUTO", dataset: {},
+    options: [{ value: "AUTO", defaultSelected: true }, { value: "SELF_ASK" }]
+  };
+  const sessions = {
+    42: { settings: { executionMode: "SELF_ASK", useRag: false }, messages: [] },
+    43: { settings: { useRag: true }, messages: [] }
+  };
+  const state = { currentSessionId: 41 };
+  const useRag = { checked: true, dataset: {} };
+  const sandbox = {
+    dom: { executionMode, useRag }, state, localControlOverrideActive: true,
+    sessionSelectionGeneration: 0, sessionListRefreshGeneration: 0,
+    restoredSessionHydrationGeneration: 0, restoredSessionHydrated: false,
+    strictBackendSessionId: Number, normalizeSessionIdValue: Number,
+    sessionSelectionBusy: () => false, sessionListRowMetadata: () => ({}),
+    chatTraceRequestUrl: url => url, withChatCorrelationHeaders: () => ({}),
+    apiCall: async url => ({ json: async () => sessions[url.split("/").at(-1)] }),
+    validateSessionDetail: (_id, detail) => detail,
+    rememberCurrentSessionId: id => { state.currentSessionId = id; },
+    turnTracesByTurnId: () => ({}), historyPanel: null
+  };
+  for (const name of [
+    "setSessionSelectionNotice", "clearActiveRunIdentity", "clearSessionModeDiagnostics",
+    "resetCurrentTurnPresentation", "restoreSessionModeBadge", "syncSelectedSessionRow",
+    "syncSessionSelectionCapability", "dispatchBrainStateSignal", "syncControlStatus",
+    "restoredSessionModel", "restoredSelectionMode", "markControlHydrationReady"
+  ]) sandbox[name] = () => {};
+  vm.createContext(sandbox);
+  for (const name of [
+    "selectSessionCandidate", "defaultSelectOption", "resetExecutionModeToDefault",
+    "applyRestoredSessionSettings", "restoredSessionSetting", "restoredSessionBoolean",
+    "modelSelectionPayload", "snapshotChatSubmission"
+  ]) {
+    const start = chatSource.indexOf("function " + name + "(");
+    const declaration = name === "selectSessionCandidate" ? start - "async ".length : start;
+    const end = chatSource.indexOf("\n}", start) + 2;
+    vm.runInContext(chatSource.slice(declaration, end), sandbox);
+  }
+  for (const [id, expected, rag] of [[42, "SELF_ASK", false], [43, "AUTO", true], [42, "SELF_ASK", false]]) {
+    assert.equal(await sandbox.selectSessionCandidate(id), true);
+    assert.equal(sandbox.snapshotChatSubmission("test message").executionMode, expected);
+    assert.equal(useRag.checked, rag);
+  }
+});
+
 test("an acknowledged fresh execution preference no longer masks a later personal reset", async () => {
   for (const source of ["FACTORY", "ADMIN_DB"]) {
     const h = bridgeHarness(homepage);

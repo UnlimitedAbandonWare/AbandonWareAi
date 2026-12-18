@@ -393,6 +393,7 @@ docs/reports/agent-reviews/**/binary/
 !/scripts/build_error_mitigator.py
 !/scripts/build_error_miner.py
 !/tools/build_error_secret_mask.py
+!/tools/build_error_miner_ci.py
 
 # Local temporary work trees and conditional Git receipts
 /UsersnninnAppDataLocalTemp*/

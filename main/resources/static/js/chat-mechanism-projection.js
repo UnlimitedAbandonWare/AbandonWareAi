@@ -196,35 +196,107 @@
     if (hasOwn(facts, 'rag.attribution.contributingLanes')) {
       const raw = facts['rag.attribution.contributingLanes'];
       const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? raw.split(',').map((s) => s.trim()) : []);
-      lanes = Object.freeze(list.filter((x) => CONTRIBUTING_LANES.has(x)));
+      lanes = Object.freeze([...new Set(list.filter((x) => CONTRIBUTING_LANES.has(x)))]);
     }
     return Object.freeze({ states: Object.freeze(states), contributingLanes: lanes });
   }
 
+  const SEARCH_PROVIDERS = Object.freeze({ naver: 'Naver', brave: 'Brave', serpapi: 'SerpApi', tavily: 'Tavily', exa: 'Exa' });
+  const SEARCH_RECEIPT_KINDS = new Set(['provider_wire', 'provider_filter', 'provider_cache',
+    'provider_adapter_attempt', 'provider_adapter', 'search_receipt']);
+  const SEARCH_COMPLETED = new Set(['OK', 'TRUE_ZERO', 'FILTER_ZERO']);
+
+  function isProviderSearchRow(row) {
+    return typeof row?.provider === 'string' && Object.hasOwn(SEARCH_PROVIDERS, row.provider)
+      && (!row.receiptKind || SEARCH_RECEIPT_KINDS.has(row.receiptKind));
+  }
+
   function normalizeSearchRow(row) {
     const provider = row?.provider;
-    if (!['brave', 'naver'].includes(provider)) return null;
-    const returned = observedCount(row.returnedCount);
-    const kept = observedCount(row.afterFilterCount);
-    const received = row.clientAttemptObserved === true && row.providerReceiptObserved === true;
-    let outcome = ['OK', 'TRUE_ZERO', 'FILTER_ZERO', 'FAIL_SOFT', 'SKIPPED', 'CACHE_HIT', 'UNKNOWN']
-      .includes(row.outcome) ? row.outcome : 'UNKNOWN';
-    if (['OK', 'TRUE_ZERO', 'FILTER_ZERO'].includes(outcome) && !received) outcome = 'UNKNOWN';
+    const returned = observedCount(row.returnedCount ?? row.rawSize);
+    let kept = observedCount(row.afterFilterCount);
+    const attempted = row.clientAttemptObserved === true;
+    const received = attempted && row.providerReceiptObserved === true && row.receiptBinding !== 'unknown';
+    const failure = row.failureReason ?? row.failureClass;
+    const http = observedCount(row.httpStatus, 599);
+    const raw = row.outcome ?? row.failureClass;
+    let outcome = SEARCH_COMPLETED.has(raw) || ['FAIL_SOFT', 'SKIPPED', 'CACHE_HIT'].includes(raw) ? raw : 'UNKNOWN';
+    if (raw === 'NONE') outcome = 'OK';
+    if (raw === 'EMPTY' && ['provider_empty', 'provider-empty', 'true_zero'].includes(failure)) outcome = 'TRUE_ZERO';
+    if (raw === 'EMPTY' && failure === 'after-filter-starvation') outcome = 'FILTER_ZERO';
+    if (row.cacheHit === true && !attempted && row.providerReceiptObserved !== true) outcome = 'CACHE_HIT';
+    if (outcome === 'OK' && returned === 0 && failure === 'true_zero') outcome = 'TRUE_ZERO';
+    if (outcome === 'OK' && returned > 0 && kept === 0) outcome = 'FILTER_ZERO';
+    if (outcome === 'TRUE_ZERO' && returned === 0 && kept === null) kept = 0;
+    if (SEARCH_COMPLETED.has(outcome) && (!received || http >= 400)) outcome = 'UNKNOWN';
     if (outcome === 'TRUE_ZERO' && returned !== 0) outcome = 'UNKNOWN';
     if (outcome === 'FILTER_ZERO' && !(returned > 0 && kept === 0)) outcome = 'UNKNOWN';
-    if (outcome === 'OK' && returned === 0) {
-      outcome = provider === 'brave' && row.failureReason === 'true_zero' && kept === 0 ? 'TRUE_ZERO' : 'UNKNOWN';
-    }
+    if (outcome === 'OK' && returned === 0) outcome = 'UNKNOWN';
     if (returned !== null && kept !== null && kept > returned) outcome = 'UNKNOWN';
-    if (outcome === 'SKIPPED' && row.clientAttemptObserved === true) outcome = 'UNKNOWN';
-    if (outcome === 'CACHE_HIT' && row.cacheHit !== true) outcome = 'UNKNOWN';
+    if (outcome === 'SKIPPED' && (attempted || row.providerReceiptObserved === true)) outcome = 'UNKNOWN';
+    if (outcome === 'CACHE_HIT' && (row.cacheHit !== true || (!attempted && row.providerReceiptObserved === true))) outcome = 'UNKNOWN';
+    const reason = row.receiptBinding === 'unknown' ? 'unverified'
+      : http === 429 || ['RATE_LIMIT', 'RATE_LIMIT_LOCAL'].includes(failure ?? raw) ? 'rate_limit'
+      : [401, 403].includes(http) || failure === 'AUTH_OR_CONFIG' ? 'authorization'
+      : ['TIMEOUT', 'TIMEOUT_OR_BUDGET'].includes(failure ?? raw) ? 'timeout'
+      : attempted && row.providerReceiptObserved === false ? 'no_receipt' : null;
+    if (reason && !['SKIPPED', 'CACHE_HIT'].includes(outcome) && !SEARCH_COMPLETED.has(outcome) && reason !== 'no_receipt') {
+      outcome = reason === 'unverified' ? 'UNKNOWN' : 'FAIL_SOFT';
+    }
     const evidenceLevel = outcome === 'CACHE_HIT' ? 'cache_observed'
-      : (received ? 'receipt_observed' : (row.clientAttemptObserved === true ? 'start_observed' : 'not_observed'));
+      : (received ? 'receipt_observed' : (attempted ? 'start_observed' : 'not_observed'));
     return Object.freeze({
-      provider, outcome, evidenceLevel, returnedCount: returned, keptCount: kept,
+      provider, outcome, reason, evidenceLevel, returnedCount: returned, keptCount: kept, httpStatus: http !== null && http >= 100 ? http : null,
+      cachedCount: outcome === 'CACHE_HIT' ? (observedCount(row.resultCount) ?? returned ?? kept) : null,
       attemptId: safeToken(row.providerAttemptId, /^hash:[a-f0-9]{12}$/),
       countScope: safeToken(row.countScope, /^[A-Za-z0-9_.:-]{1,64}$/)
     });
+  }
+
+  function projectSearchRows(list) {
+    const attempts = new Map();
+    const rows = [];
+    for (const raw of list.slice(0, 32).filter(isProviderSearchRow)) {
+      const row = normalizeSearchRow(raw);
+      const key = row.attemptId && row.provider + ':' + row.attemptId;
+      if (!key || !attempts.has(key)) {
+        if (key) attempts.set(key, rows.length);
+        rows.push(row);
+        continue;
+      }
+      const index = attempts.get(key);
+      const previous = rows[index];
+      if (previous.outcome === row.outcome && previous.evidenceLevel === row.evidenceLevel
+          && previous.reason === row.reason
+          && (previous.returnedCount === row.returnedCount || previous.returnedCount === null || row.returnedCount === null)
+          && (previous.keptCount === row.keptCount || previous.keptCount === null || row.keptCount === null)
+          && (previous.cachedCount === row.cachedCount || previous.cachedCount === null || row.cachedCount === null)) {
+        rows[index] = Object.freeze({ ...previous, returnedCount: previous.returnedCount ?? row.returnedCount,
+          keptCount: previous.keptCount ?? row.keptCount, cachedCount: previous.cachedCount ?? row.cachedCount });
+      } else {
+        rows[index] = Object.freeze({ ...previous, outcome: 'UNKNOWN', reason: 'conflict',
+          evidenceLevel: 'summary_only', returnedCount: null, keptCount: null, cachedCount: null });
+      }
+    }
+    return Object.freeze(rows);
+  }
+
+  function describeSearchRow(row, provisional = false) {
+    const failureLabels = { rate_limit: '요청 제한', authorization: '인증·설정 문제', timeout: '시간 초과',
+      conflict: '검색 기록 충돌', unverified: '검색 기록 연결 확인 불가' };
+    const labels = { OK: '검색 완료', TRUE_ZERO: '검색 결과 0건', FILTER_ZERO: '검색 필터 후 0건',
+      CACHE_HIT: '검색 캐시 사용', SKIPPED: '검색 미실행', FAIL_SOFT: '검색 오류', UNKNOWN: '검색 결과 확인 불가' };
+    const pending = provisional && row.outcome === 'UNKNOWN' && row.evidenceLevel === 'start_observed';
+    const label = failureLabels[row.reason] || (pending ? '검색 진행 중'
+      : row.reason === 'no_receipt' ? '검색 응답 미수신' : labels[row.outcome]);
+    const parts = [label];
+    if (row.outcome === 'CACHE_HIT' && row.cachedCount !== null) {
+      parts.push('캐시 결과 ' + formatObservedCount(row.cachedCount));
+    } else if (SEARCH_COMPLETED.has(row.outcome)) {
+      if (row.returnedCount !== null) parts.push('반환 ' + formatObservedCount(row.returnedCount));
+      if (row.keptCount !== null) parts.push('필터 후 ' + formatObservedCount(row.keptCount));
+    }
+    return { provider: SEARCH_PROVIDERS[row.provider], text: parts.join(' · ') };
   }
 
   function projectCodexWeb(prevCodex, facts) {
@@ -261,20 +333,21 @@
   function projectWebLane(prev, fields, requested) {
     const facts = fields?.executionTrace?.facts;
     const codex = projectCodexWeb(prev?.lanes?.web?.codex, facts);
-    const hasSearchPayload = hasOwn(fields, 'searchProviders') || hasOwn(fields?.executionTrace, 'searches');
-    const rawList = fields?.searchProviders ?? fields?.executionTrace?.searches;
-    const rows = hasSearchPayload
-      ? (Array.isArray(rawList) ? rawList.slice(0, 32).map(normalizeSearchRow).filter(Boolean) : [])
-      : (prev?.lanes?.web?.rows || []);
-    const attemptIds = new Set(rows.filter((r) => r.attemptId && r.outcome !== 'CACHE_HIT').map((r) => r.attemptId));
-    const isMultipleAttempts = attemptIds.size > 1 || rows.length > 1;
+    const prior = prev?.lanes?.web;
+    const finalRows = fields?.executionTrace?.searches;
+    const authoritative = Array.isArray(finalRows) || prior?.authoritative === true;
+    const rows = Array.isArray(finalRows) ? projectSearchRows(finalRows)
+      : !authoritative && Array.isArray(fields?.searchProviders) ? projectSearchRows(fields.searchProviders)
+      : (prior?.rows || []);
+    const isMultipleAttempts = rows.filter(row => !['SKIPPED', 'CACHE_HIT'].includes(row.outcome)).length > 1;
+    const completed = rows.find(row => SEARCH_COMPLETED.has(row.outcome));
     let outcome = 'NOT_OBSERVED';
     let evidenceLevel = 'not_observed';
     if (requested === false) {
       outcome = 'DISABLED_BY_REQUEST';
-    } else if (rows.some((r) => r.evidenceLevel === 'receipt_observed') || codex.searchObserved === true) {
+    } else if (completed || codex.searchObserved === true) {
       evidenceLevel = 'receipt_observed';
-      outcome = isMultipleAttempts ? 'MULTIPLE_ATTEMPTS' : (rows[0]?.outcome || 'OK');
+      outcome = isMultipleAttempts ? 'MULTIPLE_ATTEMPTS' : (completed?.outcome || 'OK');
     } else if (rows.some((r) => r.evidenceLevel === 'cache_observed') || codex.mode === 'cached') {
       evidenceLevel = 'cache_observed';
       outcome = 'CACHE_HIT';
@@ -286,7 +359,7 @@
       outcome = rows[0]?.outcome || 'NOT_OBSERVED';
     }
     return Object.freeze({
-      requested, outcome, evidenceLevel, isMultipleAttempts,
+      requested, outcome, evidenceLevel, isMultipleAttempts, authoritative,
       rows: Object.freeze(rows), codex
     });
   }
@@ -939,7 +1012,7 @@
   }
 
   return Object.freeze({
-    observedCount, formatObservedCount, buildMechanismProjection, projectBlockAssembly,
+    observedCount, formatObservedCount, buildMechanismProjection, projectBlockAssembly, isProviderSearchRow, describeSearchRow,
     BLOCK_ASSEMBLY_STATES: BLOCK_ASSEMBLY_STATE_LIST,
     LABELS: Object.freeze({ ROUTES, ROUTE_REASONS, PLAN_STATES, STAGE_NAMES, FUSION_METHODS, TIME_BUDGET_NOTICES })
   });

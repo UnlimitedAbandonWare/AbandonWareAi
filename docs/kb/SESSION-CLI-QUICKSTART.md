@@ -17,7 +17,7 @@
 CLI 역할 전달 예시:
 
 ```powershell
-C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd route --text-file <원문파일> --handoff-file <역할JSON> --scope-only --lane codex --access read-only
+C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd route --text-file "<source-file>" --handoff-file "<role-json>" --scope-only --lane codex --access read-only
 ```
 
 Devin은 `--lane devin`을 사용한다. 수정 역할은 `--access edit`와 명시적인
@@ -33,21 +33,30 @@ Devin은 `--lane devin`을 사용한다. 수정 역할은 `--access edit`와 명
   SHA-256(수정 전 값, 이미 쓴 파일은 마지막 검증 값), 실행한 검사·결과·근거
   위치, 다음 검사 한 가지를 남긴다. 원문 로그·프롬프트·비밀값은 빼고 해당 역할에
   필요한 요약만 전달한다. 변경 체크포인트는
-  `python -B scripts/codex_work_checkpoint.py status --run <체크포인트_경로>`로 조회한다.
+  `python -B scripts/codex_work_checkpoint.py status --run "<checkpoint-path>"`로 조회한다.
 - 재개 후 쓰기 직전에 정본 루트(다른 기기라면 실제 공유 대상 포함), `HEAD`,
   파일 해시를 다시 대조한다. `scripts/agent_scope_lease.py`의 `who`로 현재
-  소유권을 보고, lease가 필요한 쓰기는 `verify --task <작업ID>`로 해당 파일에
+  소유권을 보고, lease가 필요한 쓰기는 `verify --task "<task-id>"`로 해당 파일에
   대한 자신의 유효한 lease를 확인한다. 해시가 달라졌거나 소유자·범위·만료를
   확인할 수 없으면 그 파일 쓰기만 `HOLD`로 두고 근거와 재확인 조건을 적는다.
   독립 범위는 계속 진행하고 다른 작업의 lease는 보존한다.
 - 실행 quota에 걸리면 현재 레인 계획과 자원 한도를 확인하고 그 실행만 보류한다.
-  `python -B scripts/codex_lane_quota.py status --plan <레인계획>`으로 quota를
+  `python -B scripts/codex_lane_quota.py status --plan "<lane-plan>"`으로 quota를
   조회하며, 파일 소유권은 위 lease 검사로 별도 확인한다. 압축은 대화 문맥을
   줄이는 작업이다. `python -B scripts/codex_context_status.py status --latest --concise`는
   로컬 세션 지표를 보여 준다. 지표로 대상 요청의 진행 상태를 확정할 수 없으면
   `UNKNOWN`으로 기록한다. 요청 상태를 잃었으면 기존 요청·실행의 상태와
   결과 영수증, 체크포인트를 대조하고 중복 실행 여부와 남은 인수 항목을 확인한
   뒤 재개한다. 확인하지 못한 검증은 `NOT_RUN`으로 남긴다.
+
+### 계속성·모델 admission·lane 보호 명령 포인터 (2026-12-16)
+
+- 정확한 작업 상태는 `python -B scripts/work_journal.py status --task "<task-id>" --compact`로 조회한다. `show` action은 없으며 `status`가 정식 계약이다(`scripts/work_journal.py:1313-1325`, `scripts/work_journal.py:1340-1346`). `list --active`와 post-boot 표시는 최대 256행의 bounded projection이므로 전체 open journal 수로 인용하지 않는다. 2026-12-16 직접 inventory는 4,754개 중 380개 `in_progress`였다. close는 lease release와 별도의 opt-in 동작이며, dispatched run에서는 `close ... --no-status-doc`를 사용한다(`scripts/work_journal.py:1381-1382`, `scripts/work_journal.py:1440-1450`).
+- Devin 모델 live launch admission의 정본은 저장소 밖 `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py`다. launch 직전 예: `python -B C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py check --model swe-2-1-max --refresh --no-write-alert`; `--refresh`는 cache를 건너뛰고 live catalog/account를 probing한다. `--refresh` 없는 `check`는 유효 캐시가 있으면 cache 결과일 수 있으므로 cached check로 구분하고 live launch admission으로 인용하지 않는다. 창 상태만 필요하면 같은 파일의 `window` 하위 명령을 사용한다. CLI 계약은 `check|window|trace`이고 `check`는 불가 시 exit 78을 반환한다(`C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py:823-865`). 이 파일이나 캐시를 repo로 복사해 새 정본처럼 취급하지 않는다. catalog/account 불확실, 401/403/429, 유료·cloud·Ultrafast 차단은 재시도나 우회 없이 해당 lane만 보류한다.
+- compound 승인 문장의 기본 계약은 여전히 lane-wide `ask-compound`일 수 있다. `--lane-mode`는 opt-in 기능이므로 사용 전에 `python -B scripts/codex_question_classifier.py --help`에 플래그가 있는지, 또는 focused `scripts.test_codex_question_classifier` 통과 영수증이 있는지 확인한다. 지원이 확인되면 `questionUnits[]`/`autoUnits[]`/`blockedUnits[]`와 lane 단위 계속 정보를 사용해 독립 lane만 진행한다. 지원이 없거나 불확실하면 플래그를 발명하지 말고 질문을 수동으로 작은 lane으로 나눈다.
+- 활성 diff 보호: `scripts/codex_question_classifier.py`, `scripts/test_codex_question_classifier.py`, 공유 docs처럼 병렬 작업이 잦은 파일은 쓰기 전에 read-only `git diff -- "<path>"`와 현재 SHA-256/lease를 다시 확인한다. foreign hunk를 revert/checkout/reset으로 지우지 않으며, preimage가 바뀌었거나 소유권을 확인할 수 없으면 그 파일만 HOLD로 남기고 독립 파일은 계속한다.
+- read-only SOL review의 UAW 함정: `codex_sol_mcp.py`는 review brief를 `read-only`로 만들고 non-shared launch를 직렬화하지만(`C:/Users/nninn/grokbot-tools/codex-sol/codex_sol_mcp.py:130-139`, `:153-161`, `:183-201`), UAW gate의 non-Devin 검사는 scope-like 각 줄만 본다(`C:/Users/nninn/grokbot-tools/uaw-gate/uaw_gate_lib.ps1:143-147`, `:180-184`). 따라서 agent lane의 `SCOPE`/`OWNERSHIP`/허용 파일 줄에는 `UAW*.txt`를 넣지 않는다. 현재 gate에서 `SCOPE: UAW.txt READ-ONLY`는 줄이 `SCOPE`로 시작해 read-only regex에 맞지 않으므로 그대로 `uaw_txt_write`다. 인식되는 예외는 줄 시작의 `READ-ONLY: UAW.txt` 형태 또는 정확한 `(read-only otherwise)`뿐이다(`uaw_gate_lib.ps1:145,183`). 사람/오케스트레이터 소유 UAW 파일을 읽기 참조해야 하면 scope 선언이 아니라 본문 참조로 분리한다.
+- Orchestra inbox `status=new`는 전송 완료가 아니다. 수동 move/close와 exact parent-child receipt가 있어야 continuity로 인정하고, `orchestra_resume.py freeze/check`는 입력 지문을 확인할 뿐 recovery를 실행하지 않는다. 2026-12-16 관측에서 160개 inbox row가 `new`였으므로 inbox 존재만으로 인계 완료라고 쓰지 않는다.
 
 ### Codex 데스크톱과 Antigravity의 관리형 큐
 
@@ -156,13 +165,13 @@ python -B scripts/codex_session_friction.py --tool-summary --days 3 --max-files 
 - CLI 역할 전달·재검수: `C:/Users/nninn/grokbot-tools/auto-route/README.md`,
   `C:/Users/nninn/grokbot-tools/devin-sub/README.md`.
 - 수정 소유권: `scripts/agent_scope_lease.py`, `__patch_drop__/source_edit_session.ps1`.
-- 종료 검사: `scripts/rulecheck/run.py --files <변경파일> --enforce`.
+- 종료 검사: `scripts/rulecheck/run.py --files "<changed-files>" --enforce`.
 - 자동 계량: `.agents/skills/session-evidence-analysis/SKILL.md`.
 
 2026-11-13 확인 시 예전 라우팅 표와 RULECHECK 문서의 작업 트리 경로가 없었다.
 #### 규칙 또는 스킬 경로가 없을 때
 
-1. handoff에 지정된 경로를 `Test-Path -LiteralPath <경로>`로 확인한다.
+1. handoff에 지정된 경로를 `Test-Path -LiteralPath "<path>"`로 확인한다.
    같은 문서의 확인 기록은 경로와 파일 해시가 일치하는 다음 턴에 재사용한다.
 2. 작업 트리에 없는 저장소 문서가 현재 역할에서 열람 가능하면
    `git cat-file -e 'HEAD:<저장소 상대 경로>'`로 확인한다. 종료 코드가 0이면

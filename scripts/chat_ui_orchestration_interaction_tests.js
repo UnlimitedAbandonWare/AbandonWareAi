@@ -283,6 +283,29 @@ test('S03: live wait cube reflects observed SSE phases and skipped retrieval wit
   assert.equal(cube.dataset.activeLayer, 'bot');
 });
 
+test('search receipts agree in the closed summary and detail for all providers, live and restored', () => {
+  for (const restored of [false, true]) {
+    for (const provider of ['naver', 'brave', 'serpapi', 'tavily', 'exa']) {
+      const h = loadUiHarness();
+      const answer = h.node('article');
+      answer.className = 'message assistant';
+      answer.dataset.state = 'ready';
+      h.chatWindow.append(answer);
+      const row = { provider, outcome: 'OK', clientAttemptObserved: true, providerReceiptObserved: true,
+        returnedCount: 3, afterFilterCount: 2, providerAttemptId: 'hash:111111111111' };
+      h.traceUi.upsertSummary(answer, {
+        searchProviders: [], executionTrace: { facts: {}, searches: [row] },
+      }, { restored });
+      h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 0 } });
+      const panel = answer.nextElementSibling;
+      assert.match(panel.querySelector('summary').textContent, /웹 검색 완료 · 반환 3건 · 필터 후 2건/, provider);
+      assert.match(panel.textContent, /검색 처리/);
+      assert.match(panel.textContent, /반환 3건 · 필터 후 2건/);
+      assert.equal(Boolean(panel.open), false);
+    }
+  }
+});
+
 test('A06/A09: provenance placement, non-interactive summary flow, 7-node click, focus & isolation', () => {
   const h = loadUiHarness({ adminDiag: false });
   const a1 = h.node('article'); a1.className = 'message assistant'; a1.dataset.state = 'ready';

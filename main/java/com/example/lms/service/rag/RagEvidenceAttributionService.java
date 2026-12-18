@@ -66,11 +66,15 @@ public class RagEvidenceAttributionService {
     private static final Pattern COMPARISON_QUERY = Pattern.compile(
             "비교|대조|차이|및|말고|빼고|제외|비공식|\\b(?:and|versus|vs|compare|contrast|unofficial)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern MARKER_PATTERN = Pattern.compile("\\[([WVD])(\\d+)]");
-    private static final Pattern CODE_OR_ESCAPED_MARKER_SPAN = Pattern.compile(
-            "(?ms)^ {0,3}(`{3,}|~{3,})[^\\r\\n]*\\R[\\s\\S]*?^ {0,3}\\1[`~]*[ \\t]*(?=\\R|\\z)"
-            + "|(?is:<(pre|code)\\b[^>]*>.*?</\\2\\s*>)"
-            + "|(?<!`)(`+)(?!`)(?:(?!(?<!`)\\3(?!`))[^\\r\\n])+?(?<!`)\\3(?!`)"
-            + "|(?<!\\\\)(?:\\\\\\\\)*\\\\\\[[WVD]\\d+]");
+    private static final Pattern LINE_BREAK = Pattern.compile("\\R");
+    private static final Pattern LIST_ITEM_PREFIX = Pattern.compile(" {0,3}(?:[-+*]|[0-9]{1,9}[.)]) +");
+    private static final Pattern LIST_THEMATIC_BREAK = Pattern.compile(" {0,3}([-*])(?:[ \\t]*\\1){2,}[ \\t]*");
+    public static final String INLINE_DOLLAR_MATH = "(?<![\\\\$])\\$(?![\\s$])[^$\\r\\n]+?(?<![\\s$])\\$(?!\\$)";
+    private static final Pattern INLINE_LITERAL_SPAN = Pattern.compile(
+            "(?is:<(pre|code)\\b[^>]*>.*?</\\1\\s*>)"
+            + "|(?<!`)(`+)(?!`)(?:(?!(?<!`)\\2(?!`))[^\\r\\n])+?(?<!`)\\2(?!`)"
+            + "|(?<!\\\\)(?:\\\\\\\\)*\\\\\\[[WVD]\\d+]"
+            + "|" + INLINE_DOLLAR_MATH);
     private static final Pattern WEB_TITLE_HEADER = Pattern.compile(
             "^\\[WEB:[A-Z0-9_-]+\\|CRED:[A-Z0-9_-]+]\\s*", Pattern.CASE_INSENSITIVE);
     private static final Pattern URL_IN_TEXT = Pattern.compile("https?://[^\\s\\]\\)\"'<>]+", Pattern.CASE_INSENSITIVE);
@@ -636,13 +640,14 @@ public class RagEvidenceAttributionService {
             return answer;
         }
         String trimmed = answer.stripTrailing();
-        AppendixScan scan = scanAppendix(trimmed);
+        StringBuilder prose = new StringBuilder(trimmed.length());
+        AppendixScan scan = scanAppendix(trimmed, prose, null);
         if (scan.hasHeading()) {
             return answer;
         }
 
         Set<String> usedMarkers = new LinkedHashSet<>();
-        String proseOnly = CODE_OR_ESCAPED_MARKER_SPAN.matcher(trimmed).replaceAll(" ");
+        String proseOnly = INLINE_LITERAL_SPAN.matcher(prose).replaceAll(" ");
         Matcher matcher = MARKER_PATTERN.matcher(proseOnly);
         while (matcher.find()) {
             usedMarkers.add(matcher.group(1) + matcher.group(2));
@@ -752,43 +757,196 @@ public class RagEvidenceAttributionService {
     }
 
     public static boolean hasFinalEvidenceAppendixHeading(String answer) {
-        return answer != null && !answer.isBlank() && scanAppendix(answer).hasHeading();
+        return answer != null && !answer.isBlank() && scanAppendix(answer, null, null).hasHeading();
+    }
+
+    public record MarkdownCodeSpan(int start, int end) {}
+
+    /** Returns literal block ranges (code and display math) excluded from citation checks. */
+    public static List<MarkdownCodeSpan> markdownCodeSpans(String answer) {
+        List<MarkdownCodeSpan> spans = new ArrayList<>();
+        scanAppendix(answer, null, spans);
+        return List.copyOf(spans);
     }
 
     private record AppendixScan(boolean hasHeading, String openFence) {}
 
-    private static AppendixScan scanAppendix(String answer) {
-        boolean inFence = false;
-        char fenceMarker = 0;
-        int fenceLength = 0;
-        for (String line : answer.split("\\R", -1)) {
-            int spaces = leadingRun(line, ' ');
-            if (spaces >= 4 || line.startsWith("\t", spaces)) continue;
-            String trimmed = line.strip();
-            if (inFence) {
-                int closingLength = leadingRun(trimmed, fenceMarker);
-                if (closingLength >= fenceLength && trimmed.substring(closingLength).isBlank()) {
-                    inFence = false;
-                    fenceMarker = 0;
-                    fenceLength = 0;
+    private record MarkdownFence(int start, List<Integer> prefix, char marker, int length) {}
+
+    // A zero records a quote marker. Positive values record a list item's continuation indent.
+    private record MarkdownContainer(List<Integer> prefix, int contentStart) {}
+
+    private static AppendixScan scanAppendix(String answer, StringBuilder prose, List<MarkdownCodeSpan> spans) {
+        boolean hasHeading = false;
+        boolean previousBlank = true;
+        int listIndent = 0;
+        int nextDollarSearch = 0;
+        int nextBracketSearch = 0;
+        MarkdownFence fence = null;
+        Matcher breaks = LINE_BREAK.matcher(answer);
+        for (int start = 0, end; start < answer.length(); start = end) {
+            boolean hasBreak = breaks.find();
+            int contentEnd = hasBreak ? breaks.start() : answer.length();
+            end = hasBreak ? breaks.end() : answer.length();
+            String line = answer.substring(start, contentEnd);
+            if (fence != null) {
+                int continuation = markdownContinuationStart(line, fence.prefix());
+                if (continuation >= 0) {
+                    String content = line.substring(continuation);
+                    String trimmed = content.strip();
+                    int closingLength = leadingRun(trimmed, fence.marker());
+                    if (!isMarkdownIndentedCode(content) && closingLength >= fence.length()
+                            && trimmed.substring(closingLength).isBlank()) {
+                        addCodeSpan(spans, fence.start(), end);
+                        fence = null;
+                    }
+                    continue;
                 }
+                if (line.isBlank() && !fence.prefix().contains(0)) continue;
+                addCodeSpan(spans, fence.start(), start);
+                fence = null;
+            }
+            MarkdownContainer container = markdownContainer(line);
+            boolean blank = line.isBlank();
+            if (!blank) {
+                int indent = leadingRun(line, ' ');
+                if (indent < listIndent) listIndent = 0;
+                if (listIndent > 0 && container.prefix().isEmpty()) {
+                    container = new MarkdownContainer(List.of(listIndent), listIndent);
+                } else if (previousBlank && listIndent == 0
+                        && container.prefix().size() == 1 && container.prefix().get(0) > 0
+                        && !LIST_THEMATIC_BREAK.matcher(line).matches()) {
+                    listIndent = container.prefix().get(0);
+                }
+            }
+            previousBlank = blank;
+            String content = line.substring(container.contentStart());
+            if (isMarkdownIndentedCode(content)) {
+                addCodeSpan(spans, start, end);
                 continue;
             }
-
+            String trimmed = content.strip();
             int backtickLength = leadingRun(trimmed, '`');
             int tildeLength = leadingRun(trimmed, '~');
             if (backtickLength >= 3 || tildeLength >= 3) {
-                inFence = true;
-                fenceMarker = backtickLength >= 3 ? '`' : '~';
-                fenceLength = Math.max(backtickLength, tildeLength);
+                fence = new MarkdownFence(start, container.prefix(), backtickLength >= 3 ? '`' : '~',
+                        Math.max(backtickLength, tildeLength));
                 continue;
             }
 
-            if (FINAL_EVIDENCE_HEADING.matcher(trimmed).matches()) {
-                return new AppendixScan(true, "");
+            String closer = container.prefix().isEmpty() ? displayMathCloser(line) : null;
+            if (closer != null && start >= ("$$".equals(closer) ? nextDollarSearch : nextBracketSearch)) {
+                DisplayMathSearch math = pairedDisplayMathEnd(answer, start, closer);
+                if (math.end() >= 0) {
+                    end = math.end();
+                    addCodeSpan(spans, start, end);
+                    breaks.region(end, answer.length());
+                    continue;
+                }
+                if ("$$".equals(closer)) nextDollarSearch = math.nextSearch();
+                else nextBracketSearch = math.nextSearch();
+            }
+            if (container.prefix().isEmpty() && FINAL_EVIDENCE_HEADING.matcher(trimmed).matches()) {
+                if (spans == null) return new AppendixScan(true, "");
+                hasHeading = true;
+            }
+            if (prose != null) prose.append(line).append('\n');
+        }
+        if (fence == null) return new AppendixScan(hasHeading, "");
+        addCodeSpan(spans, fence.start(), answer.length());
+        String openFence = fence.prefix().isEmpty() ? String.valueOf(fence.marker()).repeat(fence.length()) : "";
+        return new AppendixScan(hasHeading, openFence);
+    }
+
+    private record DisplayMathSearch(int end, int nextSearch) {}
+
+    private static String displayMathCloser(String line) {
+        if (line.startsWith("$$")) return "$$";
+        if (line.startsWith("\\[")
+                && !(line.startsWith("\\[W") && MARKER_PATTERN.matcher(line).region(1, line.length()).lookingAt())) {
+            return "\\]";
+        }
+        return null;
+    }
+
+    private static DisplayMathSearch pairedDisplayMathEnd(String answer, int from, String closer) {
+        Matcher breaks = LINE_BREAK.matcher(answer).region(from, answer.length());
+        for (int start = from, end; start < answer.length(); start = end) {
+            boolean hasBreak = breaks.find();
+            int contentEnd = hasBreak ? breaks.start() : answer.length();
+            end = hasBreak ? breaks.end() : answer.length();
+            if (start != from) {
+                String line = answer.substring(start, contentEnd);
+                String content = line.stripLeading();
+                if (!isMarkdownIndentedCode(line)
+                        && (leadingRun(content, '`') >= 3 || leadingRun(content, '~') >= 3)) {
+                    // A closer inside an independent fenced block belongs to the code.
+                    return new DisplayMathSearch(-1, start);
+                }
+            }
+            int closeStart = contentEnd;
+            while (closeStart > start && (answer.charAt(closeStart - 1) == ' '
+                    || answer.charAt(closeStart - 1) == '\t')) closeStart--;
+            closeStart -= closer.length();
+            if (closeStart >= start && closeStart > from + 2 && answer.startsWith(closer, closeStart)) {
+                return new DisplayMathSearch(end, end);
             }
         }
-        return new AppendixScan(false, inFence ? String.valueOf(fenceMarker).repeat(fenceLength) : "");
+        return new DisplayMathSearch(-1, answer.length());
+    }
+
+    private static void addCodeSpan(List<MarkdownCodeSpan> spans, int start, int end) {
+        if (spans != null) spans.add(new MarkdownCodeSpan(start, end));
+    }
+
+    private static MarkdownContainer markdownContainer(String line) {
+        List<Integer> prefix = new ArrayList<>();
+        int start = 0;
+        while (start < line.length()) {
+            int quote = markdownAfterQuote(line, start);
+            if (quote >= 0) {
+                prefix.add(0);
+                start = quote;
+                continue;
+            }
+            Matcher item = LIST_ITEM_PREFIX.matcher(line).region(start, line.length());
+            if (!item.lookingAt()) break;
+            int padding = 0;
+            for (int i = item.end() - 1; line.charAt(i) == ' '; i--) padding++;
+            int contentStart = padding <= 4 ? item.end() : item.end() - padding + 1;
+            prefix.add(contentStart - start);
+            start = contentStart;
+        }
+        return new MarkdownContainer(prefix, start);
+    }
+
+    private static int markdownContinuationStart(String line, List<Integer> prefix) {
+        int start = 0;
+        for (int part : prefix) {
+            if (part == 0) {
+                start = markdownAfterQuote(line, start);
+                if (start < 0) return -1;
+            } else {
+                int end = start + part;
+                while (start < end && start < line.length() && line.charAt(start) == ' ') start++;
+                if (start != end) return -1;
+            }
+        }
+        return start;
+    }
+
+    private static int markdownAfterQuote(String line, int start) {
+        int marker = start;
+        while (marker < line.length() && marker - start < 3 && line.charAt(marker) == ' ') marker++;
+        if (marker == line.length() || line.charAt(marker) != '>') return -1;
+        int content = marker + 1;
+        if (content < line.length() && (line.charAt(content) == ' ' || line.charAt(content) == '\t')) content++;
+        return content;
+    }
+
+    private static boolean isMarkdownIndentedCode(String line) {
+        int spaces = leadingRun(line, ' ');
+        return spaces >= 4 || line.startsWith("\t", spaces);
     }
 
     private static int leadingRun(String value, char marker) {

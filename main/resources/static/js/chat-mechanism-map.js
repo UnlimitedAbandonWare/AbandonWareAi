@@ -64,8 +64,10 @@
 
   function setData(node, key, value) {
     const text = String(value);
+    const attribute = 'data-' + dataKeyName(key);
+    if (node.getAttribute?.(attribute) === text) return;
     if (node.dataset) node.dataset[key] = text;
-    node.setAttribute?.('data-' + dataKeyName(key), text);
+    else node.setAttribute?.(attribute, text);
   }
 
   function buildCubeSvg(doc, cls, size) {
@@ -1031,10 +1033,13 @@
     bindMotionLifecycle(svg, doc, model);
     const mode = motionPlaybackMode(doc, svg);
     setAssemblyAttributes(svg, model, mode);
-    if (parts.prism) parts.prism.setAttribute('opacity', model.compressed ? '0.42' : '0.1');
+    const prismOpacity = model.compressed ? '0.42' : '0.1';
+    if (parts.prism && parts.prism.getAttribute('opacity') !== prismOpacity) {
+      parts.prism.setAttribute('opacity', prismOpacity);
+    }
     if (svg.__awxAssemblySignature === model.signature) {
       const rows = motionSetFor(svg);
-      const missingMotion = mode !== 'cancel' && (!rows || rows.size === 0) && model.blocks.some((block) => block.motionMode !== 'none');
+      const missingMotion = mode !== 'cancel' && (!rows || rows.size === 0) && typeof parts.blocksRoot.firstElementChild?.animate === 'function' && model.blocks.some((block) => block.motionMode !== 'none');
       if (!missingMotion) {
         syncMotionPlayback(svg, doc);
         return svg;
@@ -1177,6 +1182,31 @@
     return { state: 'unobserved', node: '미관측', insp: '실행 여부 미관측' };
   }
 
+  function summarizeWeb(proj) {
+    const web = proj?.lanes?.web;
+    if (web?.outcome === 'DISABLED_BY_REQUEST') return { state: 'skipped', text: '웹 검색 꺼짐' };
+    const describe = window.AwxChatMechanismProjection?.describeSearchRow;
+    if (describe && web?.rows?.length) {
+      const labels = web.rows.map(row => {
+        const { provider, text } = describe(row, !web.authoritative);
+        return web.rows.length === 1 ? '웹 ' + text : `${provider} · ${text}`;
+      });
+      if (web.codex?.searchObserved === true) labels.push('Codex 웹 검색 관측');
+      const state = web.rows.some(row => row.reason === 'conflict' || row.outcome === 'FAIL_SOFT') ? 'attention'
+        : ['receipt_observed', 'cache_observed'].includes(web.evidenceLevel) ? 'observed'
+        : web.rows.every(row => row.outcome === 'SKIPPED') ? 'skipped' : 'unobserved';
+      return { state, text: labels.join('\n') };
+    }
+    if (web?.codex?.searchObserved === true) return { state: 'observed', text: 'Codex 웹 검색 관측' };
+    if (web?.evidenceLevel === 'cache_observed') return { state: 'observed', text: '웹 검색 캐시 사용' };
+    const states = [proj?.subsystems?.states?.legacyWebState, proj?.subsystems?.states?.codexWebState, web?.codex?.reason];
+    if (states.includes('PROVIDER_BUSY')) return { state: 'unobserved', text: '웹 공급자 처리 중' };
+    if (states.includes('BUDGET_EXHAUSTED')) return { state: 'attention', text: '웹 요청 예산 소진' };
+    if (web?.codex?.mode === 'indexed') return { state: 'unobserved', text: '웹 인덱스 · 검색 미관측' };
+    if (web?.codex?.invoked === true) return { state: 'unobserved', text: 'Codex 검색 결과 확인 불가' };
+    return { state: 'unobserved', text: '웹 검색 미관측' };
+  }
+
   function summarizeNode(id, proj, legacy) {
     if (legacy) return { state: 'unobserved', text: '세부 정보 미관측' };
     if (!proj) return { state: 'unobserved', text: '미관측' };
@@ -1184,17 +1214,7 @@
       const r = proj.route;
       return r ? { state: 'observed', text: r.label } : { state: 'unobserved', text: '미관측' };
     }
-    if (id === 'web') {
-      const w = proj.lanes?.web;
-      if (w?.outcome === 'DISABLED_BY_REQUEST') return { state: 'skipped', text: '요청 꺼짐' };
-      if (w?.evidenceLevel === 'receipt_observed') return { state: 'observed', text: '검색 관측' };
-      if (w?.evidenceLevel === 'cache_observed') return { state: 'observed', text: '캐시 사용' };
-      const webStates = [proj.subsystems?.states?.legacyWebState, proj.subsystems?.states?.codexWebState, w?.codex?.reason];
-      if (webStates.includes('PROVIDER_BUSY')) return { state: 'unobserved', text: '공급자 처리 중' };
-      if (webStates.includes('BUDGET_EXHAUSTED')) return { state: 'attention', text: '요청 예산 소진' };
-      if (w?.codex?.mode === 'indexed' && w?.codex?.searchObserved !== true) return { state: 'unobserved', text: '인덱스 · 검색 미관측' };
-      return { state: 'unobserved', text: '미관측' };
-    }
+    if (id === 'web') return summarizeWeb(proj);
     if (id === 'vector') {
       const v = proj.lanes?.vector;
       if (v?.outcome === 'DISABLED_BY_REQUEST') return { state: 'skipped', text: '요청 꺼짐' };
@@ -1233,6 +1253,7 @@
   function appendSummaryPill(doc, flow, label, value, state) {
     const pill = el(doc, 'span', 'chat-mechanism-flow-pill');
     if (state) pill.dataset.state = state;
+    if (label === '웹·벡터') pill.dataset.searchSummary = '';
     pill.append(el(doc, 'strong', null, label), el(doc, 'span', null, value));
     flow.append(pill);
   }
@@ -1246,9 +1267,13 @@
       flow.dataset.chatMechanismFlow = '';
       heading.append(flow);
     }
+    const web = summarizeWeb(proj);
+    const vector = summarizeNode('vector', proj, false);
+    const retrievalState = web.state === 'attention' || vector.state === 'attention' ? 'attention'
+      : web.state === 'observed' || vector.state === 'observed' ? 'observed' : web.state;
     const items = legacy ? [['저장된 응답', { text: '실행 세부 정보 미관측' }]] : [
       ['경로', summarizeNode('plan', proj, false)],
-      ['웹·벡터', { state: summarizeNode('web', proj, false).state === 'observed' || summarizeNode('vector', proj, false).state === 'observed' ? 'observed' : 'unobserved', text: `${summarizeNode('web', proj, false).text} / ${summarizeNode('vector', proj, false).text}` }],
+      ['웹·벡터', { state: retrievalState, text: `${web.text}\n벡터 ${vector.text}` }],
       ['융합', summarizeNode('fusion', proj, false)],
       ['모델', summarizeNode('answer', proj, false)],
       ['출처', summarizeNode('sources', proj, false)]
@@ -1306,7 +1331,7 @@
       for (const s of (proj.planStages || []).slice(0, 6)) addRow(s.stageLabel, s.statusLabel);
     } else if (id === 'web') {
       const w = proj.lanes?.web;
-      addRow('웹 경로', w?.outcome === 'DISABLED_BY_REQUEST' ? '사용자 요청 꺼짐' : w?.evidenceLevel === 'receipt_observed' ? '실시간 검색 관측' : '실시간 검색 미관측');
+      addRow('웹 경로', summarizeWeb(proj).text);
       if (w?.codex?.mode) addRow('Codex 모드', w.codex.mode === 'indexed' && !w.codex.searchObserved ? '인덱스 모드 · 실시간 검색 미관측' : w.codex.mode);
       const deliveryState = w?.codex?.deliveryState;
       const deliveryLabels = { PROMOTED_WITHHELD_AT_RELEASE: '공개 보류 · 답변 미전달',

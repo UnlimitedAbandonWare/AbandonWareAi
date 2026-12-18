@@ -251,7 +251,11 @@ public class WebSearchRetriever implements ContentRetriever {
 
         if (preprocessor != null) {
             try {
-                normalized = preprocessor.enrich(normalized, meta);
+                String enriched = preprocessor.enrich(normalized, meta);
+                if (enriched == null || enriched.isBlank()
+                        || com.example.lms.search.SearchQueryConstraints.preserves(requestedIdentityQuery, enriched)) {
+                    normalized = enriched;
+                }
             } catch (Exception e) {
                 log.debug("[AWX][rag][web] preprocessor failed failureReason={} errorType={} queryHash12={} queryLength={}", "web-preprocessor-error", SafeRedactor.traceLabelOrFallback(e.getClass().getSimpleName(), "unknown"), SafeRedactor.hash12(normalized), normalized == null ? 0 : normalized.length());
             }
@@ -868,6 +872,11 @@ public class WebSearchRetriever implements ContentRetriever {
     }
 
     public Content fetchUserSelectedDocument(java.net.URI source, long remainingMs, Map<String, Object> metadata) {
+        return fetchUserSelectedDocument(source, remainingMs, metadata, null);
+    }
+
+    public Content fetchUserSelectedDocument(java.net.URI source, long remainingMs, Map<String, Object> metadata,
+            String question) {
         if (pageScraper == null || privacySearchBlocked() || hasPinnedDocumentFetchScope(metadata)) return null;
         var guard = GuardContextHolder.get();
         if (comparisonSourceProfiles != null
@@ -883,16 +892,30 @@ public class WebSearchRetriever implements ContentRetriever {
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
         if (Thread.currentThread().isInterrupted()
                 || TraceStore.putIfAbsent("web.origin.started", true) != null) return null;
-        var page = pageScraper.fetchRequestedPage(source, (int) Math.min(remainingMs, 2_500L));
+        int timeout = (int) Math.min(remainingMs, 2_500L);
+        String member = com.example.lms.service.rag.extract.RequestedSourceUrl.requestedMember(source, question);
+        var page = member == null ? pageScraper.fetchRequestedPage(source, timeout)
+                : pageScraper.fetchRequestedPage(source, timeout, member);
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
         TraceStore.put("web.origin.fetchAttempts", page.attempts());
         TraceStore.put("web.origin.fetchOutcome", page.outcome());
         if (page.passage() == null) return null;
         TraceStore.putInternal("web.origin.boundLocator", com.example.lms.util.HashUtil.sha256(page.locator()));
-        return toWebContent(page.passage(), page.locator(), "requested_document", page.title());
+        // Select a contiguous origin range before the shared prompt/verifier excerpt limit.
+        String passage = page.passage();
+        if (question != null && passage.length() > 1_200) {
+            String terms = REQUEST_DOCUMENT_URL.matcher(question).replaceAll(" ")
+                    .replaceAll("(?<=[a-zA-Z0-9])(?=[가-힣])", " ");
+            String selected = selectRequestedDocumentPassage(terms, passage, 1_200);
+            if (!selected.isBlank()) passage = selected;
+        }
+        return toWebContent(passage, page.locator(), "requested_document", page.title());
     }
 
-    /** Read one already indexed publisher document without another search provider call. */
+    private static final Pattern NEWS_PUBLICATION_REQUEST = Pattern.compile(
+            "(?iu)뉴스|신문\\s*기사|기사\\s*(?:발행|게시)|\\b(?:news|headlines?|article publication)\\b");
+
+    /** Read already indexed publisher documents without another search provider call. */
     public List<Content> hydratePublisherPassage(String question, List<Content> results, long remainingWebMs,
             Map<String, Object> metadata) {
         var guard = GuardContextHolder.get();
@@ -900,6 +923,10 @@ public class WebSearchRetriever implements ContentRetriever {
                 || hasPinnedDocumentFetchScope(metadata) || hasTerminalProviderReceipt()
                 || (guard != null && (guard.isSensitiveTopic() || guard.isHighRiskQuery()))
                 || com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question) != null) return results;
+        if (NEWS_PUBLICATION_REQUEST.matcher(question).find()
+                && com.example.lms.gptsearch.decision.SearchDecisionService.hasRecencyIntent(question)) {
+            return bindNewsPublicationTimes(results, remainingWebMs, metadata);
+        }
         long timeout = Math.min(remainingWebMs, TimeBudgetContext.capOptionalWaitMillis(1_600L, 4_000L));
         if (timeout < 500L) return results;
 
@@ -939,6 +966,41 @@ public class WebSearchRetriever implements ContentRetriever {
             return java.util.Collections.unmodifiableList(enriched);
         }
         return results;
+    }
+
+    private List<Content> bindNewsPublicationTimes(List<Content> results, long remainingWebMs,
+            Map<String, Object> metadata) {
+        long limit = Math.min(remainingWebMs, TimeBudgetContext.capOptionalWaitMillis(2_500L, 4_000L));
+        if (limit < 1_000L || TraceStore.putIfAbsent("web.origin.newsDateAttempted", true) != null) return results;
+        var budget = new TimeBudget(limit);
+        var visited = new java.util.HashSet<String>();
+        var enriched = new java.util.ArrayList<>(results);
+        var guard = GuardContextHolder.get();
+        for (int i = 0; i < Math.min(3, results.size()); i++) {
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            long remaining = TimeBudgetContext.capOptionalWaitMillis(budget.remainingMillis(), 4_000L);
+            if (remaining < 1_000L || Thread.currentThread().isInterrupted()) break;
+            Content hit = results.get(i);
+            if (hit == null || hit.textSegment() == null) continue;
+            var hitMetadata = hit.textSegment().metadata();
+            String url = RagEvidenceAttributionService.publicContentSourceUrl(hit);
+            if (url == null || !url.startsWith("https://") || hitMetadata.getString("publishedAt") != null
+                    || java.util.stream.Stream.of("codexAdopted", "openaiAdopted", "sameUrlConflict", "corroborated")
+                            .anyMatch(key -> "true".equals(hitMetadata.getString(key)))
+                    || !documentMatchesProfile(url, guard == null ? null : guard.getDomainProfile())
+                    || !documentMatchesProfile(url, metadata == null ? null : metadata.get("domainProfile"))
+                    || !visited.add(url)) continue;
+
+            var page = pageScraper.fetchEvidencePage(url, (int) remaining, false);
+            com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
+            if (page == null || page.publishedAt() == null) continue;
+            var datedMetadata = new java.util.LinkedHashMap<>(hitMetadata.toMap());
+            datedMetadata.put("publishedAt", page.publishedAt());
+            var dated = TextSegment.from("Article publication time (publisher): " + page.publishedAt() + "\n"
+                    + hit.textSegment().text(), Metadata.from(datedMetadata));
+            enriched.set(i, Content.from(dated, hit.metadata()));
+        }
+        return java.util.Collections.unmodifiableList(enriched);
     }
 
     public Content fetchRequestedOfficialDocument(String query, long remainingWebMs, Map<String, Object> metadata) {
@@ -999,7 +1061,10 @@ public class WebSearchRetriever implements ContentRetriever {
     private static final Pattern DOCUMENT_CURRENCY_AMOUNT = Pattern.compile("\\p{Sc}\\h*\\d[\\d.,]*");
 
     private static String selectRequestedDocumentPassage(String question, String body, int windowChars) {
-        var terms = java.util.Arrays.stream(queryTerms(question)).filter(term -> term.length() >= 3)
+        // Preserve qualified identifiers so a common class name cannot outscore its method.
+        var terms = Pattern.compile("[\\p{L}\\p{N}]+(?:\\.[\\p{L}\\p{N}]+)*")
+                .matcher(question.toLowerCase(java.util.Locale.ROOT)).results()
+                .map(java.util.regex.MatchResult::group).filter(term -> term.length() >= 3)
                 .distinct().map(Pattern::quote).toList();
         if (terms.size() < 2) return "";
         // Rank contiguous original text by whole query words. Prefix matches can choose a passage
@@ -1010,6 +1075,7 @@ public class WebSearchRetriever implements ContentRetriever {
         var cursor = anchors.matcher(body);
         long bestScore = 1L;
         long bestRates = 0L;
+        boolean qualifiedAnchor = false;
         String best = "";
         while (cursor.find()) {
             int start = Math.max(0, cursor.start() - 96);
@@ -1028,7 +1094,10 @@ public class WebSearchRetriever implements ContentRetriever {
             if (score < 2L) continue;
             long rates = comparesCosts ? DOCUMENT_CURRENCY_AMOUNT.matcher(window).results()
                     .map(java.util.regex.MatchResult::group).distinct().limit(2).count() : 0L;
-            if (rates > bestRates || (rates == bestRates && score > bestScore)) {
+            boolean qualified = cursor.group().contains(".");
+            if (rates > bestRates || (rates == bestRates && (score > bestScore
+                    || (score == bestScore && qualified && !qualifiedAnchor)))) {
+                qualifiedAnchor = qualified;
                 bestRates = rates;
                 best = window;
                 bestScore = score;

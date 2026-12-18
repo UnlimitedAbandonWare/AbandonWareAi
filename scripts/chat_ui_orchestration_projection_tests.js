@@ -329,6 +329,34 @@ test('S05: rejects free-form untrusted reason and countScope strings via token a
   assert.equal(proj.lanes.web.rows[0].countScope, null);
 });
 
+test('web receipts replace provisional rows and deduplicate only the same provider attempt', () => {
+  const { projectionApi } = loadTraceHarness();
+  const build = (prev, fields) => projectionApi.buildMechanismProjection(prev, {}, fields);
+  const row = { provider: 'exa', outcome: 'OK', clientAttemptObserved: true, providerReceiptObserved: true,
+    returnedCount: 3, afterFilterCount: 2, providerAttemptId: 'hash:111111111111' };
+  const provisional = build(null, { searchProviders: [{ ...row, returnedCount: 6 }] });
+  const final = build(provisional, { searchProviders: [], executionTrace: { searches: [row, row] } });
+  assert.equal(final.lanes.web.rows.length, 1);
+  assert.equal(final.lanes.web.rows[0].returnedCount, 3);
+  assert.equal(build(final, { searchProviders: [{ ...row, returnedCount: 9 }] }).lanes.web.rows[0].returnedCount, 3);
+  assert.equal(build(null, { searchProviders: [row], executionTrace: { searches: [] } }).lanes.web.rows.length, 0);
+  const conflict = build(null, { executionTrace: { searches: [row, { ...row, providerReceiptObserved: false }] } });
+  assert.equal(conflict.lanes.web.rows[0].outcome, 'UNKNOWN');
+  const multiple = build(null, { executionTrace: { searches: [row, { ...row, provider: 'tavily' }] } });
+  assert.equal(multiple.lanes.web.rows.length, 2);
+  assert.equal(multiple.lanes.web.isMultipleAttempts, true);
+  for (const candidate of [
+    { ...row, outcome: 'TRUE_ZERO', returnedCount: 0, afterFilterCount: 0 },
+    { ...row, outcome: 'FILTER_ZERO', afterFilterCount: 0 },
+    { ...row, outcome: 'CACHE_HIT', cacheHit: true, clientAttemptObserved: false, providerReceiptObserved: false },
+    { ...row, outcome: 'SKIPPED', clientAttemptObserved: false, providerReceiptObserved: false },
+    { ...row, outcome: 'FAIL_SOFT', failureReason: 'RATE_LIMIT', httpStatus: 429 },
+    { ...row, outcome: 'FAIL_SOFT', failureReason: 'TIMEOUT_OR_BUDGET', providerReceiptObserved: false }
+  ]) {
+    assert.equal(build(null, { searchProviders: [candidate] }).lanes.web.rows[0].outcome, candidate.outcome);
+  }
+});
+
 test('web assembly preserves observed execution when a different lane is skipped', () => {
   const { buildMechanismProjection } = require(PROJECTION_PATH);
   const brave = { provider: 'brave', outcome: 'OK', returnedCount: 4, afterFilterCount: 4,

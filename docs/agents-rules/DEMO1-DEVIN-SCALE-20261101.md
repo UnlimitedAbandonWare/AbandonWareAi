@@ -1,4 +1,4 @@
-> **[HISTORICAL / ARCHIVE — DEPRECATE_ARCHIVE]** 2026-11-01 당시 한도 인시던트 대응 기록. 고정 cap 20/12/4 규칙은 폐기됨 → 현행 정본: `data/agent-handoff/LIVE_STATE.md` (maxConcurrent=999, `swe-2-1-max`) & `docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md`.
+> **[HISTORICAL / ARCHIVE — DEPRECATE_ARCHIVE]** 2026-11-01 당시 한도 인시던트 대응 기록. 고정 cap 20/12/4 규칙은 폐기됨. 999는 2026-11-16/18 당시 기록이며 현행 정본은 `data/agent-handoff/LIVE_STATE.md`의 `maxConcurrent=20`, `hardCapAbsolute=20`, `standingTargetDevin=20` (`swe-2-1-max`) & `docs/agents-rules/DEMO1-ROLE-DEVIN-API-LOCAL-HARNESS-SOL61.md`.
 
 # DEMO1-DEVIN-SCALE-20261101 (devinopt-1101, 2026-11-01 12:40 KST)
 - 사용자 하드캡: 모든 Devin 런처 합산 20 (thinkboost/demoreview/assist 모두 devin_dispatch.ps1 경유 → 같은 cap). 코드 clamp 1..20.

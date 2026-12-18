@@ -1,4 +1,6 @@
 # [SSOT] 고성능 API 우선순위 구성 및 즉시 참조 가이드
+> **[HISTORICAL/SUPERSEDED — Groq API RETIRED, SOL 6.1 superseded by SOL 6.2]** 2026-12-16 기준 이 문서는 과거 라우팅 후보와 당시 비용/성능 조사 기록입니다. Groq 활성화, `GROQ_API_KEY` 등록, `api3`/`provider: groq` 운영 적용 또는 폴백 복구에 사용하지 마세요. 현재 표준 역할 모델은 SOL 6.2 (`gpt-6.2-sol`)이며 현재 API 라우팅 정책을 우선합니다.
+
 **문서 식별자:** `docs/kb/HIGH_PERFORMANCE_API_PRIORITY_GUIDE.md`  
 **적용 대상:** demo-1 전체 API 게이트웨이, RAG 파이프라인, 에이전트 오케스트레이션 (Devin / Codex / agy / GrokBot)  
 **최종 갱신일:** 2026-11-16 (KST)  

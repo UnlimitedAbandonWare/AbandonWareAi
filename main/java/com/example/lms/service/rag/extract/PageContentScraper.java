@@ -15,6 +15,9 @@ import com.abandonware.ai.addons.budget.TimeBudgetContext;
 
 import java.net.InetAddress;
 import java.net.URI;
+import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -30,7 +33,11 @@ public class PageContentScraper {
     public record RequestedPage(String outcome, String locator, String title, String passage, int attempts) {}
 
     public RequestedPage fetchRequestedPage(URI locator, int timeoutMs) {
-        var result = requestedSourceReader.read(locator, timeoutMs);
+        return fetchRequestedPage(locator, timeoutMs, null);
+    }
+
+    public RequestedPage fetchRequestedPage(URI locator, int timeoutMs, String member) {
+        var result = requestedSourceReader.read(locator, timeoutMs, member);
         return new RequestedPage(result.outcome().name(), result.locator() == null ? null : result.locator().toString(),
                 result.title(), result.passage(), result.attempts());
     }
@@ -82,13 +89,18 @@ public class PageContentScraper {
     }
 
     public record EvidencePage(String text, boolean stopAfterAccessFailure,
-            Optional<List<String>> referencePassages, String documentTitle) {
+            Optional<List<String>> referencePassages, String documentTitle, String publishedAt) {
         public EvidencePage(String text, boolean stopAfterAccessFailure) {
             this(text, stopAfterAccessFailure, Optional.empty());
         }
 
         public EvidencePage(String text, boolean stopAfterAccessFailure, Optional<List<String>> referencePassages) {
             this(text, stopAfterAccessFailure, referencePassages, null);
+        }
+
+        public EvidencePage(String text, boolean stopAfterAccessFailure, Optional<List<String>> referencePassages,
+                String documentTitle) {
+            this(text, stopAfterAccessFailure, referencePassages, documentTitle, null);
         }
     }
 
@@ -341,7 +353,9 @@ public class PageContentScraper {
                     ? ReferencePassageSelector.select(doc, referenceQuestion, referenceSubject)
                     : Optional.<List<String>>empty();
             traceFetchSuccess(redirectCount);
-            return new EvidencePage(text == null ? null : text.strip(), false, passages, doc.title());
+            String publishedAt = bindDocument && text != null && !text.isBlank()
+                    ? publisherPublicationTime(doc, current) : null;
+            return new EvidencePage(text == null ? null : text.strip(), false, passages, doc.title(), publishedAt);
         } catch (BudgetExhaustedException e) {
             com.example.lms.search.DeadlineProbe.skip("page.fetch", e.reason());
             traceBudgetExhausted(url, timeoutMs, e.reason(), wireAttemptObserved, redirectCount);
@@ -357,6 +371,26 @@ public class PageContentScraper {
                 return new EvidencePage(null, true);
             }
             return new EvidencePage(null, false);
+        }
+    }
+
+    private static String publisherPublicationTime(Document document, URI admitted) {
+        try {
+            for (var url : document.head().select("meta[property=og:url], link[rel=canonical]")) {
+                String locator = url.attr(url.is("link") ? "href" : "content");
+                if (locator.isBlank() || !sameEvidenceDocument(admitted, admitted.resolve(locator))) return null;
+            }
+            String publishedAt = null;
+            for (var property : document.head().select("meta[property=article:published_time]")) {
+                String value = property.attr("content").strip();
+                String normalized = value.length() == 10 ? LocalDate.parse(value).toString()
+                        : OffsetDateTime.parse(value).toString();
+                if (publishedAt != null && !publishedAt.equals(normalized)) return null;
+                publishedAt = normalized;
+            }
+            return publishedAt;
+        } catch (DateTimeParseException | IllegalArgumentException invalidMetadata) {
+            return null;
         }
     }
 
@@ -389,6 +423,10 @@ public class PageContentScraper {
     }
 
     static String extractBodyText(Document doc) {
+        return extractBodyText(doc, null);
+    }
+
+    static String extractBodyText(Document doc, String member) {
         if (doc.body() == null) {
             return doc.text();
         }
@@ -402,6 +440,17 @@ public class PageContentScraper {
         // No unambiguous semantic body: retain the existing unstructured-page fallback.
         if (selected == null || selected.text().isBlank()) {
             return doc.text();
+        }
+        // Match detail markup after visibility filtering, before the reader's code-point limit.
+        // A summary link or an ambiguous overload cannot identify a single declaration.
+        if (member != null) {
+            var details = selected.select("section.detail[id]").stream()
+                    .filter(section -> section.id().startsWith(member + "("))
+                    .filter(section -> member.equals(section.select(".member-signature .element-name").text()))
+                    .limit(2).toList();
+            if (details.size() == 1 && details.get(0).selectFirst(".block") != null) {
+                return details.get(0).text();
+            }
         }
         // Article headers retain title/date/qualifiers; the fetched document stays untouched.
         if (selected.select("table").isEmpty()) {

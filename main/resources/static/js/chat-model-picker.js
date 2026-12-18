@@ -281,6 +281,7 @@
     let catalogInFlight = false;
     let windowSize = PAGE;
     let windowKey = "";
+    let renderedModel = null;
     let modelTouched = false;
     let defaultApplied = false;
     let applyingDefault = false;
@@ -444,6 +445,7 @@
       }
     }
     function render() {
+      renderedModel = select.value;
       const query = search.value.trim().toLowerCase();
       const mode = filter.value;
       const key = providerRank + "\0" + mode + "\0" + query;
@@ -471,7 +473,7 @@
         choice.className = "model-choice-select";
         choice.disabled = !row.selectable;
         choice.setAttribute("data-model-id", row.id);
-        choice.setAttribute("aria-pressed", String(row.id === select.value));
+        choice.setAttribute("aria-pressed", String(row.id === renderedModel));
         const title = doc.createElement("strong");
         title.textContent = row.modelId;
         const info = doc.createElement("small");
@@ -773,8 +775,8 @@
         modelTouched = true;
         if (select.value) remember(select.value);
         ready();
+        render();
       }
-      render();
     });
     function handleEscape(event) {
       if (event.key !== "Escape" || !panel.open) return;
@@ -787,6 +789,16 @@
       if (home && typeof home.focus === "function") home.focus();
     }
     doc.addEventListener("keydown", handleEscape);
+    function reconcileRestoredSelection() {
+      // Session and saved-control restores select silently. Keep catalog eligibility with the picker.
+      queueMicrotask(() => {
+        if (!catalogCurrent || select.value === renderedModel) return;
+        render();
+        ready();
+      });
+    }
+    doc.addEventListener("awx:control-settings-owner-verified", reconcileRestoredSelection);
+    select.addEventListener("awx:session-model-restored", reconcileRestoredSelection);
     doc.addEventListener("awx:rescue-owner-verified", () => {
       const verified = doc.getElementById("googleSearchRescueToggle")?.dataset?.rescueOwnerScopeId || null;
       const initial = initialCatalogBinding;

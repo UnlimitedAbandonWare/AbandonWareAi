@@ -1,5 +1,6 @@
 package com.example.lms.gptsearch.decision;
 
+import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DefinitionIntent;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
@@ -67,6 +68,15 @@ public class SearchDecisionService {
                     + "|^why\\h+(?:is|are|does|do)\\h+(?:the\\h+)?"
                     + "(?:sky|sunlight|clouds?|rainbows?|ice|stars?|earth|moon|seawater|snowflakes?)\\h+"
                     + "(?:(?:look|appear|turn)\\h+)?(?:blue|red|white|bright|form|appear|twinkle|melt|freeze)[?!.]*$");
+    private static final Pattern BASIC_POLYGON_COUNT = Pattern.compile(
+            "^(?:정?(?:[삼사오육칠팔구]|십[일이삼사오육칠팔구]?|[1-9]\\d?)각형|직사각형|"
+                    + "평행사변형|마름모|사다리꼴)(?:의|이|가|은|는|에(?:는)?)?\\h+"
+                    + "(?:변|꼭짓점|모서리|각)(?:(?:이|가|은|는)?\\h+몇\\h*개(?:가)?"
+                    + "(?:\\h*(?:있나요|있습니까|있어(?:요)?|인가요|입니까|야|예요|에요))?"
+                    + "|(?:의\\h*|\\h+)?개수(?:는|가|를)?(?:\\h*(?:알려|말해)\\h*(?:줘|주세요))?)"
+                    + "\\h*[?!.？！。]*(?:\\h*(?:한|두|[12])\\h*문장으로\\h*(?:만\\h*)?"
+                    + "(?:답해|알려|말해)\\h*(?:줘|주세요)[?!.？！。]*)?$");
+
     private static final Pattern COMPARISON_REQUEST = Pattern.compile(
             "(?iu)(?:차이(?:점)?|비교|\\b(?:difference|compare|versus)\\b)");
     private static final Pattern COMPARISON_MEASUREMENT = Pattern.compile(
@@ -555,7 +565,17 @@ public class SearchDecisionService {
         return decideForPublicChatSurfaceWithBase(query, mode, topK).effective();
     }
 
+    public SearchDecision decideForPublicChatSurface(String query, SearchMode mode, Integer topK,
+            ExecutionMode executionMode) {
+        return decideForPublicChatSurfaceWithBase(query, mode, topK, executionMode).effective();
+    }
+
     public PublicChatDecision decideForPublicChatSurfaceWithBase(String query, SearchMode mode, Integer topK) {
+        return decideForPublicChatSurfaceWithBase(query, mode, topK, ExecutionMode.AUTO);
+    }
+
+    private PublicChatDecision decideForPublicChatSurfaceWithBase(String query, SearchMode mode, Integer topK,
+            ExecutionMode executionMode) {
         ConstraintRoutingResolver resolver = new ConstraintRoutingResolver();
         RoutingConstraintDecision constraint = resolver.resolveForPublicChat(query, mode == null ? SearchMode.AUTO : mode);
         recordConstraintTrace(constraint);
@@ -619,7 +639,8 @@ public class SearchDecisionService {
         if (constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.OPTIONAL
                 && constraint.ragConstraint() != RoutingConstraintDecision.TriConstraint.REQUIRED
                 && constraint.graphRagConstraint() != RoutingConstraintDecision.TriConstraint.REQUIRED
-                && !constraint.evidenceRequired() && isStablePublicExplanation(QueryIntentSignals.analyze(query))) {
+                && !constraint.evidenceRequired()
+                && isStablePublicExplanation(QueryIntentSignals.analyze(query), executionMode)) {
             traceDynamicRouteMetadata(DynamicRagRoute.DIRECT_ANSWER);
             recordSkippedWebSearchTrace();
             return new PublicChatDecision(new SearchDecision(false, SearchDecision.Depth.LIGHT, base.providers(),
@@ -644,7 +665,7 @@ public class SearchDecisionService {
             return new PublicChatDecision(new SearchDecision(true, forcedDepth, base.providers(),
                     forcedRoute.limitTopK(base.topK()), forcedReason, forcedRoute, constraint), baseRoute);
         }
-        if (!shouldAdmitDefaultPublicAutoLightWebSearch(query, mode, base)) {
+        if (!shouldAdmitDefaultPublicAutoLightWebSearch(query, mode, base, executionMode)) {
             traceDynamicRouteMetadata(base.route());
             recordSkippedWebSearchTrace();
             return new PublicChatDecision(new SearchDecision(false, base.depth(), base.providers(),
@@ -734,6 +755,11 @@ public class SearchDecisionService {
     /** True when a public {@code SearchMode.AUTO} DIRECT_ANSWER query should trigger 1 light search. */
     public static boolean shouldAdmitDefaultPublicAutoLightWebSearch(
             String query, SearchMode mode, SearchDecision baseDecision) {
+        return shouldAdmitDefaultPublicAutoLightWebSearch(query, mode, baseDecision, ExecutionMode.AUTO);
+    }
+
+    private static boolean shouldAdmitDefaultPublicAutoLightWebSearch(
+            String query, SearchMode mode, SearchDecision baseDecision, ExecutionMode executionMode) {
         if (mode != null && mode != SearchMode.AUTO) {
             return false;
         }
@@ -743,12 +769,22 @@ public class SearchDecisionService {
         if (baseDecision != null && baseDecision.shouldSearch()) {
             return false;
         }
+        return allowsPublicLookup(query, executionMode, false);
+    }
+
+    public static boolean mayRefinePublicPrefetch(String query, boolean registeredBase) {
+        return query != null && !query.isBlank() && allowsPublicLookup(query, ExecutionMode.AUTO, registeredBase);
+    }
+
+    private static boolean allowsPublicLookup(String query, ExecutionMode executionMode, boolean registeredBase) {
         String effectiveQuery = ConstraintRoutingResolver.normalizePhoneticAsr(query);
         QueryIntentSignals.IntentSignalResult intent = QueryIntentSignals.analyze(effectiveQuery);
         String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         if (com.example.lms.service.NoEvidenceChatFallback.isCasualGreetingOnly(effectiveQuery)
                 || isSelfContainedPublicTask(effectiveQuery, intent.normalizedQuery())
-                || isStablePublicExplanation(intent)
+                // A stable definition needs no initial lookup. Only refine an existing, uncovered base.
+                || (isStablePublicExplanation(intent, executionMode)
+                        && !(registeredBase && intent.hasTimelessDefinitionCue()))
                 || isSelfContainedStandardCodeExample(effectiveQuery)
                 || QUOTED_SENTENCE_MEANING.matcher(effectiveQuery.strip()).matches()
                 || isExplicitGeneralConceptOnly(effectiveQuery)
@@ -770,7 +806,11 @@ public class SearchDecisionService {
         return true;
     }
 
-    private static boolean isStablePublicExplanation(QueryIntentSignals.IntentSignalResult intent) {
+    private static final Pattern SUPPLIED_INGREDIENTS = Pattern.compile(
+            "(?:집|냉장고|주방)에.{1,60}만\\s*(?:있|남).{0,32}(?:간식|요리|반찬|메뉴).{0,16}(?:추천|골라|알려)");
+
+    private static boolean isStablePublicExplanation(QueryIntentSignals.IntentSignalResult intent,
+            ExecutionMode executionMode) {
         String query = intent.normalizedQuery().strip();
         if (query.isEmpty() || intent.compound() || intent.hasSpecialInput() || intent.hypotheticalOrQuoted()
                 || intent.hasMultiHopRelationCue() || intent.hasPriorEntityAttributeCue()
@@ -780,6 +820,8 @@ public class SearchDecisionService {
                 || QueryRiskClassifier.classify(query, null) == RiskBand.HIGH) {
             return false;
         }
+        if (SUPPLIED_INGREDIENTS.matcher(query).find()
+                && !EXTERNAL_FRAMEWORK_OR_SEMVER_CUE.matcher(query).find()) return true;
         if (COMPARISON_REQUEST.matcher(query).find()) {
             if (EXTERNAL_FRAMEWORK_OR_SEMVER_CUE.matcher(query).find()
                     || COMPARISON_MEASUREMENT.matcher(query).find()
@@ -790,7 +832,9 @@ public class SearchDecisionService {
                     || STANDARD_LANGUAGE_CUE.matcher(query).results()
                             .map(match -> match.group().toLowerCase(Locale.ROOT)).distinct().limit(2).count() == 2;
         }
-        if (BASIC_NATURAL_CAUSE.matcher(query).matches()) {
+        if (BASIC_NATURAL_CAUSE.matcher(query).matches()
+                || ((executionMode == null || executionMode == ExecutionMode.AUTO)
+                        && BASIC_POLYGON_COUNT.matcher(query).matches())) {
             return true;
         }
         if (classifyDefinition(query, query, false) == DefinitionIntent.GENERAL_CONCEPT) {

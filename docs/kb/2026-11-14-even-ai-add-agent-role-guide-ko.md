@@ -2,6 +2,8 @@
 
 확인일 2026-11-14 KST. 이 문서는 demo-1의 G2 Add Agent 응답, 검색, 실기기 검증을 맡은 작업자에게 전달한다.
 
+> [2026-12-16 HISTORICAL/POST-CUTOFF CLARIFICATION] 이 문서의 `gpt-5.6-luna`, `FORCE_LIGHT`, SOL 6.1 역할 배정은 2026-11-14 당시 기록입니다. 현재 G2 local candidate는 `chatgpt-oauth:gpt-6-luna`, `AUTO`, CLI disabled를 `main/resources/config/g2-agent.properties`에서 확인하고, 현재 표준 역할 모델은 SOL 6.2입니다. 지연·완료 변환 재현 기준으로만 사용하세요.
+
 ## 공통 계약
 
 - Even 기본 AI는 앱에서 Even Search 또는 Perplexity를 선택하며, 앱에서 대화 이력을 볼 수 있다. 앱의 10·20·30초 자동 종료는 사용자 조작이 없는 상태의 종료 설정이다. [Even AI 공식 안내](https://support.evenrealities.com/hc/ko-kr/articles/14274515708559-Even-AI)

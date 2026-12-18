@@ -400,6 +400,12 @@ def _cache_fresh(cache: dict | None) -> bool:
     return isinstance(epoch, (int, float)) and 0 <= (time.time() - epoch) < CACHE_TTL_S
 
 
+def load_fresh_cache(root=None) -> dict | None:
+    """Read one cache snapshot for callers that cannot scan sessions."""
+    cache = _load_cache(root)
+    return cache if _cache_fresh(cache) else None
+
+
 def _write_cache(root, agg: dict) -> dict | None:
     payload = {"schema": SCHEMA,
                "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
@@ -580,10 +586,10 @@ def rank_skills(skill_names, root=None, refresh: bool = False,
     return out
 
 
-def dynamic_field(skill_names, root=None) -> dict | None:
+def dynamic_field(skill_names, root=None, *, precomputed: dict | None = None) -> dict | None:
     """dot_tool_pick / grokbot_skill_catalog 주입용 uawDynamic 필드."""
     try:
-        r = rank_skills(skill_names, root=root)
+        r = rank_skills(skill_names, root=root, precomputed=precomputed)
         if not r.get("scores"):
             return None
         top = r["rankedSkills"][0] if r["rankedSkills"] else None
@@ -592,6 +598,7 @@ def dynamic_field(skill_names, root=None) -> dict | None:
                 "circuitStatus": r["circuitStatus"],
                 "openSkills": r["openSkills"],
                 "rankedSkills": r["rankedSkills"],
+                "evidenceSource": "session-mention-proxy",
                 "scores": {k: (v or {}).get("p")
                            for k, v in (r.get("scores") or {}).items()}}
     except Exception:

@@ -1,7 +1,10 @@
 package com.example.lms.transform;
 
 import ai.abandonware.nova.orch.failpattern.FailurePatternOrchestrator;
+import ai.abandonware.nova.orch.aop.LlmRouterAspect;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.chat.ChatRunExecutionContext;
+import com.example.lms.service.chat.ChatRunRegistry;
 import dev.langchain4j.data.message.AiMessage;
 import dev.langchain4j.model.chat.ChatModel;
 import dev.langchain4j.model.chat.response.ChatResponse;
@@ -25,6 +28,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -73,6 +78,39 @@ class QueryTransformerCooldownScopeTest {
             Thread.sleep(20L);
         }
         throw new AssertionError("timed out waiting for " + description);
+    }
+
+    @Test
+    void completedOAuthRewriteIsReusedOnlyWithinItsRun() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        ChatRunRegistry registry = new ChatRunRegistry();
+        try {
+            AtomicInteger calls = new AtomicInteger();
+            ChatModel api = mock(ChatModel.class);
+            when(api.chat(anyList())).thenAnswer(call -> response("rewrite " + calls.incrementAndGet()));
+            LlmRouterAspect router = mock(LlmRouterAspect.class);
+            when(router.apiAttempt(anyString(), anyInt(), anyInt())).thenReturn(api);
+            QueryTransformer transformer = newTransformer(mock(ChatModel.class), executor);
+            ReflectionTestUtils.setField(transformer, "llmRouterAspect", router);
+            ReflectionTestUtils.setField(transformer, "apiFirstEnabled", true);
+            ReflectionTestUtils.setField(transformer, "apiFirstRoute", "chatgpt-oauth:auto");
+            ReflectionTestUtils.setField(transformer, "llmTimeoutMsHint", 3000L);
+
+            for (int i = 1; i <= 3; i++) {
+                var run = registry.beginOrJoin((long) i).context();
+                run.requireChatOAuth((i == 3 ? "b" : "a").repeat(64), "chatgpt-oauth:synthetic");
+                try (var ignored = ChatRunExecutionContext.bind(run)) {
+                    assertEquals("rewrite " + i, invokeCachedLlm(transformer, "shared fixture"));
+                    // Let the single worker finish publishing the cache entry before the second lookup.
+                    executor.submit(() -> {}).get(3, TimeUnit.SECONDS);
+                    assertEquals("rewrite " + i, invokeCachedLlm(transformer, "shared fixture"));
+                    assertEquals(i, calls.get());
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+        }
     }
 
     @Test

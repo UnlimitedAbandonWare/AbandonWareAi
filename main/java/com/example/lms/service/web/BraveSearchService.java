@@ -1359,13 +1359,14 @@ public class BraveSearchService implements WebSearchProvider {
         try {
             var javaScope = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query);
             var uriBuilder = UriComponentsBuilder.fromHttpUrl(baseUrl)
-                    .queryParam("q", safeQuery)
+                    .queryParam("q", "{query}")
                     .queryParam("count", topK);
             String freshness = freshnessWindow(query);
             if (!freshness.isEmpty()) uriBuilder.queryParam("freshness", freshness);
             if (shouldRequestExtraSnippets(query, javaScope)) uriBuilder.queryParam("extra_snippets", true);
-            URI uri = uriBuilder.build()
-                    .encode(StandardCharsets.UTF_8)
+            // Encode the value as a URI variable so form decoders retain literal plus signs.
+            URI uri = uriBuilder.encode(StandardCharsets.UTF_8)
+                    .buildAndExpand(java.util.Map.of("query", safeQuery))
                     .toUri();
 
             HttpHeaders headers = new HttpHeaders();

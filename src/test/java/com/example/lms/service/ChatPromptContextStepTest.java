@@ -51,12 +51,25 @@ class ChatPromptContextStepTest {
         assertFalse(context.generalBackgroundAllowed());
     }
 
+    @Test
+    void onlyKnownAudienceHintsReachThePrompt() {
+        for (String audience : List.of("dev", "pm", "enduser")) {
+            assertEquals(audience, contextFor(ChatConversationContext.empty(), audience).audience());
+        }
+        assertNull(contextFor(ChatConversationContext.empty(), null).audience());
+        assertNull(contextFor(ChatConversationContext.empty(), "dev\nextra instruction").audience());
+    }
+
     private static PromptContext contextFor(ChatConversationContext conversation) {
+        return contextFor(conversation, "enduser");
+    }
+
+    private static PromptContext contextFor(ChatConversationContext conversation, String audience) {
         var turn = new ChatPromptContextStep.Turn("confirmed", "네리아", "recent answer",
                 "recent question", HISTORY, conversation.present(), Map.of(), conversation, null);
         var evidence = new ChatPromptContextStep.Evidence(true, null, List.of(), null, Map.of(),
                 RagLearningSupportContext.empty(), null);
-        var verbosity = new VerbosityProfile("standard", 0, 300, "enduser", "inline", List.of());
+        var verbosity = new VerbosityProfile("standard", 0, 300, audience, "inline", List.of());
         var policy = new ChatPromptContextStep.Policy("GENERAL", null, null, null, verbosity,
                 List.of(), null, null, null, null, null,
                 !conversation.present(), "ambiguous name", conversation.present());

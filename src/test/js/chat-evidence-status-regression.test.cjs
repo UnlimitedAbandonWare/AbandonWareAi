@@ -106,11 +106,13 @@ function observedRetrieval(outcome, returnedCount, facts = {}) {
   };
 }
 
-test('the rail attributes a body marker to one document in the same answer', () => {
+test('the rail attributes a body marker to one document in the same answer', async t => {
   const window = { ChatEvidenceGraph: require('../../../main/resources/static/js/chat-evidence-graph.js').create({}) };
   const context = vm.createContext({ window, URL, Set, safeDebugCockpitDetail: String });
   vm.runInContext(fs.readFileSync('main/resources/static/js/vendor/chat/marked-18.0.14.min.js', 'utf8'), context);
   window.marked = context.marked;
+  vm.runInContext(fs.readFileSync('main/resources/static/js/chat-answer-renderer.js', 'utf8'), context);
+  window.ChatAnswerRenderer = context.ChatAnswerRenderer;
   vm.runInContext(['evidenceValue', 'evidenceMarker', 'evidenceUrl', 'citedEvidenceMarkersFromText',
     'evidenceCitationState'].map(declaration).join('\n'), context);
   const source = 'https://docs.example.org/guide';
@@ -125,11 +127,74 @@ test('the rail attributes a body marker to one document in the same answer', () 
   assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
   assert.equal(state([guide, other], `See [W1](${other.source}).`), 'searched-but-uncited');
   assert.equal(state([guide, { ...other, marker: 'W2' }], 'See [W1].'), 'partially-cited');
-  delete window.marked;
-  assert.equal(state([guide, other], 'See [W1].'), 'searched-but-uncited');
-  assert.equal(state([guide], '    [W1]\n'), 'searched-but-uncited');
-  assert.equal(state([guide], '\\[W1]'), 'searched-but-uncited');
-  assert.equal(state([guide], 'See [W1].'), 'cited');
+  const both = [guide, { ...other, marker: 'W2' }];
+  const readMarkers = (answerText, items = both, renderedMarkdown = true) =>
+    [...context.citedEvidenceMarkersFromText(answerText, items, renderedMarkdown)];
+  const mixed = 'See [W1].\n\n' + String.fromCharCode(96).repeat(3) +
+    '\n[W2]\n' + String.fromCharCode(96).repeat(3);
+  assert.deepEqual(readMarkers(mixed), ['W1']);
+  assert.equal(state(both, mixed), 'partially-cited');
+  assert.equal(state([guide], mixed), 'cited');
+  for (const block of ['$$\n### Sources\n[W2]\n$$', '\\[\n### Sources\n[W2]\n\\]']) {
+    const mathBeforeClaim = block + '\n\nSee [W1].\n\n### References\n- [W2] Repository';
+    assert.deepEqual(readMarkers(mathBeforeClaim), ['W1'], block);
+    assert.equal(state(both, mathBeforeClaim), 'partially-cited', block);
+  }
+  assert.deepEqual(readMarkers('See $[W2]$ and \\([W2]\\), then [W1].'), ['W1']);
+  await t.test('code fences and currency cannot act as math delimiters', () => {
+    for (const [open, close] of [['$$', '$$'], ['\\[', '\\]']]) {
+      for (const fence of ['~~~', String.fromCharCode(96).repeat(3)]) {
+        const example = fence + 'txt\n' + close + '\n[W2]\n' + fence;
+        const prose = 'See [W1].\n\n';
+        assert.deepEqual(readMarkers(open + '\n\n' + prose + example), ['W1']);
+        assert.deepEqual(readMarkers(open + '\n[W2]\n' + close + '\n\n' + prose + example), ['W1']);
+      }
+    }
+    assert.deepEqual(readMarkers('The estimate is $5 then claim [W1].'), ['W1']);
+    assert.deepEqual(readMarkers('The estimate is $5 [W1] and the upper price is $10.'), ['W1']);
+  });
+  for (const heading of ['Sources', 'Evidence', 'References', 'Citations', 'cItAtIoNs']) {
+    const appendixOnly = 'An answer.\n\n---\n  ### ' + heading + ' \t\n- [W1]';
+    assert.deepEqual(readMarkers(appendixOnly), [], heading);
+    assert.equal(state([guide], appendixOnly), 'searched-but-uncited', heading);
+  }
+  for (const body of ['## Sources\n\nSee [W1].', '> ### Sources\n>\n> See [W1].',
+    '- ### Sources\n\n  See [W1].', '### Sources ###\n\nSee [W1].']) {
+    assert.deepEqual(readMarkers(body), ['W1'], body);
+    assert.equal(state([guide], body), 'cited', body);
+  }
+  assert.deepEqual(readMarkers('No markers.'), []);
+  assert.deepEqual(readMarkers('See [W1].\n\n### References\n- [W2]\n' + 'x'.repeat(200000)), []);
+  const mathExamples = ['See $[W2]$.', '$$\n[W2]\n$$', 'See \\([W2]\\).', '\\[\n[W2]\n\\]'];
+  const prose = 'See [W1].';
+  await t.test('plain rendering and oversized answers keep only unambiguous citation inputs', () => {
+    const long = 'x'.repeat(200000);
+    for (const text of mathExamples) {
+      assert.deepEqual(readMarkers(text, both, false), [], text);
+      assert.deepEqual(readMarkers(text + '\n\n' + long), [], text);
+    }
+    assert.deepEqual(readMarkers(prose, both, false), ['W1']);
+    assert.deepEqual(readMarkers(prose + '\n\n' + long), ['W1']);
+  });
+  await t.test('raw Marked cannot classify math as citable prose', () => {
+    delete window.ChatAnswerRenderer;
+    for (const text of mathExamples) assert.deepEqual(readMarkers(text), [], text);
+    assert.deepEqual(readMarkers(prose), ['W1']);
+  });
+  await t.test('no lexer keeps the plain prose fallback without promoting math', () => {
+    delete window.marked;
+    for (const text of mathExamples) assert.deepEqual(readMarkers(text), [], text);
+    assert.deepEqual(readMarkers('An answer.\n\n### Evidence\n- [W1]'), []);
+    assert.equal(state([guide, other], prose), 'searched-but-uncited');
+    assert.equal(state([guide], '    [W1]\n'), 'searched-but-uncited');
+    assert.equal(state([guide], '\\[W1]'), 'searched-but-uncited');
+    assert.equal(state([guide], prose), 'cited');
+  });
+  await t.test('lexer failure never promotes ambiguous math but keeps plain prose', () => {
+    window.ChatAnswerRenderer = { lex() { throw new Error('lexer fixture error'); } };
+    for (const text of mathExamples) assert.deepEqual(readMarkers(text), [], text);
+    assert.deepEqual(readMarkers(prose), ['W1']);
+  });
 });
 
 test('the empty rail shows retrieved evidence with an unverified answer', () => {

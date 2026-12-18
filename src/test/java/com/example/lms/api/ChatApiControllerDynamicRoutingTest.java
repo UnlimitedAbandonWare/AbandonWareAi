@@ -128,6 +128,42 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void stableConceptRefinementRequiresTheRegisteredBaseAndHonorsProviderStops() {
+        String question = "하이젠베르크의 불확정성 원리가 뭐야?";
+        String alternate = "하이젠베르크 불확정성 원리 위치 운동량";
+        var budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
+        assertTrue(budget.tryQuery(question));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, "other", alternate));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, question));
+        assertTrue(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, "또 다른 질의"));
+        assertEquals(2, TraceStore.get("executionMode.queryCount"));
+
+        TraceStore.clear();
+        budget = com.example.lms.service.rag.SelfAskSearchBudget.beginRequest(ExecutionMode.AUTO);
+        assertTrue(budget.tryQuery(question));
+        TraceStore.put("web.brave.attempt.runs", List.of(Map.of("httpStatus", 429)));
+        assertFalse(ChatApiController.admitPublicPrefetchResearch(question, question, alternate));
+        assertEquals(1, TraceStore.get("executionMode.queryCount"));
+    }
+
+    @Test
+    void recognizesAnExplicitUrlFirstDocumentCheckOnlyForASingleAffirmativeSource() {
+        String url = "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/List.html";
+        String request = url + " 이 공식 문서에서 List.of가 null을 허용하는지 확인하고 출처를 붙여 주세요.";
+        assertEquals(java.net.URI.create(url),
+                com.example.lms.service.rag.extract.RequestedSourceUrl.fromQuery(request));
+        for (String other : List.of(request + " " + url, url + " 이 공식 문서에서 확인하지 말고 설명해 줘.",
+                url + " 이 공식 문서에서 확인해 주지 마세요. 일반 원리만 설명해 주세요.",
+                url + " 이 문서에서 읽어 보지 말고 답해 줘.",
+                url + " 이 공식 문서에서 확인해 줘. 아니, 검색하지 말아 줘.",
+                url + " 이 공식 문서에서 확인해 줘. 단, 접속하지 마.", url + " 그냥 링크 예시야.")) {
+            assertNull(com.example.lms.service.rag.extract.RequestedSourceUrl.fromQuery(other));
+        }
+    }
+
+    @Test
     void preservesRestrictedOrMatchingResearch() {
         String question = "What are the latest workspace features?";
         String retry = "workspace features official release notes";
@@ -296,6 +332,30 @@ class ChatApiControllerDynamicRoutingTest {
         assertTrue(controller.decidePublicWebSearch(lite, SearchMode.AUTO, true, 5));
         assertEquals("LIGHT", TraceStore.get("chat.search.autoDecision.depth"));
     }
+
+    @Test
+    void publicPolygonRoutingPreservesAnExplicitSearchChoiceAndSearchOff() {
+        String question = "삼각형의 변은 몇 개인가요? 한 문장으로 답해 주세요.";
+        var request = ChatRequestDto.builder().message(question).executionMode(ExecutionMode.AUTO)
+                .searchMode(SearchMode.AUTO).build();
+
+        var automatic = ChatApiController.applyAutomaticSearch(request);
+        assertFalse(automatic.isUseWebSearch());
+        assertFalse(controller.decidePublicWebSearch(automatic, SearchMode.AUTO, true, 5));
+        assertEquals("DIRECT_ANSWER", TraceStore.get("rag.dynamic.route"));
+
+        var explicit = ChatApiController.applyAutomaticSearch(request.toBuilder().executionMode(ExecutionMode.SELF_ASK).build());
+        assertEquals(ExecutionMode.SELF_ASK, explicit.getExecutionMode());
+        assertEquals(SearchMode.AUTO, explicit.getSearchMode());
+        assertTrue(explicit.isUseWebSearch());
+        assertTrue(controller.decidePublicWebSearch(explicit, SearchMode.AUTO, true, 5));
+        assertEquals("LITE_RAG", TraceStore.get("rag.dynamic.route"));
+
+        var off = ChatApiController.applyAutomaticSearch(explicit.toBuilder().searchMode(SearchMode.OFF).build());
+        assertFalse(off.isUseWebSearch());
+        assertFalse(controller.decidePublicWebSearch(off, SearchMode.OFF, true, 5));
+    }
+
 
     @Test
     void factModeHonorsInternalOnlyRetrievalOnThePublicSurface() {

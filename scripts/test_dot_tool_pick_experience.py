@@ -10,6 +10,14 @@ from scripts import dot_tool_pick as picker
     ("experience recall", "git-experience-recall", "git_experience_recall.py"),
     ("prior commit lookup", "git-experience-recall", "git_experience_recall.py"),
     ("pitfall check", "git-experience-recall", "git_experience_recall.py"),
+    ("비슷한 과거 커밋 교훈 찾아줘", "git-experience-recall", "git_experience_recall.py"),
+    ("커밋하지 말고 지난 변경 이력만 확인해줘", "git-experience-recall", "git_experience_recall.py"),
+    ("commit history only, do not commit", "git-experience-recall", "git_experience_recall.py"),
+    ("Do not commit; inspect commit log.", "git-experience-recall", "git_experience_recall.py"),
+    ("커밋하지 말고 과거 커밋 로그만 확인해줘", "git-experience-recall", "git_experience_recall.py"),
+    ("review commit history and git auto-commit settings", "git-experience-recall", "git_experience_recall.py"),
+    ("Read only: inspect git commit metadata.", "git-experience-recall", "git_experience_recall.py"),
+    ("review commit history, then commit owned paths", "conditional-commit", "conditional_local_git.py"),
     ("codex_git_inspect.py commit-experience", "commit-experience", "codex_git_inspect.py commit-experience"),
     ("git commit with experience trailers", "git-experience-trailers", "agent_git_vibe_commit.py"),
 ])
@@ -30,6 +38,18 @@ def test_missing_optional_recall_is_disclosed_at_pick(monkeypatch):
     assert result["missingPaths"] == ["scripts/git_experience_recall.py"]
     assert result["preflight"]["reason"] == "primary-missing"
     assert not result["verifiedExisting"]
+
+
+@pytest.mark.parametrize("ask", [
+    "Do not git commit", "Do not run git commit.", "Do not perform a git commit.",
+    "We must not commit.", "커밋하지 말아줘", "깃 커밋은 하지 마.",
+])
+def test_commit_denial_does_not_fall_through_to_commit_tool(ask):
+    result = picker.pick(picker.DEFAULT_ROOT, ask)
+    assert result["executionStatus"] == "NOT_RUN"
+    command = result.get("primaryCommand") or ""
+    assert "agent_git_vibe_commit.py" not in command
+    assert "conditional_local_git.py" not in command
 
 
 def test_orchestration_router_audit_intent_is_read_only():

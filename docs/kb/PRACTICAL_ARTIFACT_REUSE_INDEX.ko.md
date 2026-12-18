@@ -5,6 +5,17 @@
 - **과거 이력 호환성 매트릭스**: [HISTORICAL_COMPATIBILITY_MATRIX.ko.md](file:///C:/AbandonWare/demo-1/demo-1/src/docs/ops/chat-practical-output-20261213/HISTORICAL_COMPATIBILITY_MATRIX.ko.md)
 - **검증 테스트**: [test_practical_artifact_reuse_index.py](file:///C:/AbandonWare/demo-1/demo-1/src/scripts/test_practical_artifact_reuse_index.py)
 
+## 깨끗한 체크아웃에서 도구 찾기
+
+아래 도구와 역사 지식 카탈로그는 Git에 포함된다. 위의 실용 아티팩트 JSON은 해당 작업 공간의 실행 영수증과 산출물 경로까지 확인할 때 사용한다. 로컬 입력이 없는 환경에서도 아래 조건에 따라 소스와 기존 사용법을 찾을 수 있다. [역사 지식 카탈로그](historical-dev-knowledge-catalog.json)
+
+| 필요한 결과 | 도구와 사용 조건 |
+| --- | --- |
+| 기존 판단 근거와 재사용 후보 | [dev_knowledge_catalog.py](../../scripts/dev_knowledge_catalog.py)의 `query --ask <검색어> --domain agent-ops --limit 3 --json`으로 추적된 지식 카탈로그를 조회한다. 좁은 경로 조회에서 결과가 0건이면 관련 도메인 안에서 범위를 넓힌다. |
+| 특정 파일의 변경 교훈 | [git_experience_recall.py](../../scripts/git_experience_recall.py)의 `--ask <검색어> --target <경로> --limit 3 --dedupe-provenance --compact`로 이력을 찾는다. 판단 근거에 커밋 이력이 필요한 경우에 선택한다. |
+| 기존 검증의 실제 종료 상태 | [run_verified_command.py](../../scripts/run_verified_command.py)의 `status --output <기존 실행 디렉터리>`로 완료 여부, 실행 ID, 명령 해시와 종료 코드를 확인한다. 같은 명령이나 테스트를 새로 실행하기 전에 기존 근거의 소스·입력 일치 여부를 확인한다. |
+| 다른 세션의 검증 인수 | [orchestra_resume.py](../../scripts/orchestra_resume.py)의 `check --receipt <영수증> --expect-sha256 <해시>`로 인계 입력을 점검한다. 결과 수락은 인계 자료가 가리키는 실제 실행 영수증에서 확인한다. |
+
 ## 1. 빠른 탐색 맵 (Codex / Antigravity 공용)
 
 | 분류 | 핵심 산출물 | 상태 | 용도 |

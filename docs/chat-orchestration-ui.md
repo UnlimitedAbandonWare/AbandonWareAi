@@ -42,7 +42,7 @@
 
 ## 3. 보안·접근성 불변식
 
-- 외부 문자열 DOM 삽입은 `textContent`만 사용(`innerHTML = 0` in new JS/HTML/CSS); `planStages[].reason` 및 `countScope`는 `/^[A-Za-z0-9_.:-]{1,64}$/` 허용 목록으로 검증합니다.
+- 외부 문자열 DOM 삽입의 기본 규칙은 `textContent`입니다. 단, 현재 `chat.js:7645-7673`의 Google search-rescue 렌더링에는 `innerHTML` 두 곳(`template.innerHTML`, `shadow.innerHTML`)이 있으며, 그 경로는 detached `<template>` 파싱 후 element 허용 목록(`:7646-7649`)·위험 속성 차단(`:7652`)·`A[href]` HTTPS 검증(`:7653`)·`<style>`/`style` 정화(`:7647,7654-7656`)를 통과한 HTML만 closed shadow DOM에 삽입합니다. 따라서 전체 `innerHTML = 0`을 주장하지 않고, 신규 JS/HTML/CSS에서는 동일한 예외를 추가하지 않는 것을 요구합니다. `planStages[].reason` 및 `countScope`는 `/^[A-Za-z0-9_.:-]{1,64}$/` 허용 목록으로 검증합니다.
 - `[data-admin-diagnostics]` 및 `AwxChatTraceUi.enabled()` 게이트와 `ChatEvidenceGraph.view()` 공개 계약이 그대로 유지됩니다.
 - `.chat-mechanism-node` 최소 터치 영역 `44px`, 테두리 대비 `#7b96c9` (`>= 4.5:1`), `prefers-reduced-motion`, `@media (forced-colors: active)` 선택 표식을 충족합니다.
 

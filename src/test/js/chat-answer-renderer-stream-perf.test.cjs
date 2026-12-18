@@ -481,6 +481,17 @@ test("incremental streaming renders multi-block markdown and final render preser
   assert.equal(target.querySelectorAll("input").length, 7, "re-render replaces controls instead of duplicating them");
 });
 
+test("strong inline code before a Korean particle preserves literals and answer copy", async () => {
+  const { renderer, document, clipboardWrites } = createRendererHarness();
+  const target = makeTarget(document);
+  const source = "호출하면 **`IllegalArgumentException`**이 발생합니다. `**literal**`";
+  assert.equal(renderer.render(target, source).mode, "markdown");
+  assert.equal(target.querySelector("strong")?.querySelector("code")?.textContent, "IllegalArgumentException");
+  assert.equal(target.querySelectorAll("code")[1].textContent, "**literal**");
+  await inputsWithValue(target, "답변 복사")[0].click();
+  assert.equal(clipboardWrites[0], source);
+});
+
 test("markdown render strips javascript and credential links while preserving safe https links", () => {
   const harness = createRendererHarness();
   const target = makeTarget(harness.document);

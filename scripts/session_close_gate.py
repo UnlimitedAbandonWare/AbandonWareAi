@@ -28,13 +28,14 @@ import re
 import subprocess
 import sys
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from brief_lint import _write_utf8  # noqa: E402
 from brief_round_gate import STATUS_RE  # noqa: E402
 import agent_code_evidence_gate as code_evidence  # noqa: E402
+import risk_tier_oracle  # noqa: E402
 import run_verified_command as verified_command  # noqa: E402
 import task_context  # noqa: E402
 
@@ -65,6 +66,17 @@ def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _expiry_has_explicit_offset(value) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return True
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return False
+    return moment.tzinfo is not None
+
+
 def _load_leases(locks_dir: Path | None = None) -> list[dict]:
     locks_dir = locks_dir or LOCKS
     leases = []
@@ -72,25 +84,32 @@ def _load_leases(locks_dir: Path | None = None) -> list[dict]:
         return leases
     for lock_dir in sorted(locks_dir.glob("*.lock")):
         lease_file = lock_dir / "lease.json"
-        try:
-            data = json.loads(lease_file.read_bytes())
-            if (not isinstance(data, dict) or not isinstance(data.get("targetPaths"), list)
-                    or not all(isinstance(p, str) for p in data["targetPaths"])):
-                raise ValueError("lease-targets-invalid")
-        except (OSError, ValueError) as exc:
-            data = {"topic": lease_file.parent.name, "_unreadable": True,
-                    "_reason": "lease-read-failed:" + type(exc).__name__}
+        lease_state, lease_doc = risk_tier_oracle.lease_state_for_lock(lock_dir)
+        data = dict(lease_doc) if isinstance(lease_doc, dict) else {"topic": lock_dir.name}
         data["_file"] = lease_file
-        data["_topic"] = str(data.get("topic") or lease_file.parent.name)
-        try:
-            exp = datetime.fromisoformat(str(data.get("expiresAtUtc", "")).replace("Z", "+00:00"))
-            data["_expired"] = exp <= datetime.now(timezone.utc)
-        except (ValueError, TypeError):
+        data["_topic"] = str(data.get("topic") or lock_dir.name)
+        targets = data.get("targetPaths")
+        valid_targets = (isinstance(targets, list)
+                         and all(isinstance(p, str) for p in targets))
+        expiry_value = data.get("expiresAtUtc") or data.get("expiresAt")
+        if not isinstance(lease_doc, dict):
+            lease_state = "unreadable"
+            data["_reason"] = "lease-read-failed:invalid-snapshot"
+        elif not valid_targets:
+            lease_state = "unreadable"
+            data["_reason"] = "lease-read-failed:targetPaths-invalid"
+        elif not _expiry_has_explicit_offset(expiry_value):
+            lease_state = "unreadable"
+            data["_reason"] = "lease-expiry-invalid"
+        if lease_state == "unreadable":
             data["_expired"] = False
             data["_unreadable"] = True
             data.setdefault("_reason", "lease-expiry-invalid")
+        else:
+            data["_expired"] = lease_state == "expired"
+        data["_leaseState"] = lease_state
         data["_targetPaths"] = [str(p).replace("\\", "/").casefold()
-                              for p in (data.get("targetPaths") or [])]
+                              for p in targets] if valid_targets else []
         leases.append(data)
     return leases
 
@@ -262,9 +281,29 @@ def _find_report(task_id: str) -> Path | None:
     return None
 
 
+def _open_acceptance_rows(wanted: list[str], verdicts: dict | None = None,
+                          reasons: dict | None = None) -> list[dict]:
+    rows = []
+    verdicts = verdicts or {}
+    reasons = reasons or {}
+    for aid in wanted:
+        status = verdicts.get(aid) if aid in verdicts else "MISSING"
+        if aid in verdicts and not status:
+            status = "NO_STATUS"
+        if status == "PASS":
+            continue
+        row = {"id": aid, "status": status}
+        reason = reasons.get(aid)
+        if reason:
+            row["reason"] = reason
+        rows.append(row)
+    return rows
+
+
 def _acceptance_details(report: Path, required: list[str] | None = None) -> dict:
     """Read only the bounded Acceptance section; duplicate IDs keep the worse state."""
-    empty = {"acceptance": required or [], "blocked": [], "acceptanceStatus": "FAIL"}
+    empty = {"acceptance": required or [], "blocked": [], "acceptanceStatus": "FAIL",
+             "openAcceptance": _open_acceptance_rows(required or [])}
     if report.stat().st_size > task_context.JOURNAL_LIMIT:
         return {**empty, "blocked": ["report-oversize"]}
     text = report.read_bytes().decode("utf-8-sig", errors="replace")
@@ -319,6 +358,7 @@ def _acceptance_details(report: Path, required: list[str] | None = None) -> dict
     status = "FAIL" if blocked else "HAS_HOLD" if "HOLD" in states else (
         "HAS_NOT_RUN" if "NOT_RUN" in states else "ALL_PASS")
     return {"acceptance": wanted, "blocked": blocked, "acceptanceStatus": status,
+            "openAcceptance": _open_acceptance_rows(wanted, verdicts, reasons),
             "requiredAcceptanceBound": required is not None}
 
 
@@ -454,7 +494,8 @@ def close_gate(task_id: str, *, root: Path = ROOT, golden: list[str] | None = No
     journal = journal if journal is not None else _load_journal(task_id)
     leases = leases if leases is not None else _load_leases()
     own_hash = _sha256_text(task_id)
-    acceptance = {"acceptanceStatus": "FAIL", "requiredAcceptanceBound": False}
+    acceptance = {"acceptanceStatus": "FAIL", "requiredAcceptanceBound": False,
+                  "openAcceptance": _open_acceptance_rows(required_acceptance or [])}
     evidence = _test_evidence(task_dir, journal, root,
         evidence_contract.resolve() if evidence_contract else None, evidence_contract_sha256)
 
@@ -580,9 +621,15 @@ def close_gate(task_id: str, *, root: Path = ROOT, golden: list[str] | None = No
             verdict, code = "NOT_RUN:" + str(c.get("reason", name)), 2
     safe = all(checks[name]["status"] == "PASS" for name in
                ("1_checkpoint_seal", "4_foreign_lease", "5_journal_lease"))
+    closure_safety = "SAFE_CLOSED" if safe else "BLOCKED"
+    acceptance_completion = acceptance["acceptanceStatus"]
     return verdict, code, {"taskId": task_id, "checks": checks, "verdict": verdict,
-        "closureStatus": "SAFE_CLOSED" if safe else "BLOCKED",
-        "acceptanceStatus": acceptance["acceptanceStatus"], **evidence,
+        "closureStatus": closure_safety,
+        "closureSafety": closure_safety,
+        "acceptanceStatus": acceptance_completion,
+        "acceptanceCompletion": acceptance_completion,
+        "openAcceptance": acceptance.get("openAcceptance") or [],
+        **evidence,
         "journalResult": (journal or {}).get("result"), "goalCompletion": "NOT_PROVEN",
         "goalCompletionReason": "exact-goal-read-only-validator-unavailable",
         "legacyMeaning": "PASS means this gate's closure conditions passed; it does not prove whole-goal success."}

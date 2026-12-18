@@ -62,7 +62,7 @@ final class ChatWebRetrievalStep {
                     && !request.lowBudget() && !request.hints().isStrikeMode() && !request.hints().isBypassMode()
                     && webSearchRetriever instanceof WebSearchRetriever standard) {
                 if (source != null) {
-                    var document = standard.fetchUserSelectedDocument(source, documentBudget(request), request.metadata());
+                    var document = standard.fetchUserSelectedDocument(source, documentBudget(request), request.metadata(), original);
                     if (document != null) return List.of(document);
                     Object outcome = TraceStore.get("web.origin.fetchOutcome");
                     if (List.of("NOT_FOUND", "AUTH_OR_ACCESS", "RATE_LIMIT", "POLICY_BLOCKED").contains(
@@ -599,6 +599,13 @@ final class ChatWebRetrievalStep {
 
     private static boolean prefetchScopeMatches(Map<String, Object> metadata, String prefetchKey, String currentKey) {
         String key = "prefetch.web." + prefetchKey;
+        if ("searchMode".equals(prefetchKey)
+                && metadata.get("prefetch.web.snippets") instanceof ChatService.ScopedPrefetch prepared) {
+            if (prepared.mode == null) return false;
+            var actual = canonicalScopeValues(prepared.mode.name());
+            return (!metadata.containsKey(key) || actual.equals(canonicalScopeValues(metadata.get(key))))
+                    && actual.equals(canonicalScopeValues(metadata.get(currentKey)));
+        }
         // An absent stored scope is only compatible with an unscoped request.
         return canonicalScopeValues(metadata.get(key)).equals(canonicalScopeValues(metadata.get(currentKey)));
     }

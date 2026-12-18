@@ -69,6 +69,24 @@
   align-self: stretch;
 }
 
+.chat-app .awx-trace-ablation-action {
+  box-sizing: border-box;
+  min-block-size: 44px;
+  max-inline-size: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--trace-panel-line);
+  border-radius: var(--trace-radius-md);
+  color: var(--trace-panel-ink);
+  background: var(--trace-panel-elev);
+  font: inherit;
+  cursor: pointer;
+}
+
+.chat-app .awx-trace-ablation-action:focus-visible {
+  outline: 2px solid var(--trace-info);
+  outline-offset: 2px;
+}
+
 .chat-app .awx-trace-overview {
   box-sizing: border-box;
   margin: 8px 12px 0;

@@ -22,6 +22,7 @@ TASKS = Path("data/agent-handoff/codex-autonomy")
 BINDINGS = Path("var/task-completion-gate")
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 MAX_CONTINUATIONS = 16
+POST_COMPACT_CONTEXT_LIMIT = 1200
 WORK_STATES = {"PENDING", "RUNNING", "PARTIAL", "BLOCKED", "VERIFYING", "COMPLETED"}
 RECOVERY_KINDS = {"source-check", "focused-test", "isolated-repro", "independent-review"}
 RECOVERY_ROOTS = {"scripts", "docs", "src", "main", "tools", "tests", ".agents"}
@@ -342,7 +343,11 @@ def resume_fleet(root, manifest):
     return True
 
 
-def post_compact_posture(doc):
+def post_compact_prose(doc, compact=False):
+    if compact:
+        return ("Post-compaction: use the 8-step pre-ask investigation; continue runnable lanes "
+                "with exact lane/run IDs; hold blocked lanes with evidence and resumeWhen; stop "
+                "truthfully for all-blocked work, user stop/cancel, or 401/403/429.")
     return (f"Post-compaction posture for {doc['taskId']} r{doc['revision']}: before asking, run the "
             "8-step pre-ask investigation - parse request; establish approval scope; load rules/skills; "
             "gather local evidence; find an approved alternative; check reversibility/cost/risk; "
@@ -350,6 +355,113 @@ def post_compact_posture(doc):
             "continue independent runnable lanes with exact lane/run IDs; hold only externally blocked "
             "lanes with evidence and resumeWhen. Stop truthfully for all-blocked work, explicit user "
             "stop/cancel, or turn-level 401/403/429.")
+
+
+def continuity_context(posture, candidate):
+    text = json.dumps(candidate, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return posture + " Continuity state: " + text
+
+
+def continuity_context_fits(posture, candidate):
+    return len(continuity_context(posture, candidate).encode("utf-8")) <= POST_COMPACT_CONTEXT_LIMIT
+
+
+def bounded_continuity_candidate(continuity, posture):
+    candidate = {
+        "statePath": continuity["statePath"],
+        "stateSha256": continuity["stateSha256"],
+        "runnableLaneCount": len(continuity["runnableLaneIds"]),
+        "heldLaneCount": len(continuity["heldLaneIds"]),
+        "runIdCount": len(continuity["runIds"]),
+        "truncated": True,
+    }
+    if not continuity_context_fits(posture, candidate):
+        return None
+    hint = continuity.get("copyableResumeHint")
+    if hint is not None:
+        trial = dict(candidate)
+        trial["copyableResumeHint"] = hint
+        if continuity_context_fits(posture, trial):
+            candidate = trial
+    elif "resumeHintUnavailableReason" in continuity:
+        trial = dict(candidate)
+        trial["copyableResumeHint"] = None
+        trial["resumeHintUnavailableReason"] = continuity["resumeHintUnavailableReason"]
+        if continuity_context_fits(posture, trial):
+            candidate = trial
+    if continuity.get("nextProbe") is not None:
+        trial = dict(candidate)
+        trial["nextProbe"] = continuity["nextProbe"]
+        if continuity_context_fits(posture, trial):
+            candidate = trial
+    entry_groups = [
+        ("runnableLaneIds", list(continuity["runnableLaneIds"]), False),
+        ("heldLaneIds", list(continuity["heldLaneIds"]), False),
+        ("runIds", list(continuity["runIds"].items()), True),
+    ]
+    positions = [0] * len(entry_groups)
+    while any(positions[index] < len(group[1]) for index, group in enumerate(entry_groups)):
+        for index, (key, entries, mapping) in enumerate(entry_groups):
+            if positions[index] >= len(entries):
+                continue
+            entry = entries[positions[index]]
+            positions[index] += 1
+            trial = dict(candidate)
+            if mapping:
+                run_ids = dict(candidate.get("runIds", {}))
+                run_ids[entry[0]] = entry[1]
+                trial["runIds"] = run_ids
+            else:
+                trial[key] = list(candidate.get(key, [])) + [entry]
+            if continuity_context_fits(posture, trial):
+                candidate = trial
+    trial = dict(candidate)
+    trial["laneDetails"] = "read statePath before resuming"
+    if continuity_context_fits(posture, trial):
+        candidate = trial
+    return candidate
+
+
+def bounded_continuity_score(candidate, continuity, full_prose):
+    return (
+        continuity.get("copyableResumeHint") is not None
+        and candidate.get("copyableResumeHint") == continuity["copyableResumeHint"],
+        continuity.get("nextProbe") is not None and candidate.get("nextProbe") == continuity["nextProbe"],
+        (len(candidate.get("runnableLaneIds", [])) + len(candidate.get("heldLaneIds", []))
+         + len(candidate.get("runIds", {}))),
+        full_prose,
+    )
+
+
+def post_compact_posture(doc, state_path=None, state_sha256=None):
+    posture = post_compact_prose(doc)
+    if state_path is None or state_sha256 is None:
+        return posture
+    continuity = compaction_continuity(doc, state_path, state_sha256)
+    slim = dict(continuity)
+    slim.pop("lanes", None)
+    compact = post_compact_prose(doc, compact=True)
+    complete_options = []
+    for shape_rank, candidate in ((2, continuity), (1, slim)):
+        for full_prose, candidate_posture in ((True, posture), (False, compact)):
+            if continuity_context_fits(candidate_posture, candidate):
+                complete_options.append(((shape_rank, full_prose), candidate, candidate_posture))
+    if complete_options:
+        _, candidate, candidate_posture = max(complete_options, key=lambda option: option[0])
+        return continuity_context(candidate_posture, candidate)
+    options = []
+    for full_prose, candidate_posture in ((True, posture), (False, compact)):
+        bounded = bounded_continuity_candidate(continuity, candidate_posture)
+        if bounded is not None:
+            options.append((bounded_continuity_score(bounded, continuity, full_prose),
+                            bounded, candidate_posture))
+    if options:
+        _, bounded, candidate_posture = max(options, key=lambda option: option[0])
+        return continuity_context(candidate_posture, bounded)
+    for candidate_posture in (posture, compact):
+        if len(candidate_posture.encode("utf-8")) <= POST_COMPACT_CONTEXT_LIMIT:
+            return candidate_posture
+    return compact[:POST_COMPACT_CONTEXT_LIMIT]
 
 
 def record_codex_compaction(root, event):
@@ -393,7 +505,8 @@ def record_codex_compaction(root, event):
             save_binding(store, evidence)
     if phase == "after":
         return {"hookSpecificOutput": {"hookEventName": "PostCompact",
-                                       "additionalContext": post_compact_posture(doc)}}
+                                       "additionalContext": post_compact_posture(
+                                           doc, record["statePath"], record["sha256"])}}
     return {}
 
 
@@ -415,6 +528,17 @@ def lane_identity(item, position):
         if isinstance(value, str) and value.strip():
             return value
     return f"lane-{position + 1}"
+
+
+def lane_partition(items):
+    lane_status = {lane_identity(item, index): work_status(item)
+                   for index, item in enumerate(items)}
+    held_pairs = [(index, item) for index, item in enumerate(items) if has_external_evidence(item)]
+    runnable_pairs = [(index, item) for index, item in enumerate(items)
+                      if _runnable_lane(item) and not any(
+                          lane_status.get(dependency) not in {None, "COMPLETED"}
+                          for dependency in lane_dependencies(item))]
+    return lane_status, held_pairs, runnable_pairs
 
 
 def lane_descriptor(item, position):
@@ -474,6 +598,199 @@ def lane_guidance(doc, lane, item=None):
     action = lane_text(action or doc.get("nextAction") or "the next authorized acceptance check", 180)
     parts.append(f"next authorized check: {action}")
     return "; ".join(parts) + "."
+
+
+def copyable_resume_hint(doc, state_sha256):
+    hint = (f"AWX_RESUME {doc['taskId']} {doc['instructionRef']} "
+            f"{doc['revision']} {state_sha256}")
+    return hint if RESUME_REQUEST.fullmatch(hint) else None
+
+
+def resume_hint_unavailable_reason(doc, state_sha256):
+    task = doc.get("taskId")
+    instruction = doc.get("instructionRef")
+    revision = doc.get("revision")
+    if not isinstance(task, str) or not IDENTITY.fullmatch(task):
+        return "taskId-outside-resume-grammar"
+    if not isinstance(instruction, str) or not re.fullmatch(r"user:[^\s]{1,256}", instruction):
+        return "instructionRef-outside-resume-grammar"
+    if (isinstance(revision, bool) or not isinstance(revision, int)
+            or not re.fullmatch(r"[1-9][0-9]{0,9}", str(revision))):
+        return "revision-outside-resume-grammar"
+    if not isinstance(state_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", state_sha256):
+        return "stateSha256-outside-resume-grammar"
+    return "generated-hint-outside-resume-grammar"
+
+
+def sanitized_next_probe(probe):
+    if not isinstance(probe, dict):
+        return None
+    clean = {}
+    for key in sorted(probe):
+        if not isinstance(key, str) or len(key) > 64:
+            continue
+        value = probe[key]
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            clean[key] = value
+    return clean or None
+
+
+def continuity_lane_descriptor(item, position):
+    lane = lane_descriptor(item, position)
+    if not isinstance(item, dict):
+        return lane
+    probe = sanitized_next_probe(item.get("nextProbe"))
+    if probe is not None:
+        lane["nextProbe"] = probe
+    if isinstance(item.get("resumeWhen"), str) and item["resumeWhen"].strip():
+        lane["resumeWhen"] = lane_text(item["resumeWhen"], 240)
+    dependencies = sorted(lane_dependencies(item))
+    if dependencies:
+        lane["dependencies"] = dependencies
+    return lane
+
+
+def compaction_continuity(doc, state_path, state_sha256):
+    remaining = doc["remaining"] + doc["blockers"]
+    _, held_pairs, runnable_pairs = lane_partition(remaining)
+    held_positions = {index for index, _ in held_pairs}
+    runnable_positions = {index for index, _ in runnable_pairs}
+    lanes = []
+    for index, item in enumerate(remaining):
+        lane = continuity_lane_descriptor(item, index)
+        lane["runnable"] = index in runnable_positions
+        lane["held"] = index in held_positions
+        lanes.append(lane)
+    run_ids = {lane["id"]: lane["runId"] for lane in lanes if "runId" in lane}
+    next_probe = next((lane["nextProbe"] for lane in lanes if lane["runnable"] and "nextProbe" in lane),
+                      next((lane["nextProbe"] for lane in lanes if "nextProbe" in lane), None))
+    hint = copyable_resume_hint(doc, state_sha256)
+    continuity = {
+        "statePath": state_path,
+        "stateSha256": state_sha256,
+        "copyableResumeHint": hint,
+        "runnableLaneIds": [lane_identity(item, index) for index, item in runnable_pairs],
+        "heldLaneIds": [lane_identity(item, index) for index, item in held_pairs],
+        "runIds": run_ids,
+        "nextProbe": next_probe,
+        "lanes": lanes,
+    }
+    if hint is None:
+        continuity["resumeHintUnavailableReason"] = resume_hint_unavailable_reason(doc, state_sha256)
+    return continuity
+
+
+def checkpoint_resume_details(root, task):
+    relative = (TASKS / task / "state.md").as_posix()
+    details = {"statePath": relative}
+    try:
+        checkpoint = task_path(root, task)
+        digest = doctor.file_digest(checkpoint)
+        doc = doctor.read_contract(checkpoint)
+    except (OSError, ValueError, TypeError, KeyError):
+        details["checkpointReadable"] = False
+        return details, None
+    details.update(checkpointReadable=True, revision=doc["revision"], stateSha256=digest,
+                   taskStatus=doc["taskStatus"],
+                   resumeHintFormat="AWX_RESUME <taskId> <instructionRef> <revision> <stateSha256>")
+    return details, doc
+
+
+def contract_mismatch_fields(binding, doc):
+    mismatches = []
+    if doc["taskId"] != binding["task"]:
+        mismatches.append("taskId")
+    if doc["instructionRef"] != binding["instruction"]:
+        mismatches.append("instructionRef")
+    if binding.get("intentSha256", intent_digest(doc)) != intent_digest(doc):
+        mismatches.append("intentSha256")
+    if not set(binding.get("requiredDeliveries", [])) <= set(required_deliveries(doc)):
+        mismatches.append("requiredDeliveries")
+    return mismatches
+
+
+def recovery_hint_output(kind, **details):
+    hint = {"schema": "completion-recovery-hint/v1", "kind": kind, "authorizing": False}
+    hint.update({key: value for key, value in details.items() if value is not None})
+    return {"recoveryHint": hint}
+
+
+def unarmed_recovery_hint(platform, session, execution):
+    return recovery_hint_output(
+        "UNARMED",
+        platform=platform,
+        session=session,
+        execution=execution,
+        resumeHintFormat="AWX_RESUME <taskId> <instructionRef> <revision> <stateSha256>",
+        evidenceNeeded=["active task checkpoint", "taskId", "instructionRef", "revision", "stateSha256"],
+        resumeCondition=("Rebind only through an exact active AWX_RESUME request or an explicitly armed "
+                         "managed turn inside the user-approved scope; this diagnostic grants no authority."),
+    )
+
+
+def stale_recovery_hint(root, binding):
+    details = {"task": binding["task"]}
+    try:
+        checkpoint_details, doc = checkpoint_resume_details(root, binding["task"])
+        details.update(checkpoint_details)
+        if checkpoint_details.get("checkpointReadable"):
+            details["contractMismatches"] = contract_mismatch_fields(binding, doc)
+    except (TypeError, KeyError, ValueError):
+        details["checkpointReadable"] = False
+    details.update(
+        evidenceNeeded=["current checkpoint preimage", "exact contract mismatch field",
+                        "explicit user-approved resume or rebind scope"],
+        resumeCondition=("Reconcile the recorded contract with the checkpoint, then rebind only through "
+                         "exact AWX_RESUME validation or a new explicitly armed turn; this diagnostic "
+                         "grants no authority."),
+    )
+    return recovery_hint_output("STALE", **details)
+
+
+def anchor_mismatch_recovery_hint(root, binding, anchored, execution):
+    mismatches = []
+    if anchored.get("execution", execution) != execution:
+        mismatches.append("execution")
+    for field in ("task", "instruction", "environment", "intentSha256", "fleetManifest"):
+        if anchored.get(field) != binding.get(field):
+            mismatches.append(field)
+    details = {"task": binding["task"], "eventExecution": execution,
+               "anchorExecution": anchored.get("execution"), "mismatchedFields": mismatches}
+    try:
+        checkpoint_details, _ = checkpoint_resume_details(root, binding["task"])
+        details.update(checkpoint_details)
+    except (TypeError, KeyError, ValueError):
+        details["checkpointReadable"] = False
+    details.update(
+        evidenceNeeded=["matching anchored execution", "unchanged task/instruction/environment/intent",
+                        "explicit rebind evidence when the anchor is stale"],
+        resumeCondition=("Use the currently anchored execution or rebind only after exact checkpoint "
+                         "validation inside the user-approved scope; this diagnostic grants no authority."),
+    )
+    return recovery_hint_output("ANCHOR_MISMATCH", **details)
+
+
+def fleet_continue_cap_receipt(binding, digest, seen):
+    run_ids = {job["id"]: job["run_id"] for job in digest.get("jobs", [])
+               if isinstance(job, dict) and isinstance(job.get("id"), str) and job.get("run_id")}
+    resume_condition = ("Review the fleet manifest and checkpoint evidence, then start a fresh "
+                        "explicitly armed continuation only inside user-approved scope; do not "
+                        "continue this binding silently.")
+    receipt = {
+        "schema": "completion-fleet-cap-receipt/v1",
+        "kind": "FLEET_CONTINUE_CAP",
+        "authorizing": False,
+        "task": binding["task"],
+        "statePath": (TASKS / binding["task"] / "state.md").as_posix(),
+        "fleetManifest": binding["fleetManifest"],
+        "continuationCount": len(seen),
+        "cap": MAX_CONTINUATIONS,
+        "counts": digest.get("counts", {}),
+        "runIds": run_ids,
+        "resumeCondition": resume_condition,
+        "resumeWhen": resume_condition,
+    }
+    return {"receipt": receipt}
 
 
 def check_source_attestation(root, doc, sources, verified_images=None, accept_delivery=None):
@@ -551,13 +868,7 @@ def assess(root, binding):
     if doc["remaining"] or doc["blockers"]:
         remaining = doc["remaining"] + doc["blockers"]
         counts = dict(Counter(work_status(item) for item in remaining))
-        held_pairs = [(index, item) for index, item in enumerate(remaining) if has_external_evidence(item)]
-        lane_status = {lane_identity(item, index): work_status(item)
-                       for index, item in enumerate(remaining)}
-        runnable_pairs = [(index, item) for index, item in enumerate(remaining)
-                          if _runnable_lane(item) and not any(
-                              lane_status.get(dependency) not in {None, "COMPLETED"}
-                              for dependency in lane_dependencies(item))]
+        _, held_pairs, runnable_pairs = lane_partition(remaining)
         status = "BLOCKED" if not runnable_pairs else "CONTINUE"
         result = {**result, "status": status, "remaining": counts}
         if status == "CONTINUE" and held_pairs and runnable_pairs:
@@ -903,7 +1214,9 @@ def continue_bound_fleet(root, session):
             "manifest": binding["fleetManifest"], "progress": bound_fleet_signature(digest),
         })
         seen = binding.setdefault("fleetSeen", [])
-        if signature in seen or len(seen) >= MAX_CONTINUATIONS:
+        if len(seen) >= MAX_CONTINUATIONS:
+            return fleet_continue_cap_receipt(binding, digest, seen)
+        if signature in seen:
             return {}
         seen.append(signature)
         save_binding(anchor, binding)
@@ -930,9 +1243,23 @@ def hook(root, platform, event):
         if codex_stop_disposition(event, lane_ids, include_message=not armed) == "stop":
             return {}
     if not armed:
+        if platform == "agy":
+            signal = str(event.get("terminationReason") or "") + " " + str(event.get("error") or "")
+            if AGY_NO_HANDOFF.search(signal):
+                return {}
         if platform == "codex" and os.environ.get("AWX_DISABLE_AUTO_FLEET_GATE") != "1":
-            return continue_bound_fleet(root, key[0])
-        return {}
+            fleet = continue_bound_fleet(root, key[0])
+            if fleet:
+                return fleet
+            anchor_store = binding_store(root, platform, key[0], "session-anchor")
+            if anchor_store.state_path.is_file():
+                try:
+                    anchored = get_binding(anchor_store)
+                except ValueError:
+                    anchored = None
+                if anchored and anchored.get("fleetManifest"):
+                    return {}
+        return unarmed_recovery_hint(platform, key[0], key[1])
     anchor = (binding_store(root, platform, key[0], "session-anchor")
               if platform == "codex" and key[1] != "session-anchor" else None)
     with anchor.mutex(blocking=False) if anchor else nullcontext(), store.mutex(blocking=False):
@@ -944,7 +1271,7 @@ def hook(root, platform, event):
                          or any(anchored.get(field) != binding.get(field)
                                 for field in ("task", "instruction", "environment", "intentSha256",
                                               "fleetManifest"))):
-            return {}
+            return anchor_mismatch_recovery_hint(root, binding, anchored, key[1])
         if platform == "agy" and event["terminationReason"] not in AGY_NORMAL_STOPS:
             binding["closed"] = True
             save_binding(store, binding)
@@ -977,6 +1304,8 @@ def hook(root, platform, event):
                 save_binding(store, binding)
             elif migrated:
                 save_binding(progress_store, progress)
+            if token is None and result.get("status") == "STALE":
+                return stale_recovery_hint(root, binding)
             return {}
         if token not in seen:
             seen.append(token)

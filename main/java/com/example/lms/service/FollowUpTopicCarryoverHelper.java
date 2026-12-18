@@ -30,6 +30,38 @@ import java.util.regex.Pattern;
  * {@code "Assistant:"} 라인의 마크다운/인용 표식을 정리한 뒤 보조 후보로 활용한다.</p>
  */
 public final class FollowUpTopicCarryoverHelper {
+    private static final Pattern ORDINAL_REFERENCE = Pattern.compile(
+            "^\\s*(?:그\\s*중(?:에서)?\\s*|그\\s*)?(첫|두|[12])\\s*번째\\s*(?:것|거|제품|대상|항목)?(?:의|은|는|을|를|만|도|이|가)?(?:\\s|[?.!]|$)");
+    private static final String SUBJECT = "([\\p{L}\\p{N}][\\p{L}\\p{N}+#_.-]{0,63}?)";
+    private static final Pattern ORDERED_PAIR = Pattern.compile(
+            "^\\s*(?:정정\\s*[:：]?\\s*)?(?:첫|1)\\s*번째(?:는|가)?\\s*[:：]?\\s*" + SUBJECT
+            + "\\s*[,，]\\s*(?:두|2)\\s*번째(?:는|가)?\\s*[:：]?\\s*" + SUBJECT
+            + "(?:이야|야|입니다|이다)?[.!]?\\s*(?:([^.!?\\n]{1,80}?)(?:을|를)\\s*비교[^.!?\\n]*[.!]?)?\\s*$");
+    private static final Pattern COMPARISON_PAIR = Pattern.compile(
+            "^\\s*" + SUBJECT + "(?:와|과)\\s*" + SUBJECT + "의\\s+([^.!?\\n]{1,80}?)(?:을|를)\\s*[^.!?\\n]*비교[^.!?\\n]*[.!?]?\\s*$");
+
+    public static boolean isOrdinalReference(String question) {
+        return question != null && question.length() <= 240 && ORDINAL_REFERENCE.matcher(question).find()
+                && !startsNewTopic(question)
+                && !NoEvidenceChatFallback.isExplicitNoAdditionalSearch(question);
+    }
+
+    public static String ordinalSubject(String prior, String question) {
+        if (prior == null || !isOrdinalReference(question) || prior.length() > 320 || startsNewTopic(prior)) return null;
+        var ordinal = ORDINAL_REFERENCE.matcher(question);
+        if (!ordinal.find()) return null;
+        var pair = ORDERED_PAIR.matcher(prior);
+        if (!pair.matches()) {
+            pair = COMPARISON_PAIR.matcher(prior);
+            if (!pair.matches()) return null;
+        }
+        if (pair.group(1).equalsIgnoreCase(pair.group(2))) return null;
+        String topic = pair.group(3);
+        if (topic != null && (topic.contains("번째") || topic.matches(".*(?:과|와)\\s+.*"))) return null;
+        String selected = pair.group("첫".equals(ordinal.group(1)) || "1".equals(ordinal.group(1)) ? 1 : 2);
+        return topic == null ? selected : selected + " " + topic.strip();
+    }
+
 
     private FollowUpTopicCarryoverHelper() {
     }
@@ -117,6 +149,8 @@ public final class FollowUpTopicCarryoverHelper {
                     + "(?:(?:새(?:로운)?|다른)\\s+(?:주제|이야기|얘기|질문)|화제\\s+전환"
                     + "|(?:new|different|unrelated)\\s+topic|switch\\s+topics?)"
                     + "(?:(?=$|\\s*[:：,.!?])|\\s*(?:하자|해\\s*보자|할게|물어볼게)(?=$|[\\s:：,.!?]))"
+                    + "|(?:아까|이전|앞서)\\h+[^.!?\\n]{1,60}?(?:얘기|이야기|주제)(?:는|를|은|을)?\\h*그만\\h*하고"
+                    + "[,，\\h]+(?:지금은|이제는|대신)\\h+"
                     + "|(?:(?:새(?:로운)?|다른)\\s+주제로|주제(?:를)?\\s+바꿔(?:서)?|화제(?:를)?\\s+바꿔(?:서)?)(?=$|[\\s:：,.!?]))");
     private static final Pattern BARE_ELLIPTICAL_FOLLOWUP_PATTERN = Pattern.compile(
             "^[^?!.]{2,20}(?:은|는|도)\\s*\\?+$");
@@ -1150,7 +1184,7 @@ public final class FollowUpTopicCarryoverHelper {
                 return true;
             }
         }
-        return REFERENCE_REJECTION.matcher(text).matches()
+        return startsNewTopic(text) || REFERENCE_REJECTION.matcher(text).matches()
                 || ENGLISH_SHIFT_PATTERN.matcher(lower).find()
                 || hasExplicitEntityNegation(topicText);
     }

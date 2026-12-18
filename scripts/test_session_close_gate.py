@@ -27,14 +27,29 @@ def _write(path: Path, text: str) -> Path:
 
 
 def _lease(tmp: Path, topic: str, task: str, targets: list[str],
-           expires: str = "2999-01-01T00:00:00+00:00") -> dict:
+           expires: str = "2999-01-01T00:00:00+00:00", lease_id: str | None = None) -> dict:
     data = {
         "topic": topic, "taskIdHash": g._sha256_text(task), "ownerId": "other-agent",
         "expiresAtUtc": expires, "targetPaths": targets,
     }
+    if lease_id:
+        data["leaseId"] = lease_id
     _write(tmp / "__patch_drop__" / "source-edit-locks" / f"{topic}.lock" / "lease.json",
            json.dumps(data))
     return data
+
+
+def _heartbeat(tmp: Path, topic: str, lease_id: str,
+               renewed: datetime, expires: datetime) -> Path:
+    lease_file = tmp / "__patch_drop__" / "source-edit-locks" / f"{topic}.lock" / "lease.json"
+    data = {
+        "leaseId": lease_id,
+        "leaseFingerprint": hashlib.sha256(lease_file.read_bytes()).hexdigest(),
+        "renewedAtUtc": renewed.isoformat(),
+        "expiresAtUtc": expires.isoformat(),
+    }
+    return _write(tmp / "__patch_drop__" / "source-edit-heartbeats" / f"{lease_id}.json",
+                  json.dumps(data))
 
 
 def _journal(tmp: Path, task: str, status: str, scope: list[str]) -> Path:
@@ -98,6 +113,101 @@ class CheckStartTest(GateFixture):
         self.assertTrue(verdict.startswith("HOLD:hot-file-lease-overlap"), verdict)
         self.assertIn("foreign-lease", detail["blockers"][0])
 
+    def test_heartbeat_aware_lease_oracle_replaces_raw_expiry(self):
+        now = datetime.now(timezone.utc)
+        lease_id = "a" * 32
+        task = "heartbeat-task"
+        _journal(self.root, task, "in_progress", ["scripts/x.py"])
+        _lease(self.root, "heartbeat-lease", task, ["scripts/x.py"],
+               expires=(now - timedelta(hours=1)).isoformat(), lease_id=lease_id)
+        _heartbeat(self.root, "heartbeat-lease", lease_id,
+                   now - timedelta(minutes=1), now + timedelta(hours=1))
+        _lease(self.root, "expired-control", "other-task", ["scripts/y.py"],
+               expires=(now - timedelta(hours=1)).isoformat())
+        leases = {row["_topic"]: row for row in g._load_leases()}
+        self.assertEqual(leases["heartbeat-lease"]["_leaseState"], "active")
+        self.assertFalse(leases["heartbeat-lease"]["_expired"])
+        self.assertEqual(leases["expired-control"]["_leaseState"], "expired")
+        self.assertTrue(leases["expired-control"]["_expired"])
+        manifest = _write(self.root / "targets.json",
+                          '{"targets":[{"path":"scripts/x.py","sha256":null}]}')
+        verdict, code, detail = g.check_start(manifest, task)
+        self.assertEqual((verdict, code), ("GO", 0), detail)
+
+    def test_load_leases_uses_single_oracle_snapshot_when_file_changes(self):
+        task = "snapshot-task"
+        disk_doc = _lease(self.root, "snapshot-lease", task, ["scripts/disk-copy.py"])
+        snapshot = dict(disk_doc)
+        snapshot.update({
+            "ownerId": "snapshot-owner",
+            "taskIdHash": "snapshot-hash",
+            "expiresAtUtc": "2999-01-01T00:00:00+00",
+            "targetPaths": ["scripts\\snapshot-copy.py"],
+        })
+        lease_file = (self.root / "__patch_drop__" / "source-edit-locks"
+                      / "snapshot-lease.lock" / "lease.json")
+        calls = []
+
+        def oracle_snapshot(lock_dir):
+            calls.append(lock_dir)
+            return "active", dict(snapshot)
+
+        original_read_bytes = Path.read_bytes
+
+        def read_bytes(path):
+            if path == lease_file:
+                raise AssertionError("lease.json read outside oracle snapshot")
+            return original_read_bytes(path)
+
+        with mock.patch.object(g.risk_tier_oracle, "lease_state_for_lock",
+                               side_effect=oracle_snapshot), \
+                mock.patch.object(Path, "read_bytes", read_bytes):
+            leases = g._load_leases()
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], lease_file.parent)
+        self.assertEqual(len(leases), 1)
+        row = leases[0]
+        self.assertEqual(row["ownerId"], "snapshot-owner")
+        self.assertEqual(row["taskIdHash"], "snapshot-hash")
+        self.assertEqual(row["expiresAtUtc"], "2999-01-01T00:00:00+00")
+        self.assertEqual(row["targetPaths"], ["scripts\\snapshot-copy.py"])
+        self.assertEqual(row["_targetPaths"], ["scripts/snapshot-copy.py"])
+        self.assertEqual(row["_leaseState"], "active")
+        self.assertFalse(row["_expired"])
+        self.assertFalse(row.get("_unreadable", False))
+
+    def test_hour_only_offset_active_lease_is_active(self):
+        _lease(self.root, "hour-active", "hour-active-task", ["scripts/x.py"],
+               expires="2999-01-01T00:00:00+00")
+        leases = {row["_topic"]: row for row in g._load_leases()}
+        row = leases["hour-active"]
+        self.assertEqual(row["_leaseState"], "active")
+        self.assertFalse(row["_expired"])
+        self.assertFalse(row.get("_unreadable", False))
+
+    def test_hour_only_offset_expired_lease_is_expired(self):
+        _lease(self.root, "hour-expired-zulu", "hour-expired-task", ["scripts/x.py"],
+               expires="2000-01-01T00:00:00+00")
+        _lease(self.root, "hour-expired-negative", "hour-expired-task", ["scripts/y.py"],
+               expires="2000-01-01T00:00:00-05")
+        leases = {row["_topic"]: row for row in g._load_leases()}
+        for topic in ("hour-expired-zulu", "hour-expired-negative"):
+            with self.subTest(topic=topic):
+                row = leases[topic]
+                self.assertEqual(row["_leaseState"], "expired")
+                self.assertTrue(row["_expired"])
+                self.assertFalse(row.get("_unreadable", False))
+
+    def test_naive_expiry_is_unreadable_even_when_future(self):
+        _lease(self.root, "naive-expiry", "naive-expiry-task", ["scripts/x.py"],
+               expires="2999-01-01T00:00:00")
+        leases = {row["_topic"]: row for row in g._load_leases()}
+        row = leases["naive-expiry"]
+        self.assertEqual(row["_leaseState"], "unreadable")
+        self.assertTrue(row["_unreadable"])
+        self.assertFalse(row["_expired"])
+
 
 class CloseTest(GateFixture):
     def _closed_setup(self, task: str):
@@ -117,6 +227,36 @@ class CloseTest(GateFixture):
         self.assertEqual(detail["goalCompletion"], "NOT_PROVEN")
         self.server.assert_not_called()
         self.process.assert_not_called()
+
+    def test_closure_truth_split_exposes_open_not_run_and_hold(self):
+        for status, reason in (("NOT_RUN", "server absent"), ("HOLD", "owner review deferred")):
+            with self.subTest(status=status):
+                task = "truth-split-" + status.lower().replace("_", "-")
+                _journal(self.root, task, "closed", ["scripts/x.py"])
+                _report(self.root, task, "## Acceptance\n- A1 PASS\n- A2 %s %s\n" % (status, reason))
+                _write(g.JOURNAL_ROOT / task / "tests" / "test_x.exit0.log", "ok")
+                verdict, code, detail = g.close_gate(task, root=self.root, changed=set())
+                self.assertEqual((verdict, code), ("PASS", 0), detail)
+                self.assertEqual(detail["closureStatus"], "SAFE_CLOSED")
+                self.assertEqual(detail["closureSafety"], "SAFE_CLOSED")
+                self.assertEqual(detail["acceptanceCompletion"], "HAS_" + status)
+                self.assertEqual(detail["acceptanceStatus"], detail["acceptanceCompletion"])
+                self.assertEqual(detail["openAcceptance"],
+                                 [{"id": "A2", "status": status, "reason": reason}])
+                self.assertEqual(detail["goalCompletion"], "NOT_PROVEN")
+
+    def test_open_acceptance_missing_item_stays_separate_from_closure_safety(self):
+        task = "truth-split-missing"
+        _journal(self.root, task, "closed", ["scripts/x.py"])
+        _report(self.root, task, "## Acceptance\n- A1 PASS\n")
+        _write(g.JOURNAL_ROOT / task / "tests" / "test_x.exit0.log", "ok")
+        verdict, code, detail = g.close_gate(task, root=self.root, changed=set(),
+                                             required_acceptance=["A1", "A2"])
+        self.assertEqual((verdict, code), ("BLOCKED:2_report_acceptance", 1), detail)
+        self.assertEqual(detail["closureSafety"], "SAFE_CLOSED")
+        self.assertEqual(detail["acceptanceCompletion"], "FAIL")
+        self.assertEqual(detail["openAcceptance"], [{"id": "A2", "status": "MISSING"}])
+        self.assertEqual(detail["goalCompletion"], "NOT_PROVEN")
 
     def test_close_blocked_foreign_lease_modified(self):
         task = "demo-task-dddddddd"

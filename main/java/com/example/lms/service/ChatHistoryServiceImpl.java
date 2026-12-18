@@ -594,6 +594,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
             return null;
         }
 
+        // Stream workers verify the session owner after this read-only transaction closes.
+        org.hibernate.Hibernate.initialize(session.getAdministrator());
         int limit = ChatHistoryService.clampSessionDetailLimit(requestedLimit);
         List<ChatMessage> list = new java.util.ArrayList<>(
                 messageRepository.findNewestWindowBySessionId(

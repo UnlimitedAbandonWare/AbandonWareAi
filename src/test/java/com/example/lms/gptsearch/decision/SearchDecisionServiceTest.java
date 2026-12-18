@@ -15,6 +15,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class SearchDecisionServiceTest {
     private final SearchDecisionService decisions = new SearchDecisionService();
 
+    @Test
+    void suppliedPlansAndInterviewQuotesDoNotNeedResearchUnlessRequested() {
+        for (String text : List.of(
+                "내일 저녁에 책을 가져간다고 동료에게 보낼 문자를 두 문장으로 써 줘.",
+                "면접관이야. 지원자가 ‘요청 기록부터 대조했다’고 했어. 구체적인 후속 질문 하나를 만들어 줘.")) {
+            assertFalse(decisions.decideForPublicChatSurface(text, SearchMode.AUTO, 5).shouldSearch(), text);
+            assertTrue(decisions.decideForPublicChatSurface(text + " 공식 문서도 찾아줘.", SearchMode.AUTO, 5)
+                    .shouldSearch(), text);
+        }
+    }
+
     @AfterEach
     void clearTrace() {
         TraceStore.clear();
@@ -294,6 +305,37 @@ class SearchDecisionServiceTest {
     }
 
     @Test
+    void socialConversationDoesNotNeedCurrentFacts() {
+        assertLocalUnlessEvidenceRequested("안녕하세요. 오늘은 그냥 가볍게 얘기하고 싶어요.");
+        assertLocalUnlessEvidenceRequested("안녕! 그냥 잠깐 수다 나누고 싶어.");
+    }
+
+    @Test
+    void restylingTheSameMessageUsesTheConversation() {
+        assertLocalUnlessEvidenceRequested("같은 내용인데 가게 직원에게 보여 줄 존댓말로 바꿔 줘.");
+        assertLocalUnlessEvidenceRequested("같은 문장을 반말로 고쳐 주세요.");
+    }
+
+    private void assertLocalUnlessEvidenceRequested(String query) {
+        assertFalse(decisions.decideForPublicChatSurface(query, SearchMode.AUTO, 5).shouldSearch(), query);
+        assertTrue(decisions.decideForPublicChatSurface(query + " 오늘 뉴스도 공식 출처와 함께 찾아줘.",
+                SearchMode.AUTO, 5).shouldSearch(), query);
+    }
+
+    @Test
+    void suppliedIngredientsNeedNoLookupUnlessTheUserRequestsEvidence() {
+        for (String question : List.of("집에 토마토소스랑 식빵만 있어. 간식 하나만 추천해 줘.",
+                "냉장고에 감자와 양파만 남았어. 요리 하나 골라 줘.")) {
+            assertFalse(decisions.decideForPublicChatSurface(question, SearchMode.AUTO, 5).shouldSearch());
+            assertFalse(SearchDecisionService.shouldAdmitDefaultPublicAutoLightWebSearch(
+                    question, SearchMode.AUTO, null));
+            assertTrue(decisions.decideForPublicChatSurface(question + " 공식 출처와 함께 알려줘.",
+                    SearchMode.AUTO, 5).shouldSearch());
+            assertTrue(decisions.decideForPublicChatSurface(question, SearchMode.FORCE_LIGHT, 5).shouldSearch());
+        }
+    }
+
+    @Test
     void publicChatSurfaceExplainsStableTopicsDirectlyAndPreservesEvidenceRoutes() {
         for (String question : List.of(
                 "국가 뭐야?",
@@ -376,6 +418,32 @@ class SearchDecisionServiceTest {
         assertEquals(DynamicRagRoute.DIRECT_ANSWER, withBase.effective().route());
         assertEquals("DIRECT_ANSWER", TraceStore.get("chat.search.baseRoute"));
     }
+
+    @Test
+    void basicPolygonCountsUseStableKnowledgeWithoutSuppressingEvidenceRequests() {
+        String triangle = "삼각형의 변은 몇 개인가요? 한 문장으로 답해 주세요.";
+        for (String question : List.of(
+                triangle,
+                "삼각형의 변은 몇 개인가요?",
+                "정사각형은 꼭짓점이 몇 개야?",
+                "오각형에는 모서리가 몇 개 있나요?",
+                "육각형의 각의 개수는?")) {
+            var choice = decisions.decideForPublicChatSurfaceWithBase(question, SearchMode.AUTO, 6);
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, choice.baseRoute(), question);
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, choice.effective().route(), question);
+            assertEquals("stable_general_knowledge", choice.effective().reason(), question);
+            assertFalse(choice.effective().shouldSearch(), question);
+        }
+
+        for (String question : List.of(
+                "삼각형의 변은 몇 개인가요? 웹 검색해서 출처를 인용해 주세요.",
+                "오늘 한국 최신 뉴스에 공식 출처를 인용해 주세요.",
+                "국민연금 수급자는 몇 명인가요? 한 문장으로 답해 주세요.")) {
+            assertTrue(decisions.decideForPublicChatSurface(question, SearchMode.AUTO, 6).shouldSearch(), question);
+        }
+        assertTrue(decisions.decideForPublicChatSurface(triangle, SearchMode.FORCE_LIGHT, 6).shouldSearch());
+    }
+
 
     @Test
     void stableCivicDefinitionsSkipLightPrefetchButStillHonorExplicitSearch() {

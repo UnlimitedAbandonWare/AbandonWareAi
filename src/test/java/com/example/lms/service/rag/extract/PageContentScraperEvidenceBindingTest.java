@@ -318,6 +318,69 @@ class PageContentScraperEvidenceBindingTest {
     }
 
     @Test
+    void keepsThePublisherDateWithTheSameNewsArticleAndItsOriginalClaim() throws Exception {
+        String url = "https://example.org/news/water-supply";
+        String snippet = "The utility restored the town's water supply on December 12.";
+        var publisher = mock(Connection.class, RETURNS_SELF);
+        var response = mock(Connection.Response.class);
+        when(publisher.execute()).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        when(response.parse()).thenReturn(org.jsoup.Jsoup.parse("""
+                <meta property="og:url" content="https://example.org/news/water-supply">
+                <meta property="article:published_time" content="2026-12-14T09:00:00+09:00">
+                <meta property="article:modified_time" content="2026-12-15T09:00:00+09:00">
+                <article>The utility restored the town's water supply on December 12.</article>
+                """, url));
+        var scraper = new PageContentScraper() {
+            @Override protected Connection openConnection(String target) {
+                assertEquals(url, target);
+                return publisher;
+            }
+            @Override protected void validatePublicTarget(URI target) { }
+        };
+        var article = dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(
+                snippet, dev.langchain4j.data.document.Metadata.from(java.util.Map.of("url", url, "provider", "brave"))));
+        TraceStore.clear();
+        try {
+            var content = emptySearch(scraper).hydratePublisherPassage(
+                    "오늘의 주요 뉴스는 뭐야? 각 기사의 발행일과 원문 링크도 알려 줘.", java.util.List.of(article),
+                    2_500L, java.util.Map.of()).get(0);
+            assertEquals(url, content.textSegment().metadata().getString("url"));
+            assertEquals("2026-12-14T09:00+09:00", content.textSegment().metadata().getString("publishedAt"));
+            assertTrue(content.textSegment().text().contains("Article publication time (publisher): 2026-12-14"));
+            assertTrue(content.textSegment().text().contains(snippet));
+            assertFalse(content.textSegment().text().contains("2026-12-15"));
+            verify(publisher).execute();
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "<meta property='article:modified_time' content='2026-12-14'>",
+            "<meta property='article:published_time' content='2026-12-14T09:00:00'>",
+            "<link rel='canonical' href='/other'><meta property='article:published_time' content='2026-12-14'>",
+            "<meta property='article:published_time' content='2026-12-14'>"
+                    + "<meta property='article:published_time' content='2026-12-13'>"
+    })
+    void ignoresAmbiguousOrUnboundArticleDates(String metadata) throws Exception {
+        String url = "https://example.org/news/water-supply";
+        var publisher = mock(Connection.class, RETURNS_SELF);
+        var response = mock(Connection.Response.class);
+        when(publisher.execute()).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        when(response.parse()).thenReturn(org.jsoup.Jsoup.parse(metadata + "<article>Article text.</article>", url));
+        var scraper = new PageContentScraper() {
+            @Override protected Connection openConnection(String target) { return publisher; }
+            @Override protected void validatePublicTarget(URI target) { }
+        };
+
+        assertNull(scraper.fetchEvidencePage(url, 2_500, false).publishedAt());
+        verify(publisher).execute();
+    }
+
+    @Test
     void separatesTerminalAccessFailuresFromAnUnavailableDocument() throws Exception {
         String url = "https://docs.example.org/release";
         Connection connection = mock(Connection.class, RETURNS_SELF);

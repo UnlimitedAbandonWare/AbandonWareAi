@@ -10,15 +10,16 @@
 안경 착용자가 Even Realities(G1/G2) 스마트 안경에서 음성 질문을 하면 렌즈 HUD에 **"Thinking..."(생각중)**이 표시됩니다. 이 상태에서 **10초 이내에 완결된 서버 응답이 도착하지 않으면 Even 앱의 자동 슬립 타이머 및 HTTP 타임아웃에 의해 "서버 응답없음"이 뜨며 화면이 즉시 꺼집니다.**
 
 ### 필수 수칙 4개:
-1. **응답 시간 8초 컷 (P95 < 8s, 권장 5~6s Fast Path):**
-   - 백엔드 내부의 24초 상한과 관계없이, G2 응답 경로는 검색(최대 2.5~3초) + 생성(최대 4초) 합산 **8초 이내**에 반드시 완료되어야 합니다.
+1. **응답 시간 8초 컷 (커스텀 Even Add Agent 경로 P95 < 8s, 권장 5~6s Fast Path):**
+   - owner-token/Add Agent 커스텀 경로는 검색(최대 2.5~3초) + 생성(최대 4초) 합산 **8초 이내**에 완료되어야 하며, 현재 구현 예산은 7.5초입니다.
+   - 일반 native `/api/chat/sync` 요청은 `X-Budget-Ms`가 없으면 24초 기본 예산을 사용하므로 이 8초 컷의 범위 밖입니다. 범위를 문서·테스트에 혼합하지 않습니다.
    - 7초 경과 시 대기하지 말고 즉시 핵심 요약 폴백(`G2AnswerBudget.fallbackText`)을 반환해야 합니다.
 2. **단일 동기식 JSON 응답 필수 (스트리밍 불가):**
    - Even AI Add Agent(OpenClaw) 규격은 SSE 스트리밍(`stream: true`)을 미지원(`UNSUPPORTED_STREAM`)합니다.
    - 첫 토큰을 흘려보내는 방식으로 화면을 유지할 수 없으므로, 완결된 단일 JSON(`choices[0].message.content`)을 빠르게 반환해야 합니다.
 3. **고속 모델 우선 바인딩:**
    - 긴 reasoning(추론) 시간이 소요되는 무거운 모델(`gpt-6.2-sol` 등)은 G2 응답 모델로 직접 바인딩하지 않습니다.
-   - 즉답형 초고속 모델(`chatgpt-oauth:gpt-5.6-luna`, `gpt-5.6-terra`)을 우선 적용합니다 (`main/resources/config/g2-agent.properties`).
+   - 현재 활성 바인딩은 `main/resources/config/g2-agent.properties`의 `awx.g2.agent.model=chatgpt-oauth:gpt-6-luna`입니다. 과거 `gpt-5.6-luna`/`gpt-5.6-terra` 예시는 historical evidence로만 사용합니다.
 4. **사용자 앱 설정 안내 연계:**
    - Even 앱의 `Settings → Even AI → Automatic Time Out` 기본값이 10초이므로, 필요 시 사용자에게 **20초·30초·Never**로 늘려 설정하도록 안내합니다.
 

@@ -69,6 +69,7 @@ public class StandardPromptBuilder implements PromptBuilder {
     @Override
     public String build(List<PromptContext> contexts, String question) {
         TraceStore.put("prompt.searchEvidenceRenderedCount", null);
+        TraceStore.put("prompt.citableEvidenceRenderedCount", null);
         // [FIX-C1] Null-safe: contexts/question 방어 + null 요소 스킵
         if (contexts == null) {
             contexts = java.util.Collections.emptyList();

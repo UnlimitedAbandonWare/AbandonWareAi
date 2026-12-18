@@ -705,8 +705,12 @@ public class QueryTransformer {
 
         var chatRun = com.example.lms.service.chat.ChatRunExecutionContext.current();
         boolean authOnly = com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth();
-        String cacheKey = authOnly ? "oauth\u0000" + prompt : prompt;
-        String flightKey = authOnly ? chatRun.redactedRunIdentity() + '\0' + cacheKey : cacheKey;
+        // The prompt alone cannot identify the OAuth model or the request's evidence scope.
+        // Keep completed rewrites and in-flight joins within the same authenticated run.
+        String cacheKey = authOnly ? "oauth\u0000"
+                + com.example.lms.service.chat.ChatRunExecutionContext.webCachePartition()
+                + '\0' + chatRun.redactedRunIdentity() + '\0' + prompt : prompt;
+        String flightKey = cacheKey;
         String cached = llmCache.getIfPresent(cacheKey);
         if (cached != null) {
             recordQtxCostZone("qtx.cache_hit", prompt, true, false);
@@ -820,6 +824,8 @@ public class QueryTransformer {
                 task = new FutureTask<>(ContextPropagation.wrap(() -> {
                     try {
                         String out = runLLM(prompt);
+                        // A successful get can return before the completion callback runs.
+                        inflightTasks.remove(p, createdTaskRef.get());
                         created.complete(out == null ? "" : out);
                     } catch (Throwable t) {
                         recordCachedLlmWorkerThrowable(prompt, t);
@@ -828,6 +834,7 @@ public class QueryTransformer {
                                     "promptSha1=" + com.abandonware.ai.agent.integrations.TextUtils.sha1(prompt),
                                     "swallowed");
                         }
+                        inflightTasks.remove(p, createdTaskRef.get());
                         created.complete("");
                     }
                 }), null);

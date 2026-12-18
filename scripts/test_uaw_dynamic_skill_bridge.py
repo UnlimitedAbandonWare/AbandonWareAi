@@ -22,6 +22,7 @@ import time
 import unittest
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -190,15 +191,46 @@ class TestDotToolPickIntegration(_TmpSessions):
         self.assertEqual(out["executionStatus"], "NOT_RUN")
 
     def test_pick_failsafe_on_bridge_error(self):
-        # 브릿지가 예외를 던져도 정적 pick 경로는 100% 유지된다.
-        import unittest.mock as mock
         with mock.patch.object(uaw, "rank_skills",
-                               side_effect=RuntimeError("boom")):
-            out = dtp.pick(ROOT, "db check lmsdb")
+                               side_effect=RuntimeError("boom")) as rank:
+            out = dtp.pick(ROOT, "db check lmsdb", uaw_cached_only=False)
+        rank.assert_called_once()
         self.assertEqual(out["intent"], "db-check")
         self.assertEqual(out["primaryCommand"],
                          "python -B scripts/db_agent.py preset "
                          "nova-focus|lens-settings|counts")
+
+    def test_use_proxy_does_not_override_stronger_match(self):
+        cache = {"generatedEpoch": time.time(), "totalUses": 100,
+                 "skills": {"web-search": {"uses": 100}}}
+        with mock.patch.object(uaw, "_load_cache", return_value=cache):
+            out = dtp.pick(ROOT, "db check lmsdb for channel counts. No web search.")
+        self.assertEqual(out["uawDynamic"]["rankedSkills"][0], "web-search")
+        self.assertEqual(out["intent"], "db-check")
+        self.assertEqual(out["executionStatus"], "NOT_RUN")
+
+    def test_cached_only_pick_uses_one_snapshot_without_refresh(self):
+        cache = {"generatedEpoch": time.time(), "skills": {}}
+        with (mock.patch.object(uaw, "_load_cache", side_effect=[cache, None]) as read,
+              mock.patch.object(uaw, "observe_sessions", wraps=uaw.observe_sessions) as scan,
+              mock.patch.object(uaw, "_write_cache", wraps=uaw._write_cache) as write):
+            out = dtp.pick(ROOT, "db check lmsdb")
+        read.assert_called_once()
+        scan.assert_not_called()
+        write.assert_not_called()
+        self.assertIsNotNone(out.get("uawDynamic"))
+
+    def test_same_fit_routes_use_health_and_circuit(self):
+        entries = [(-2, 0, {"id": "alpha"}), (-2, 1, {"id": "beta"}),
+                   (-1, 2, {"id": "gamma"})]
+        scores = {"alpha": {"p": 0.81, "circuitOpen": True},
+                  "beta": {"p": 0.04}, "gamma": {"p": 0.15}}
+        with mock.patch.object(uaw, "rank_skills", return_value={"scores": scores}):
+            ranked, _ = dtp._uaw_reweight(ROOT, entries)
+            self.assertEqual([r[2]["id"] for r in ranked], ["beta", "alpha", "gamma"])
+            scores["alpha"]["circuitOpen"] = False
+            ranked, _ = dtp._uaw_reweight(ROOT, entries)
+        self.assertEqual([r[2]["id"] for r in ranked], ["alpha", "beta", "gamma"])
 
     def test_cli_still_works(self):
         self.assertEqual(dtp.main(["--table"]), 0)

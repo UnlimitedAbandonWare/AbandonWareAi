@@ -3,6 +3,8 @@
 - **기준 일시**: 2026-12-02 KST
 - **전환 기준 시각**: `2026-12-13T00:00:00+09:00` (Asia/Seoul, KST)
 
+> **[2026-12-16 POST-CUTOFF CLARIFICATION]** 전환 기준 시각은 이미 지났습니다. 이 문서의 future-tense 전환 문구는 historical implementation note로 읽고, 현재 새 Grok CLI automatic execution은 default blocked 상태를 전제로 합니다. 재활성화는 명시적 override와 별도 승인 없이는 하지 않습니다.
+
 ## 1. Gemini Flash 검색 보강 체계
 - `GeminiFlashSearchAugmenter`: 질의 확장(`SearchQueryConstraints.preserves` 보존 + 결정적 `AdaptiveSearchQueryVariants` 폴백), 정규화 URL·제목 기반 중복 제거(`dedupedCount`), 교차 근거 검증 및 호스트 상충 감지(`crossCheckedCount`, `conflictDetected`), 변동성·최신성 판별(`freshnessChecked`), 실패 시 1회 유한 재탐색(`shouldReexplore`, `401/403/429` 비재시도).
 - `GeminiGateway`는 공식 Gemini API의 `google_search` grounding을 사용한다. 검색 폴백 모델은 실행 설정 `gemini.gateway.search-rescue.allowed-models`에서 확인한다. 질의 확장은 기본값이 꺼진 `gemini.search.augmentation.expansion-enabled`와 검색 확장 목적별 플래그가 모두 켜져야 한다.

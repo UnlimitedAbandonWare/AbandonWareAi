@@ -107,6 +107,57 @@ class FinalAnswerPostProcessorCitationIntegrityTest {
     }
 
     @Test
+    void preservesMarkersInQuotedAndListCodeBlocksWithoutTreatingThemAsCitations() {
+        String body = "A sensor uses a capacitive element.";
+        for (String code : List.of(
+                "> ~~~java\n> [W2]\n> ~~~",
+                "- ~~~java\n  [W2]\n  ~~~",
+                "- > ~~~java\n  > [W2]\n  > ~~~")) {
+            String mixed = body + " [W1].\n\n" + code;
+            assertEquals(mixed, finish(mixed, List.of(SOURCE), true).content());
+
+            TraceStore.put("factVerifier.judgeUnavailable", true);
+            String onlyCode = body + "\n\n" + code.replace("W2", "W1");
+            var result = finish(onlyCode, List.of(SOURCE), false);
+            assertEquals(onlyCode, result.content());
+            assertFalse(result.memorySaveAllowed());
+        }
+    }
+
+    @Test
+    void detectsProseCitationAfterAnUnclosedListFenceEndsAtDedent() {
+        TraceStore.put("factVerifier.judgeUnavailable", true);
+        String body = "- Setup\n\n  ~~~java\n  [W2]\n\nThe sensor measures humidity [W1].";
+        var result = finish(body, List.of(SOURCE), false);
+        assertEquals("citation_verification_incomplete", result.reasonCode());
+        assertTrue(result.content().endsWith(body));
+        assertFalse(result.memorySaveAllowed());
+    }
+
+    @Test
+    void preservesPairedDisplayMathWithoutUsingItsMarkersOrHeadings() {
+        TraceStore.put("factVerifier.judgeUnavailable", true);
+        String equation = "A display example.\n\n$$\n[W1]\n$$";
+        assertEquals(equation, finish(equation, List.of(SOURCE), false).content());
+
+        for (String citedBody : List.of(
+                "Intro.\n\n$$\n### Sources\n$$\n\nThe sensor measures humidity [W1].",
+                "$$x\n### Sources\n$$\n\nClaim [W1].",
+                "\\[\n### Sources\n\\]\n\nClaim [W1].",
+                "Claim [W1]. An example is $[W2]$.",
+                "Claim [W1]. Escape: \\[W2].",
+                "The estimate is $5 and the sensor uses a capacitive element [W1].",
+                "The estimate is $5 [W1] and the upper price is $10.",
+                "Intro.\n\n$$\n\nClaim [W1].\n\n~~~txt\n$$\n[W2]\n~~~",
+                "\\[\n\nClaim [W1].\n\n~~~txt\n\\]\n[W2]\n~~~")) {
+            var result = finish(citedBody, List.of(SOURCE), false);
+            assertEquals("citation_verification_incomplete", result.reasonCode(), citedBody);
+            assertTrue(result.content().endsWith(citedBody));
+            assertFalse(result.memorySaveAllowed());
+        }
+    }
+
+    @Test
     void requestFreezesEvidenceAndMemoryCannotRetainUnboundCitations() {
         List<RagEvidenceMetadata> evidence = new ArrayList<>(List.of(SOURCE));
         var request = request("Answer [W1].", "Memory [W4].", evidence, true);

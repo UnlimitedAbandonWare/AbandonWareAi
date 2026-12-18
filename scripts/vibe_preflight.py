@@ -207,29 +207,68 @@ def _journal_status(path):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     except OSError:
-        return None, None, False
+        return {"status": None, "agent": None, "ended": False}
     try:
         raw = os.read(fd, JOURNAL_HEAD)
     except OSError:
-        return None, None, False
+        return {"status": None, "agent": None, "ended": False}
     finally:
         os.close(fd)
     if b'"in_progress"' not in raw and (
         b'"status"' in raw or len(raw) < JOURNAL_HEAD
     ):
-        return None, None, False
+        return {"status": None, "agent": None, "ended": False}
     fields = _top_level_fields(raw.decode("utf-8", "replace"))
-    if "status" in fields:
-        return (fields.get("status"), fields.get("agent"),
-                bool(fields.get("endedAtUtc")))
-    doc = _read_json(path)
-    if not isinstance(doc, dict):
-        return None, None, False
-    return (doc.get("status"), doc.get("agent"), bool(doc.get("endedAtUtc")))
+    status = fields.get("status")
+    agent = fields.get("agent")
+    ended = bool(fields.get("endedAtUtc"))
+    if status == "in_progress" or "status" not in fields:
+        doc = _read_json(path)
+        if isinstance(doc, dict):
+            events = doc.get("events")
+            scope = doc.get("plannedScope")
+            return {
+                "status": doc.get("status", status),
+                "agent": doc.get("agent", agent),
+                "ended": bool(doc.get("endedAtUtc")),
+                "purpose": doc.get("purpose"),
+                "updatedAtUtc": doc.get("updatedAtUtc"),
+                "startedAtUtc": doc.get("startedAtUtc"),
+                "eventCount": len(events) if isinstance(events, list) else 0,
+                "scopeCount": len(scope) if isinstance(scope, list) else 0,
+            }
+    return {"status": status, "agent": agent, "ended": ended}
+
+
+def _parse_journal_time(value):
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def _purpose_key(value):
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _journal_mtime(path):
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(path), timezone.utc)
+    except OSError:
+        return None
 
 
 def check_journals(root):
-    row = {"status": "ok", "inProgress": 0, "agents": [], "sample": []}
+    row = {"status": "ok", "inProgress": 0, "agents": [], "sample": [],
+           "liveRecentCount": 0, "staleOver14dCount": 0, "ageUnknownCount": 0,
+           "staleThresholdDays": 14,
+           "duplicatePurposeGroups": [], "duplicatePurposeGroupCount": 0,
+           "duplicatePurposeRows": 0, "duplicatePurposeBasis": "normalized-exact-purpose",
+           "resumeCandidates": [], "resumeCandidateCount": 0,
+           "resumeCandidateBasis": "latest-in-progress-per-normalized-purpose"}
     base = root / "data/agent-handoff/codex-autonomy"
     try:
         entries = [(e.name, os.path.join(e.path, "journal.json"))
@@ -245,16 +284,101 @@ def check_journals(root):
     else:
         statuses = [_journal_status(p) for p in jpaths]
     hits = []
-    for (name, _), (status, agent, ended) in zip(entries, statuses):
-        if status == "in_progress" and not ended:
-            row["inProgress"] += 1
-            hits.append((name, agent))
-    for name, agent in sorted(hits):
-        if agent and agent not in row["agents"]:
-            row["agents"].append(agent)
+    now = _now()
+    stale_before = now - timedelta(days=14)
+    for (name, path), meta in zip(entries, statuses):
+        status = meta.get("status")
+        agent = meta.get("agent")
+        if status != "in_progress" or meta.get("ended"):
+            continue
+        row["inProgress"] += 1
+        updated_at = _parse_journal_time(meta.get("updatedAtUtc"))
+        started_at = _parse_journal_time(meta.get("startedAtUtc"))
+        file_mtime = _journal_mtime(path)
+        if updated_at:
+            updated, age_basis = updated_at, "updatedAtUtc"
+        elif started_at:
+            updated, age_basis = started_at, "startedAtUtc"
+        else:
+            updated, age_basis = file_mtime, "fileMtime" if file_mtime else None
+        age_days = (round((now - updated).total_seconds() / 86400.0, 1)
+                    if updated else None)
+        if updated is None:
+            row["ageUnknownCount"] += 1
+            age_class = "unknown"
+        elif updated <= stale_before:
+            row["staleOver14dCount"] += 1
+            age_class = "staleOver14d"
+        else:
+            row["liveRecentCount"] += 1
+            age_class = "liveRecent"
+        hits.append({
+            "taskId": name,
+            "agent": agent,
+            "purposeKey": _purpose_key(meta.get("purpose")),
+            "updated": updated,
+            "updatedAtUtc": updated_at.isoformat() if updated_at else None,
+            "observedAtUtc": updated.isoformat() if updated else None,
+            "ageBasis": age_basis,
+            "ageDays": age_days,
+            "ageClass": age_class,
+            "eventCount": int(meta.get("eventCount") or 0),
+            "scopeCount": int(meta.get("scopeCount") or 0),
+        })
+    for hit in sorted(hits, key=lambda h: h["taskId"]):
+        if hit["agent"] and hit["agent"] not in row["agents"]:
+            row["agents"].append(hit["agent"])
         if len(row["sample"]) < 5:
-            row["sample"].append(name[:60])
+            row["sample"].append(hit["taskId"][:60])
     row["agents"] = row["agents"][:8]
+
+    purpose_groups = {}
+    for hit in hits:
+        if hit["purposeKey"]:
+            purpose_groups.setdefault(hit["purposeKey"], []).append(hit)
+    duplicate_groups = []
+    for key, group in purpose_groups.items():
+        if len(group) < 2:
+            continue
+        ordered = sorted(group, key=lambda h: (h["updated"] or datetime.min.replace(tzinfo=timezone.utc),
+                                               h["taskId"]), reverse=True)
+        duplicate_groups.append({
+            "purposeSha256": hashlib.sha256(key.encode("utf-8")).hexdigest()[:12],
+            "count": len(group),
+            "newestTaskId": ordered[0]["taskId"],
+            "taskIds": sorted(h["taskId"] for h in group)[:5],
+            "truncated": len(group) > 5,
+        })
+    duplicate_groups.sort(key=lambda g: (-g["count"], g["purposeSha256"]))
+    row["duplicatePurposeGroupCount"] = len(duplicate_groups)
+    row["duplicatePurposeRows"] = sum(g["count"] for g in duplicate_groups)
+    row["duplicatePurposeGroups"] = duplicate_groups[:8]
+    row["duplicatePurposeGroupsTruncated"] = max(0, len(duplicate_groups) - 8)
+
+    latest_by_purpose = {}
+    for hit in hits:
+        key = hit["purposeKey"] or ("task:" + hit["taskId"])
+        current = latest_by_purpose.get(key)
+        sort_key = hit["updated"] or datetime.min.replace(tzinfo=timezone.utc)
+        if current is None or sort_key > (current[0]["updated"] or datetime.min.replace(tzinfo=timezone.utc)):
+            latest_by_purpose[key] = (hit, len(purpose_groups.get(hit["purposeKey"], ())) or 1)
+    candidates = sorted(latest_by_purpose.values(),
+                        key=lambda pair: (pair[0]["updated"] or datetime.min.replace(tzinfo=timezone.utc),
+                                          pair[0]["taskId"]), reverse=True)
+    row["resumeCandidateCount"] = len(candidates)
+    row["resumeCandidates"] = [{
+        "taskId": hit["taskId"],
+        "agent": hit["agent"],
+        "updatedAtUtc": hit["updatedAtUtc"],
+        "observedAtUtc": hit["observedAtUtc"],
+        "ageBasis": hit["ageBasis"],
+        "ageDays": hit["ageDays"],
+        "ageClass": hit["ageClass"],
+        "eventCount": hit["eventCount"],
+        "scopeCount": hit["scopeCount"],
+        "duplicatePurposeRowCount": group_size,
+    } for hit, group_size in candidates[:8]]
+    row["resumeCandidatesTruncated"] = max(0, len(candidates) - 8)
     return row
 
 
@@ -610,8 +734,11 @@ def _line_leases(c):
 
 
 def _line_journals(c):
-    return "journals     %s in_progress=%s agents=%s" % (
-        _mark(c), c.get("inProgress"), ",".join(c.get("agents") or ["-"]))
+    return ("journals     %s in_progress=%s agents=%s liveRecentCount=%s "
+            "staleOver14dCount=%s duplicatePurposeGroups=%s resumeCandidates=%s") % (
+        _mark(c), c.get("inProgress"), ",".join(c.get("agents") or ["-"]),
+        c.get("liveRecentCount"), c.get("staleOver14dCount"),
+        c.get("duplicatePurposeGroupCount"), c.get("resumeCandidateCount"))
 
 
 def _line_live_state(c):

@@ -2889,7 +2889,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"gap", "sufficient", "denied", "empty", "short-budget", "official-only", "policy-block"})
+    @ValueSource(strings = {"gap", "rejected-recovery", "sufficient", "denied", "empty",
+            "short-budget", "official-only", "policy-block"})
     void reopensQualifiedJevNoneOnlyForAnAdmittedDraftGap(String scenario) {
         var fixture = memoryHoldFixture();
         ReflectionTestUtils.setField(fixture.workflow(), "chatHistoryService", mock(ChatHistoryService.class));
@@ -2927,7 +2928,8 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList())).thenCallRealMethod();
         var draft = ChatResponse.builder().aiMessage(AiMessage.from("sufficient".equals(scenario) ? statement
                 : "There is insufficient evidence to answer.")).build();
-        var revised = ChatResponse.builder().aiMessage(AiMessage.from(statement + " [W1](" + locator + ")")).build();
+        var revised = "rejected-recovery".equals(scenario) ? draft
+                : ChatResponse.builder().aiMessage(AiMessage.from(statement + " [W1](" + locator + ")")).build();
         var promptCalls = new java.util.ArrayList<List<ChatMessage>>();
         when(fixture.model().chat(anyList())).thenAnswer(invocation -> {
             promptCalls.add(List.copyOf(invocation.getArgument(0)));
@@ -2944,13 +2946,14 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                     .officialSourcesOnly("official-only".equals(scenario))
                     .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, false)).build();
             var result = fixture.workflow().continueChat(request, ignored -> List.of());
-            boolean searched = "gap".equals(scenario) || "empty".equals(scenario) || "official-only".equals(scenario);
+            boolean regenerated = "gap".equals(scenario) || "rejected-recovery".equals(scenario);
+            boolean searched = regenerated || "empty".equals(scenario) || "official-only".equals(scenario);
             if (searched) assertEquals(Boolean.TRUE, TraceStore.get("chat.search.autoDecision.draftGapSearch"),
                     () -> "admission marker=" + TraceStore.get("chat.search.jevNoneRecheck")
                             + ", cancellation=" + run.isCancellationRequested()
                             + ", risk=" + TraceStore.get("blackbox.risk.routingDecision"));
             verify(web, times(searched ? 1 : 0)).retrieve(any(dev.langchain4j.rag.query.Query.class));
-            verify(fixture.model(), times("gap".equals(scenario) ? 2 : 1)).chat(anyList());
+            verify(fixture.model(), times(regenerated ? 2 : 1)).chat(anyList());
             if ("gap".equals(scenario)) {
                 var recoveryMessages = promptCalls.get(1);
                 assertTrue(recoveryMessages.stream().filter(UserMessage.class::isInstance)
@@ -2966,7 +2969,22 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 assertEquals(List.of(locator), result.evidenceMetadata().stream().map(RagEvidenceMetadata::source).toList());
                 assertEquals("evidence_present", TraceStore.get("finalAnswer.evidenceReleaseState"));
                 assertTrue(result.content().contains(statement + " [W1](" + locator + ")"));
-            } else assertNull(TraceStore.get("chat.search.autoDecision.draftRecoveryAccepted"));
+                assertEquals(1, TraceStore.get("rag.lineage.retrievedCount"));
+                assertEquals(1, TraceStore.get("rag.lineage.promptEvidenceCount"));
+                assertEquals(1, TraceStore.get("prompt.citableEvidenceCount"));
+                assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+                assertEquals(1, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+            } else {
+                assertNull(TraceStore.get("chat.search.autoDecision.draftRecoveryAccepted"));
+                if ("rejected-recovery".equals(scenario)) {
+                    assertEquals(0, TraceStore.get("rag.lineage.retrievedCount"));
+                    assertEquals(0, TraceStore.get("rag.lineage.promptEvidenceCount"));
+                    assertEquals(0, TraceStore.get("prompt.citableEvidenceCount"));
+                    assertEquals(0, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+                    assertEquals(0, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+                    assertTrue(result.evidenceMetadata().isEmpty());
+                }
+            }
         } finally {
             ReflectionTestUtils.invokeMethod(registry, "shutdown");
             clearWorkflowState();

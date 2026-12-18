@@ -92,6 +92,11 @@ public class DomainProfileLoader {
         return passage.lines().findFirst().map(expectedTitle::equalsIgnoreCase).orElse(false);
     }
 
+    private static final Pattern FORUM_HOST = Pattern.compile("(?:^|\\.)(?:community|forums?)\\.");
+    private static final Pattern FORUM_PATH = Pattern.compile(
+            "^/+(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:forums?|community/(?:posts|threads|topics))(?:/|$)",
+            Pattern.CASE_INSENSITIVE);
+
     private final DomainWhitelist domainWhitelist;
 
     @Value("${domain.allowlist.default-profile:official}")
@@ -416,17 +421,27 @@ public class DomainProfileLoader {
 
         List<String> list = profiles.get(key);
         if (list == null || list.isEmpty()) {
-            list = profiles.get("official");
+            key = "official";
+            list = profiles.get(key);
         }
         if (list == null || list.isEmpty()) {
             return false;
         }
 
-        String host = extractHost(url);
+        URI address = parseAddress(url);
+        String host = address == null ? null : address.getHost();
         if (host == null || host.isBlank()) return false;
 
         String lowerHost = normalizeHost(host);
         if (lowerHost == null) return false;
+        if ("official".equals(key)) {
+            // A parent suffix or a reloaded profile must not override an explicit exclusion.
+            for (String denied : parseCsvSuffixSet(officialDenyCsv)) {
+                if (hostMatchesSuffix(lowerHost, normalizeHost(normalizeSuffix(denied)))) return false;
+            }
+            if (FORUM_HOST.matcher(lowerHost).find()
+                    || FORUM_PATH.matcher(address.normalize().getPath()).find()) return false;
+        }
 
         for (String suf : list) {
             String s = normalizeSuffix(suf);
@@ -526,38 +541,36 @@ public class DomainProfileLoader {
         return out;
     }
 
-    private static String extractHost(String url) {
-        String host = null;
+    private static URI parseAddress(String url) {
         try {
             java.net.URI uri = java.net.URI.create(url);
             String scheme = uri.getScheme();
-            host = uri.getHost();
+            String host = uri.getHost();
             if (uri.getRawUserInfo() != null
                     || (host != null && !"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
                 return null;
             }
+            if (host != null && !host.isBlank()) return uri;
         } catch (Exception e) {
             log.debug("[AWX][rag][auth] domainProfile host parse skipped stage=direct urlHash={} urlLength={} errorType={}",
                     SafeRedactor.hashValue(url),
                     url == null ? 0 : url.length(),
                     SafeRedactor.traceLabelOrFallback(errorType(e), "unknown"));
         }
-        if (host == null || host.isBlank()) {
-            try {
-                // Preserve legacy bare host:port/path input; URI treats its host as a scheme.
-                java.net.URI uri = java.net.URI.create("https://" + url);
-                if (uri.getRawUserInfo() != null) {
-                    return null;
-                }
-                host = uri.getHost();
-            } catch (Exception e) {
-                log.debug("[AWX][rag][auth] domainProfile host parse skipped stage=with_scheme urlHash={} urlLength={} errorType={}",
-                        SafeRedactor.hashValue(url),
-                        url == null ? 0 : url.length(),
-                        SafeRedactor.traceLabelOrFallback(errorType(e), "unknown"));
+        try {
+            // Preserve legacy bare host:port/path input; URI treats its host as a scheme.
+            java.net.URI uri = java.net.URI.create("https://" + url);
+            if (uri.getRawUserInfo() != null) {
+                return null;
             }
+            return uri;
+        } catch (Exception e) {
+            log.debug("[AWX][rag][auth] domainProfile host parse skipped stage=with_scheme urlHash={} urlLength={} errorType={}",
+                    SafeRedactor.hashValue(url),
+                    url == null ? 0 : url.length(),
+                    SafeRedactor.traceLabelOrFallback(errorType(e), "unknown"));
         }
-        return host;
+        return null;
     }
 
     private static String errorType(Throwable error) {

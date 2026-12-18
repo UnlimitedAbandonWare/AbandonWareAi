@@ -80,9 +80,10 @@ record ActiveConversationTopic(Long boundaryId, boolean resetNow, boolean scopes
         var current = instructionClauses(question);
         boolean continuation = FollowUpTopicCarryoverHelper.isFollowUpQuery(question.normalized())
                 || current.stream().anyMatch(part -> directiveField(part) >= 0);
-        if (!continuation || start >= turns.size()) return new ActiveConversationTopic(boundary, false, boundary != null, null);
+        var existingScope = new ActiveConversationTopic(boundary, false, boundary != null, null);
+        if (!continuation && !QueryTypeHeuristics.isDefinitional(question.normalized())) return existingScope;
         while (start < turns.size() && !isOpening(turns.get(start).content())) start++;
-        if (start == turns.size()) return new ActiveConversationTopic(boundary, false, boundary != null, null);
+        if (start == turns.size()) return existingScope;
         String opening = turns.get(start).content();
         String openingTopic = FollowUpTopicCarryoverHelper.extractTopicFromQuery(opening);
         for (int index = start + 1; index < turns.size(); index++) {
@@ -98,6 +99,14 @@ record ActiveConversationTopic(Long boundaryId, boolean resetNow, boolean scopes
                 opening = turn.content();
                 openingTopic = candidate;
             }
+        }
+        if (!continuation) {
+            String text = question.normalized();
+            String candidate = FollowUpTopicCarryoverHelper.extractTopicFromQuery(text);
+            if (candidate != null && candidate.length() >= 2
+                    && !opening.toLowerCase(Locale.ROOT).contains(candidate.toLowerCase(Locale.ROOT))
+                    && FollowUpTopicCarryoverHelper.isStandaloneTopicChange(text, openingTopic)) return RESET;
+            return existingScope;
         }
         String memory = selectInstructions(turns.subList(start, turns.size()), current);
         return new ActiveConversationTopic(boundary, false, true, memory);

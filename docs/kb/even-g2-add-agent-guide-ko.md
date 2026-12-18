@@ -74,7 +74,7 @@ Even G2의 공식 사양은 양안 640×350 녹색 Micro LED, 마이크 4개, BL
 [Even G2 안경 Micro LED 화면 표시]
 ```
 
-`G2TomcatProxyTransport`(Tomcat Valve)가 로컬 TLS 단일 홉과 `awxe_` Bearer 형태를 확인해 출처(provenance)를 부여하고, `G2OwnerTokenIngress`의 early/late 필터가 `/api/chat/sync`에서 토큰을 검증합니다. `NativeSyncChatRepresentation`(ControllerAdvice)은 `EvenAgentChatContract`로 검증된 본문을 변환해 `G2AgentAnswerPipeline`으로 보냅니다. `G2ConversationManager`(CLI 백엔드 체인, `awx.g2.agent.cli`)가 활성이면 백엔드 순서에 따라 분기합니다. [전송 필터](../../main/java/com/example/lms/api/even/G2TomcatProxyTransport.java#L62) · [Native 요청 변환](../../main/java/com/example/lms/api/NativeSyncChatRepresentation.java#L123) · [이전 배포 클래스 조사 기록](../grokbot-handoff/g2_fast_agent/DEVIN1_SURVEY.md)
+`G2TomcatProxyTransport`(Tomcat Valve)가 로컬 TLS 단일 홉과 `awxe_` Bearer 형태를 확인해 출처(provenance)를 부여하고, `G2OwnerTokenIngress`의 early/late 필터가 `/api/chat/sync`에서 토큰을 검증합니다. `NativeSyncChatRepresentation`(ControllerAdvice)은 `EvenAgentChatContract`로 검증된 본문을 변환해 `G2AgentAnswerPipeline`으로 보냅니다. `G2ConversationManager`(CLI 백엔드 체인, `awx.g2.agent.cli`)가 활성이면 백엔드 순서에 따라 분기합니다. [전송 필터](../../main/java/com/example/lms/api/even/G2TomcatProxyTransport.java#L62) · [Native 요청 변환](../../main/java/com/example/lms/api/NativeSyncChatRepresentation.java#L123) · [이전 배포 클래스 조사 기록](2026-11-14-even-ai-add-agent-role-guide-ko.md)
 
 ## 안경에서 서버로 전달되는 신호
 
@@ -131,7 +131,7 @@ AbandonWare G2 연결 페이지가 안내하는 에이전트 주소는 `/api/cha
 | `502` | 동기 컨트롤러는 Native 응답을 요구받고 Native 완료 응답을 만들지 못하면 `native_completion_unavailable`을 반환합니다. 모델 파이프라인 가용 상태와 Start-RAG 백엔드 상태를 점검합니다. |
 | 응답 없음 | 연결 홈 테스트의 대기 한도는 25초입니다. Even 앱 자체의 HTTP 대기 한도는 이 테스트에서 확인할 수 없습니다. 검색 단계 지연 여부와 모델 레이턴시를 조사합니다. |
 
-토큰 발급·관리자 설정 API는 `awx.g2.pc-owner.enabled`가 켜진 서버에서만 동작하며, 꺼진 배포에서는 발급 경로가 비활성(503 계열)으로 응답할 수 있습니다. [소유자 게이트 조사](../grokbot-handoff/g2_fast_agent/DEVIN1_SURVEY.md)
+토큰 발급·관리자 설정 API는 `awx.g2.pc-owner.enabled`가 켜진 서버에서만 동작하며, 꺼진 배포에서는 발급 경로가 비활성(503 계열)으로 응답할 수 있습니다. [소유자 게이트 구성](../../main/java/com/example/lms/api/even/G2LocalOwnerConfiguration.java#L20)
 
 [동기 컨트롤러](../../main/java/com/example/lms/api/ChatApiController.java#L1475) · [연결 테스트 상태 분기와 시간 제한](../../main/resources/static/assets/g2-connect/even-agent-test.js#L127) · [설정 접근 검증](../../main/java/com/example/lms/api/even/G2LocalOwnerTokenController.java#L213)
 

@@ -74,6 +74,117 @@ class RagEvidenceAttributionServiceTest {
     }
 
     @Test
+    void pairedDisplayMathDoesNotAddMarkersOrHideAnAppendix() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "Sensor guide",
+                        "https://example.org/guide", null, 10, 12, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "Example guide",
+                        "https://example.org/example", null, 20, 22, 2, 0.8, "test"));
+        for (String onlyMath : List.of("Example.\n\n$$\n[W2]\n$$", "$$x [W2]$$", "\\[x [W2]\\]")) {
+            assertEquals(onlyMath, service.appendFinalEvidenceAppendix(onlyMath, evidence));
+            assertEquals(0, TraceStore.get("rag.evidence.appendix.count"));
+        }
+
+        for (String answer : List.of(
+                "The sensor uses a capacitive element [W1].\n\n$$\n[W2]\n$$",
+                "$$x\n### Sources\n$$\n\nClaim [W1].",
+                "\\[\n### Sources\n\\]\n\nClaim [W1].",
+                "Claim [W1]. The example equation is $[W2]$.",
+                "Claim [W1]. Escape: \\[W2].",
+                "The estimate is $5 and the sensor uses a capacitive element [W1].",
+                "The estimate is $5 [W1] and the upper price is $10.",
+                "$$ \t\r\n### Sources\r\n$$\r\n\r\nThe sensor uses a capacitive element [W1].",
+                "Unclosed display delimiter.\n\n$$\n\nThe sensor uses a capacitive element [W1].",
+                "Unclosed display delimiter.\n\n$$\n\nClaim [W1].\n\n~~~txt\n$$\n[W2]\n~~~",
+                "\\[\n\nClaim [W1].\n\n~~~txt\n\\]\n[W2]\n~~~")) {
+            assertFalse(RagEvidenceAttributionService.hasFinalEvidenceAppendixHeading(answer));
+            String result = service.appendFinalEvidenceAppendix(answer, evidence);
+            assertTrue(result.startsWith(answer + "\n\n---\n### Sources\n"));
+            assertTrue(result.contains("https://example.org/guide"));
+            assertFalse(result.contains("https://example.org/example"));
+            assertEquals(1, TraceStore.get("rag.evidence.appendix.count"));
+            assertTrue(RagEvidenceAttributionService.hasFinalEvidenceAppendixHeading(result));
+            assertEquals(result, service.appendFinalEvidenceAppendix(result, evidence));
+        }
+    }
+
+    @Test
+    void unclosedCodeOnlyDoesNotCreateOrCloseACitationAppendix() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(new RagEvidenceMetadata("W1", "WEB", "First",
+                "https://example.org/first", null, null, null, 1, 0.9, "test"));
+        String answer = "```java\nString marker = \"[W1]\";";
+
+        assertEquals(answer, service.appendFinalEvidenceAppendix(answer, evidence));
+        assertEquals(0, TraceStore.get("rag.evidence.appendix.count"));
+    }
+
+    @Test
+    void indentedCodeDoesNotAddItsMarkerToTheProseAppendix() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "First", "https://example.org/first", null, null, null, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "Second", "https://example.org/second", null, null, null, 2, 0.8, "test"));
+        for (String indent : List.of("    ", "\t", "  \t")) {
+            String answer = "The sensor uses a capacitive element [W1].\n\n" + indent + "String marker = \"[W2]\";";
+            String result = service.appendFinalEvidenceAppendix(answer, evidence);
+            assertTrue(result.startsWith(answer + "\n\n---\n### Sources\n"));
+            assertTrue(result.contains("- [W1] First - https://example.org/first"));
+            assertFalse(result.contains("https://example.org/second"));
+            assertEquals(1, TraceStore.get("rag.evidence.appendix.count"));
+        }
+    }
+
+    @Test
+    void quotedCodeFencesDoNotContributeMarkersAcrossQuoteDepths() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "First", "https://example.org/first", null, null, null, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "Second", "https://example.org/second", null, null, null, 2, 0.8, "test"));
+        String quotedCode = "> > ~~~java\n> > [W2]\n> Quoted explanation uses [W1].";
+        String answer = service.appendFinalEvidenceAppendix(quotedCode, evidence);
+        assertTrue(answer.startsWith(quotedCode + "\n\n---\n### Sources"));
+        assertTrue(answer.contains("https://example.org/first"));
+        assertFalse(answer.contains("https://example.org/second"));
+        assertEquals(1, TraceStore.get("rag.evidence.appendix.count"));
+
+        String codeOnly = "> ~~~java\n> [W1]\n> ~~~";
+        assertEquals(codeOnly, service.appendFinalEvidenceAppendix(codeOnly, evidence));
+        assertEquals(0, TraceStore.get("rag.evidence.appendix.count"));
+    }
+
+    @Test
+    void listAndQuotedListCodeDoNotContributeAppendixMarkers() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "First", "https://example.org/first", null, null, null, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "Second", "https://example.org/second", null, null, null, 2, 0.8, "test"));
+        for (String code : List.of("- ~~~java\n  [W2]\n  ~~~", "- > ~~~java\n  > [W2]\n  > ~~~")) {
+            String answer = code + "\n\nThe sensor uses a capacitive element [W1].";
+            String result = service.appendFinalEvidenceAppendix(answer, evidence);
+            assertTrue(result.startsWith(answer + "\n\n---\n### Sources"));
+            assertTrue(result.contains("https://example.org/first"));
+            assertFalse(result.contains("https://example.org/second"));
+            assertEquals(1, TraceStore.get("rag.evidence.appendix.count"));
+        }
+    }
+
+    @Test
+    void continuesAListFenceUntilItsContainerEnds() {
+        var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
+        var evidence = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "First", "https://example.org/first", null, null, null, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "Second", "https://example.org/second", null, null, null, 2, 0.8, "test"));
+        String answer = "Example:\n\n- Setup\n\n  ~~~java\n  [W2]\n\nThe sensor uses a capacitive element [W1].";
+        String result = service.appendFinalEvidenceAppendix(answer, evidence);
+        assertTrue(result.startsWith(answer + "\n\n---\n### Sources"));
+        assertTrue(result.contains("https://example.org/first"));
+        assertFalse(result.contains("https://example.org/second"));
+        assertEquals(1, TraceStore.get("rag.evidence.appendix.count"));
+    }
+
+    @Test
     void keepsSeparateCitedLineRangesWhenOnePageSuppliesBothPassages() {
         var service = new RagEvidenceAttributionService(null, new CitationGate(false), null);
         String url = "https://example.org/report";

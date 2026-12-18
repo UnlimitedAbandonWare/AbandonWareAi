@@ -1197,6 +1197,227 @@ def _hits(rules, text):
             if re.search(pat, text, re.IGNORECASE)]
 
 
+SCRIPTS_PATH_RE = r"scripts/[\w./\\-]+|scripts/"
+READ_ONLY_INSPECTION_RE = (
+    r"읽기만|조회만|검토만|inspect(?:ion|ing)?\s+only|read[\s-]?only|"
+    r"only\s+read|without\s+(?:editing|modifying|changing)|"
+    r"수정하지\s*않(?:고)?|변경하지\s*않(?:고)?|편집하지\s*않(?:고)?"
+)
+READ_ONLY_INTERVAL_MUTATION_RE = (
+    r"수정|편집|변경|삭제|제거|write|modif\w*|edit\w*|chang\w*|delete\w*|remove\w*"
+)
+
+_LANE_ACTION_HINT = (
+    r"(?:read|inspect|review|check|run|execute|delete|remove|push|pull|fetch|merge|"
+    r"rebase|commit|deploy|write|modify|update|create|copy|export|restart|"
+    r"삭제|지우|읽|검토|조회|확인|실행|수정|작성|생성|배포|푸시|커밋|재기동|"
+    r"저장|업로드|등록|정리|구현)"
+)
+_LANE_SPLIT_RE = re.compile(
+    r"(?:\n+|(?<=[.!?;])\s+|"
+    r"\s*,\s*(?:and\s+then|then|and|그리고|다음)\s+|"
+    r"\s*,\s*(?=[^\n]{0,90}" + _LANE_ACTION_HINT + r")|"
+    r"\s+(?:and\s+then|then)\s+|"
+    r"\s+and\s+(?=[^\n]{0,90}" + _LANE_ACTION_HINT + r")|"
+    r"\s*및\s+|"
+    r"\s*(?:그리고|다음으로|한\s*(?:뒤에?|후에)|후에)\s+|"
+    r"\s*하고\s+)",
+    re.IGNORECASE,
+)
+
+
+def _readonly_pair_matches(script, marker, clause):
+    if marker.start() >= script.end():
+        interval = clause[script.end():marker.start()]
+    else:
+        interval = clause[marker.end():script.start()]
+    if len(interval) > 100:
+        return False
+    if re.search(r"[.!?;\n]|하고|그리고|\bthen\b", interval, re.IGNORECASE):
+        return False
+    return not re.search(READ_ONLY_INTERVAL_MUTATION_RE, interval, re.IGNORECASE)
+
+
+def _explicit_readonly_scripts_inspection(text):
+    body = re.sub(r"\r\n|\r", "\n", text or "")
+    if not re.search(r"scripts/", body, re.IGNORECASE):
+        return False
+    if re.search(
+            r"not\s+read[\s-]?only|읽기만은\s*아닌|읽기만\s*하지\s*않",
+            body, re.IGNORECASE):
+        return False
+    saw_scripts_clause = False
+    for clause in _LANE_SPLIT_RE.split(body):
+        clause = clause.strip()
+        if not clause:
+            continue
+        scripts = list(re.finditer(SCRIPTS_PATH_RE, clause, re.IGNORECASE))
+        if not scripts:
+            continue
+        saw_scripts_clause = True
+        clause_wo_readonly = re.sub(
+            READ_ONLY_INSPECTION_RE, " ", clause, flags=re.IGNORECASE)
+        if re.search(READ_ONLY_INTERVAL_MUTATION_RE, clause_wo_readonly, re.IGNORECASE):
+            return False
+        readonly = list(re.finditer(READ_ONLY_INSPECTION_RE, clause, re.IGNORECASE))
+        if not readonly:
+            return False
+        for script in scripts:
+            if not any(
+                    _readonly_pair_matches(script, marker, clause)
+                    for marker in readonly):
+                return False
+    return saw_scripts_clause
+
+
+def _split_question_units(text):
+    body = re.sub(r"\r\n|\r", "\n", (text or "").strip())
+    body = re.sub(r"[^\S\n]+", " ", body)
+    if not body:
+        return []
+    parts = []
+    for part in _LANE_SPLIT_RE.split(body):
+        cleaned = part.strip(" \t\r\n,;")
+        cleaned = re.sub(
+            r"^(?:and\s+then|then|and|그리고|다음으로|다음)\s+",
+            "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned:
+            parts.append(cleaned)
+    return parts or [re.sub(r"\s+", " ", body).strip()]
+
+
+def _ask_once_checkpoint_groups(ask_units):
+    groups = []
+    by_rule = {}
+    for unit in ask_units:
+        rule = unit["rule"]
+        group = by_rule.get(rule)
+        if group is None:
+            group = {
+                "rule": rule,
+                "unitIds": [],
+                "count": 0,
+                "deduplicatedCount": 0,
+                "defaultAnswer": unit["defaultAnswer"],
+            }
+            by_rule[rule] = group
+            groups.append(group)
+        group["unitIds"].append(unit["id"])
+        group["count"] += 1
+        group["deduplicatedCount"] = group["count"] - 1
+    return groups
+
+
+def classify_lane_mode(text, vibe_open_path=None):
+    """Opt-in clause lane decomposition with legacy classify() left unchanged."""
+    body = text or ""
+    pieces = _split_question_units(body) or [""]
+    units = []
+    unit_results = {}
+    for index, piece in enumerate(pieces, 1):
+        res = classify(piece, vibe_open_path=vibe_open_path)
+        unit_id = f"u{index}"
+        unit = {
+            "id": unit_id,
+            "text": _redact_secret_values(piece),
+            "verdict": res["verdict"],
+            "rule": res["rule"],
+            "laneAction": res["laneAction"],
+            "defaultAnswer": res["default_answer"],
+            "reversible": res["verdict"] == "AUTO",
+            "blocked": res["verdict"] in ("ASK_ONCE", "HOLD"),
+        }
+        units.append(unit)
+        unit_results[unit_id] = res
+
+    auto_units = [unit for unit in units if unit["verdict"] == "AUTO"]
+    ask_units = [unit for unit in units if unit["verdict"] == "ASK_ONCE"]
+    hard_hold_units = [unit for unit in units if unit["verdict"] == "HOLD"]
+    blocked_units = [unit for unit in units if unit["blocked"]]
+    checkpoint_groups = _ask_once_checkpoint_groups(ask_units)
+    final_checkpoint = None
+    if ask_units:
+        final_checkpoint = {
+            "kind": "deduplicated-ask-once-final-checkpoint",
+            "unitIds": [unit["id"] for unit in ask_units],
+            "rules": [group["rule"] for group in checkpoint_groups],
+            "groups": checkpoint_groups,
+            "question": "최종 체크포인트에서 규칙별 보류 lane 승인 여부를 한 번만 확인",
+        }
+
+    additive = {
+        "questionUnits": units,
+        "autoUnits": auto_units,
+        "blockedUnits": blocked_units,
+        "finalCheckpoint": final_checkpoint,
+    }
+    if len(units) == 1:
+        result = dict(unit_results[units[0]["id"]])
+        result.update(additive)
+        result["legacyVerdict"] = result["verdict"]
+        result["legacyRule"] = result["rule"]
+        return result
+
+    safe_excerpt = re.sub(
+        r"\s+", " ", _redact_secret_values(body).strip())[:80]
+    if auto_units:
+        verdict = "AUTO"
+        rule = "lane-independent-auto"
+        lane_action = "CONTINUE_INDEPENDENT_LANES"
+        answer_parts = [f"가역 독립 lane {len(auto_units)}개 계속"]
+        if ask_units:
+            answer_parts.append(
+                f"ASK_ONCE lane {len(ask_units)}개는 deduplicated final checkpoint로 보류")
+        if hard_hold_units:
+            answer_parts.append(
+                f"HARD HOLD lane {len(hard_hold_units)}개는 해당 lane만 정지")
+        default_answer = " — ".join(answer_parts)
+        log_line = (
+            f"AUTO_DECISION: {rule} | {safe_excerpt} → "
+            f"continue {len(auto_units)} auto unit(s), defer {len(ask_units)} "
+            f"ASK_ONCE unit(s), hold {len(hard_hold_units)} hard unit(s)")
+    elif hard_hold_units:
+        verdict = "HOLD"
+        rule = (hard_hold_units[0]["rule"] if len(hard_hold_units) == 1
+                else "lane-hard-hold")
+        lane_action = "HOLD_LANE"
+        default_answer = (
+            "실행 가능한 가역 lane이 없고 hard-stop lane만 남음 — "
+            "해당 lane만 HOLD하고 승인 대상으로 올리지 않음")
+        log_line = f"HOLD: {rule} | {safe_excerpt} → hard-stop lane hold"
+    elif ask_units:
+        verdict = "ASK_ONCE"
+        rule = "lane-final-checkpoint"
+        lane_action = "DEFER_ASK_ONCE"
+        default_answer = (
+            f"ASK_ONCE lane {len(ask_units)}개를 규칙별로 dedupe한 최종 체크포인트 "
+            "1회로 확인 — 독립 가역 lane 없음")
+        log_line = (
+            f"ASK_ONCE: {rule} | {safe_excerpt} → deduplicated final checkpoint "
+            f"for {len(ask_units)} unit(s)")
+    else:
+        verdict = "AUTO"
+        rule = "lane-independent-auto"
+        lane_action = "CONTINUE_INDEPENDENT_LANES"
+        default_answer = "가역 독립 lane 계속"
+        log_line = f"AUTO_DECISION: {rule} | {safe_excerpt} → continue lanes"
+
+    legacy = classify(body, vibe_open_path=vibe_open_path)
+    result = {
+        "verdict": verdict,
+        "rule": rule,
+        "default_answer": default_answer,
+        "log_line": log_line,
+        "laneAction": lane_action,
+        "preAskChecklist": list(PRE_ASK_CHECKLIST),
+        "legacyVerdict": legacy["verdict"],
+        "legacyRule": legacy["rule"],
+    }
+    result.update(additive)
+    return result
+
+
 def risk_tier_for(text, result):
     """Classify risk tier (LOW/MEDIUM/HIGH) for a classifier verdict without mutating base keys."""
     verdict = (result or {}).get("verdict")
@@ -1209,15 +1430,23 @@ def risk_tier_for(text, result):
         "hard-stop-secret-emission", "hard-stop-security-bypass",
         "hard-stop-weaken-assertions", "ask-compound",
     }
-    if verdict == "HOLD" or rule in high_rules or re.search(
+    blocked_units = (result or {}).get("blockedUnits") or []
+    lane_high = any(
+        unit.get("verdict") == "HOLD" or unit.get("rule") in high_rules
+        for unit in blocked_units)
+    lane_medium = any(unit.get("verdict") == "ASK_ONCE" for unit in blocked_units)
+    if verdict == "HOLD" or rule in high_rules or lane_high or re.search(
         r"(?i)(?:main/(?:java|resources)/|Start-RAG|caddy|lmsdb|\.env\b|\.secrets\b|auth\.json|"
         r"git\s+(?:push|reset|rebase|force)|drop\s+table|schema\s+change|스킬\s*삭제|prod\s+deploy)",
         text or "",
     ):
         return "HIGH"
-    if verdict == "ASK_ONCE":
+    if verdict == "ASK_ONCE" or lane_medium:
         return "MEDIUM"
-    if re.search(r"(?i)(?:scripts/|configs/|src/test/|application[-.])", text or ""):
+    if re.search(r"(?i)(?:configs/|src/test/|application[-.])", text or ""):
+        return "MEDIUM"
+    if re.search(r"(?i)scripts/", text or "") \
+            and not _explicit_readonly_scripts_inspection(text):
         return "MEDIUM"
     return "LOW"
 
@@ -1612,6 +1841,10 @@ def main(argv=None):
                              "checkpoint_advisory at >=140k")
     parser.add_argument("--with-risk", action="store_true",
                         help="include additive riskTier (LOW/MEDIUM/HIGH)")
+    parser.add_argument("--lane-mode", action="store_true",
+                        help="decompose compound questions into additive "
+                             "questionUnits/autoUnits/blockedUnits without "
+                             "changing legacy default classification")
     args = parser.parse_args(argv)
 
     if args.objective is not None:
@@ -1626,10 +1859,22 @@ def main(argv=None):
         text = sys.stdin.read()
     else:
         text = Path(args.file).read_text(encoding="utf-8")
-    result = classify_with_risk(text) if args.with_risk else classify(text)
+    if args.lane_mode:
+        result = classify_lane_mode(text)
+        if args.with_risk:
+            result["riskTier"] = risk_tier_for(text, result)
+    else:
+        result = classify_with_risk(text) if args.with_risk else classify(text)
     if args.options:
-        result = classify_with_options(
-            text, [o for o in args.options.split("|") if o.strip()])
+        options = [o for o in args.options.split("|") if o.strip()]
+        if args.lane_mode:
+            picked, reason = pick_option(
+                options, result["verdict"], result["rule"])
+            result["picked_option"] = (
+                _redact_secret_values(picked) if isinstance(picked, str) else picked)
+            result["picked_reason"] = reason
+        else:
+            result = classify_with_options(text, options)
     advisory = session_checkpoint_advisory(args.session_tokens)
     if advisory:
         result["checkpoint_advisory"] = advisory

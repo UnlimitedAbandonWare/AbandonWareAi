@@ -1,7 +1,7 @@
 # DEMO1-CODEX-MODEL-STAMINA-ORCHESTRATION (2026-12-13, Codex Desktop SSOT)
 
 Codex Desktop 활성 모델에 따라 지휘·위임·스태미나·컨텍스트 전략을 자동 분리하고,
-`SOL 6.2 (<=20)` + `Devin (<=5)` 풀을 의존성·가용량·파일 비겹침·ROI 기준으로 동적 배정한다.
+SOL 6.2가 주도하는 캠페인에서만 `SOL 6.2 (<=20)` + `Devin (<=5)` 풀을 의존성·가용량·파일 비겹침·ROI 기준으로 동적 배정한다. 일반 기준선과 Astra 배정은 §5와 SWE21/SOL 정책을 따른다.
 단일 정본 정책 엔진: `scripts/codex_model_stamina_policy.py` · 홈 동기화: `scripts/sync_codex_model_stamina_home.py`.
 
 ## 1. 모델별 차등 운영 전략

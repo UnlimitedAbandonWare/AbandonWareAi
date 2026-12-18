@@ -44,7 +44,7 @@
 ## B. 플러그인·MCP 기본값 (측정상 호출 0 → 필요할 때만)
 - 항상 OFF 취급: sentry·datadog·codex-security(비활성 처리됨), gmail·slack(사용자 요청 시만), documents/pdf/spreadsheets/presentations(문서 작업일 때만).
 - 작업별 ON: 플러그인 허용 표는 `demo1-codex-plugin-roles`(작업유형별) 1곳. 중복(computer-use↔unified-computer-use, browser↔chrome)은 하나만 쓴다.
-- 기본 MCP: `awx-shared`는 AWX 관제, `agy_fleet`는 관리형 플릿, `devin_sub`는 범위·검증이 명시된 Devin 위임에 사용한다. SOL 검수는 관리형 SOL 레인에서 회수한다. 공식 외부 검색 및 Exa 사용은 `AGENTS.md`의 검색 규칙을 따른다. `glm_agent`는 가용성 게이트를 적용한다. `awx-control-tower`는 로컬 MCP 설정에서 비활성이다. `deepwiki`·`openaiDeveloperDocs`는 demo-1 기본 자동 라우팅에서 제외하며, 일부 클라이언트에 노출된다. `gemini-agy`는 로컬 설정에서 비활성이다. 도구가 세션에 표시되면 연결·권한을 별도로 확인한다.
+- 기본 MCP: `awx-shared`는 AWX 관제, `agy_fleet`는 관리형 플릿, `devin_sub`는 범위·검증이 명시된 Devin 위임에 사용한다. SOL 검수는 관리형 SOL 레인에서 회수한다. 공식 외부 검색 및 Exa 사용은 `AGENTS.md`의 검색 규칙을 따른다. `glm_agent`는 가용성 게이트를 적용한다. `awx-control-tower`는 로컬 MCP 설정에서 비활성이다. `deepwiki`·`openaiDeveloperDocs`는 demo-1 기본 자동 라우팅에서 제외하며, 일부 클라이언트에 노출된다. `gemini-agy`는 로컬 설정에서 비활성이다. 도구가 세션에 표시되면 연결·권한을 별도로 확인한다. MCP가 미등록이거나 세션에 노출되지 않으면 로컬 관리형 CLI(`devin_dispatch.ps1`, `devin_fleet_orchestrate.py`, `devin_session_hub.py`)를 fallback 경로로 사용하고, MCP 등록 여부만으로 Free 자격이나 실행 권한을 추정하지 않는다.
 
 ## C. 세션 가드 (측정 근거)
 1. 같은 SKILL.md 재독 금지(압축 후만 1회). 처음 읽을 때 절차를 plan 한 줄로 요약. 2. 같은 오류 첫 줄이 2회 연속이면 세 번째 시도 전에 원인 가설 1줄을 쓴다(실측 exit=1 ×3 연속). 3. 큰 출력(로그·파일 통째)은 파일로 저장하고 콘솔 ≤30줄 — 한 스텝 +186K 토큰 사례. 4. effort는 위 표대로: high 기본, ultra는 judge·깊은 원인·같은 실패 반복만(실측 ultra 세션 31%). 5. headless dot 실행은 workdir을 한 번만 지정하고 `Set-Location`/인코딩 프롤로그를 명령마다 반복하지 않는다(최대 49회 반복 실측).
@@ -65,10 +65,10 @@
 
 ## F. 모델·난이도·우선순위 라우팅 + 배치 CLI + 폴백 매트릭스 (2026-11-27 SWE-2.1 Max 전환 반영)
 
-정본 구현: `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` + `scripts/devin_orch_router.py`(`infer_difficulty`/`recommend_model`/`route_task`/`classify_failure_action`). `devin_fleet_orchestrate.py validate|launch --auto-route`와 `finalize --sol-digest`가 이 표를 적용한다.
+정본 구현: 외부 `C:\Users\nninn\grokbot-tools\devin-dispatch\swe21_policy.py` (저장소 내부 사본 없음; bare `swe21_policy.py` 참조는 이 경로를 가리킴) + `scripts/devin_orch_router.py`(`infer_difficulty`/`recommend_model`/`route_task`/`classify_failure_action`). `devin_fleet_orchestrate.py validate|launch --auto-route`와 `finalize --sol-digest`가 이 표를 적용한다.
 
 ### F1. Task-Nature × Difficulty × Priority → 모델
-- **무료 실행 자격**. 정확한 `swe-2-1-max` 표준 Desktop/CLI `cost_tier=Free`와 실행 계정 적격성을 `swe21_policy.py`로 확인한다. 기본 effort는 `max`다. 부적격·미확인·과금 관측 시 보류하고, 별도 모델의 `accountFreeEvidence`와 실제 사용량·정산은 별도로 확인한다. Cloud·Ultrafast·유료·타 모델 자동 전환 금지와 플랜·체험 기한은 [SWE-2.1/SOL 정책](DEMO1-SWE21-SOL-ORCHESTRATION.md)을 따른다.
+- **무료 실행 자격**. 정확한 `swe-2-1-max` 표준 Desktop/CLI `cost_tier=Free`와 실행 계정 적격성을 외부 `swe21_policy.py`로 확인한다. 기본 effort는 `max`다. 외부 스크립트가 없거나 실행할 수 없으면 자격 미확인으로 보류하고 MCP/CLI 상태 조회는 보조 evidence로만 사용한다. 부적격·미확인·과금 관측 시 보류하고, 별도 모델의 `accountFreeEvidence`와 실제 사용량·정산은 별도로 확인한다. Cloud·Ultrafast·유료·타 모델 자동 전환 금지와 플랜·체험 기한은 [SWE-2.1/SOL 정책](DEMO1-SWE21-SOL-ORCHESTRATION.md)을 따른다.
 - **용량과 재시도**. [LIVE_STATE](../../data/agent-handoff/LIVE_STATE.md) §1의 계정·호스트 입장 기준을 쓴다. 계정 전체 복구 중에는 일반 신규 시작 0. 모델 제한 중 별도 신규 작업의 다른 모델은 해당 모델의 자격과 입장이 확인된 경우에만 배정한다. 기존 401/403/429 실행은 원래 ID로 관측한다.
 
 | 작업 성격 | difficulty | priority | 실행 배정 |

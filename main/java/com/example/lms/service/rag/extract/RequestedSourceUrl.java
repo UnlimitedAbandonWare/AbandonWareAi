@@ -20,6 +20,14 @@ public final class RequestedSourceUrl {
                     + "(?:본문(?:에|에서)\\h+)?인용(?:해\\h*(?:줘|주세요)|하세요)[.?!。！？]*$");
     private static final Pattern NEGATED_SOURCE_USE = Pattern.compile(
             "(?:인용하|열|읽|사용하|방문하|참고하|접속하|접근하|가져오)지\\h*(?:마|말)");
+    private static final Pattern DOCUMENT_CHECK = Pattern.compile(
+            "(?s)(?:이|해당)\\h+(?:공식\\h+)?(?:문서|원문)에서\\h+.*?(?:확인해|확인하고|확인하여|읽어|검증해).*");
+    private static final Pattern DOCUMENT_SECTION_READ = Pattern.compile(
+            "(?s)(?:이|해당)\\h+(?:공식\\h+)?(?:문서|원문)의\\h+([^!?\\r\\n]{1,90})\\h+"
+                    + "(?:설명|항목|절|부분)(?:을|를)\\h+(?:직접\\h+)?읽어\\h*(?:줘|주세요)(?:[.!?。]\\s+.*|[.!?。]*)");
+    private static final Pattern QUALIFIED_METHOD = Pattern.compile("([A-Za-z_$][\\w$]*)\\.([A-Za-z_$][\\w$]*)");
+    private static final Pattern DOCUMENT_CHECK_DENIAL = Pattern.compile(
+            "지\\s*(?:마|말)|(?:검색|접속|확인|열람)\\s*없이|(?:안|못)\\s*(?:읽|열|확인|검증)");
 
     private RequestedSourceUrl() {}
 
@@ -37,13 +45,26 @@ public final class RequestedSourceUrl {
         if (command) return publicLocator(candidate);
         boolean trailingCitation = after.isEmpty() && TRAILING_ORIGINAL_CITATION.matcher(before).find()
                 && !NEGATED_SOURCE_USE.matcher(before).find();
-        if (trailingCitation || (before.isEmpty() && ORIGINAL_QUESTION.matcher(after).matches())) {
+        boolean documentCheck = before.isEmpty() && (DOCUMENT_CHECK.matcher(after).matches()
+                || DOCUMENT_SECTION_READ.matcher(after).matches())
+                && !DOCUMENT_CHECK_DENIAL.matcher(after).find();
+        if (trailingCitation || documentCheck || (before.isEmpty() && ORIGINAL_QUESTION.matcher(after).matches())) {
             return URL.matcher(candidate).find(candidate.indexOf("://") + 3) ? null : publicLocator(candidate);
         }
         if (!(before.isEmpty() || FOLLOW_UP_PREFIX.matcher(before).matches())
                 || !REPOSITORY_FOLLOW_UP.matcher(after).matches()) return null;
         URI locator = publicLocator(candidate);
         return locator != null && "github.com".equalsIgnoreCase(locator.getHost()) ? locator : null;
+    }
+
+    /** Only a named member of the selected class page can narrow the document excerpt. */
+    public static String requestedMember(URI source, String query) {
+        if (source == null || !source.equals(fromQuery(query))) return null;
+        var section = DOCUMENT_SECTION_READ.matcher(URL.matcher(query).replaceFirst("").strip());
+        if (!section.matches()) return null;
+        var method = QUALIFIED_METHOD.matcher(section.group(1));
+        return method.matches() && source.getPath().endsWith("/" + method.group(1) + ".html")
+                ? method.group(2) : null;
     }
 
     static URI publicLocator(String url) {

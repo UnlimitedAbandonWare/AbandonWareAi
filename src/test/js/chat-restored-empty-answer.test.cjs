@@ -66,6 +66,11 @@ function setup() {
     setSessionSelectionNotice: (message = '') => observed.notices.push(message),
     clearActiveRunIdentity() {}, rememberCurrentSessionId: id => { observed.remembered.push(id); context.state.currentSessionId = id; },
     clearSessionModeDiagnostics() {}, clearSelectionEntropyTrace() {},
+    currentTurnHealthOverlay: {}, currentTurnRecoveryState: '', lastServerHealth: {},
+    setStatusRailHealth() {}, setCoreStatus() {},
+    presentObservedDecision: decision => decision, renderDecisionRibbon() {},
+    selectPrimaryDiagnostic: diagnostic => diagnostic, renderPrimaryDiagnostic() {},
+    chatScrollRafId: 0, chatScrollRestoringHistory: false, restoreChatScrollAnchor: () => false,
     window: {}, document: documentStub, dom: { chatMessages },
     turnTracesByTurnId: () => new Map(), assistantReasoningStates: new Map(),
     renderExecutionModeReceipt() {}, applyRestoredSessionSettings() {}, restoreSessionModeBadge() {},
@@ -83,6 +88,14 @@ function setup() {
   vm.runInContext(slice('function stripAssistantReasoningBlocks(', 'function appendTextWithBreaks('), context);
   vm.runInContext(slice('function markAssistantClientWait(', 'function sessionIdFromPayload('), context);
   vm.runInContext(slice('async function selectSessionCandidate(', 'function currentControlSettings('), context);
+  vm.runInContext(slice('const executionModeReceipts =', ';') + ';', context);
+  vm.runInContext(slice('function defaultSelectOption(', 'function resetControlSettingsToDefaults('), context);
+  vm.runInContext(slice('function resetCurrentTurnHealthOverlay(', 'function syncCurrentTurnHealthOverlay('), context);
+  vm.runInContext(slice('function enhanceAnswerPresentation(', 'function markAssistantAnswerReady('), context);
+  vm.runInContext(slice('function projectExecutionTraceForEvidence(', 'function evidenceTraceFacts('), context);
+  vm.runInContext(slice('function flushScheduledChatScroll(', 'function scrollChatToBottom('), context);
+  vm.runInContext(slice('function appendRestoredTranscriptMessage(', 'async function restorePersistedRunAnswer('), context);
+  vm.runInContext(slice('function appendRestoredTranscriptMessages(', 'function chatMessagesDistanceToBottom('), context);
   return { context, observed, chatMessages };
 }
 test('restored session with empty last assistant answer must not show an eternal pending spinner', async () => {

@@ -22,6 +22,33 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class RequestedSourcePageReaderTest {
     @Test
+    void directReadSelectsOnlyTheRequestedClassAndAffirmativeSingleLocator() {
+        URI source = URI.create("https://docs.example.org/api/List.html");
+        String question = source + " 이 문서의 List.copyOf 설명을 직접 읽어 줘.";
+        assertEquals(source, RequestedSourceUrl.fromQuery(question));
+        assertEquals("copyOf", RequestedSourceUrl.requestedMember(source, question));
+        assertNull(RequestedSourceUrl.requestedMember(source, question.replace("List.copyOf", "Set.copyOf")));
+        assertNull(RequestedSourceUrl.fromQuery(question.replace("읽어 줘", "읽지 마세요")));
+        assertNull(RequestedSourceUrl.fromQuery(source + " 이 문서의 List.copyOf 설명을 언급했어요."));
+        assertNull(RequestedSourceUrl.fromQuery(question + " https://docs.example.org/api/Set.html"));
+    }
+
+    @Test
+    void uniqueVisibleMethodDetailPrecedesClippingButAmbiguousMethodsKeepTheDefaultWindow() throws IOException {
+        URI source = URI.create("https://docs.example.org/api/Buffer.html");
+        String prefix = "<main>Summary reset " + "x".repeat(13000);
+        String detail = "<section class='detail' id='reset(int)'><div class='member-signature'>"
+                + "<span class='element-name'>reset</span></div><div class='block'>Clears buffered data.</div></section>";
+        var reader = htmlFixture(prefix + detail + "</main>", true);
+        assertEquals(12000, reader.read(source, 1000).passage().length());
+        assertEquals("reset Clears buffered data.", reader.read(source, 1000, "reset").passage());
+        String overloaded = prefix + detail + detail.replace("reset(int)", "reset(long)") + "</main>";
+        assertFalse(htmlFixture(overloaded, false).read(source, 1000, "reset").passage().contains("Clears"));
+        String hidden = prefix + "<div hidden>" + detail + "</div></main>";
+        assertFalse(htmlFixture(hidden, false).read(source, 1000, "reset").passage().contains("Clears"));
+    }
+
+    @Test
     void selectsTheExplicitGithubRepositoryInAKoreanFollowUp() {
         String repository = "https://github.com/example/project";
         String request = " 저장소 링크를 참고해서 공개 구조와 확인 가능한 한계를 구분해 설명해 줘.";

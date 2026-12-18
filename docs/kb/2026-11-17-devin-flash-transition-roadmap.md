@@ -3,6 +3,7 @@
 > **기준 일시**: 2026-11-17 KST  
 > **관련 사용자 지시**: 2026-11-17 KST (SWE-2Max 만료 대비 12/5 플래시 모델 자동 전환 설정)  
 > **문서 상태**: SSOT / 디스패처 전환 표준
+> **[2026-12-16 HISTORICAL/POST-CUTOFF CLARIFICATION]** 아래 2026-12-05 `devin-flash` 전환 계획과 `swe-2-max` 무료 기간 가정은 만료·대체된 기록입니다. 현재 기본 모델로 사용하지 마세요. 현재 managed Devin 표준은 `swe-2-1-max` (`reasoningEffort=max`)이며, 실행 시점 공식 Free terms와 `data/agent-handoff/LIVE_STATE.md`의 live admission을 확인합니다.
 
 ---
 

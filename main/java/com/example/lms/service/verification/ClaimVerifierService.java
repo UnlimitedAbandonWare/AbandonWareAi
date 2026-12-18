@@ -161,6 +161,13 @@ public class ClaimVerifierService {
         RETAINED_ELABORATION
     }
 
+    /** The whole answer must be one address present as a complete token in the current source. */
+    public static boolean isExactSourceLink(String context, String draft) {
+        return draft != null && draft.length() <= 2048 && draft.matches("https://[^\\s<>]+")
+                && context != null && Pattern.compile("(?:^|[\\s(])" + Pattern.quote(draft)
+                        + "(?=$|[\\s)])").matcher(context).find();
+    }
+
     public VerificationResult verifyClaims(String context, String draftAnswer, String model) {
         return verifyClaims(context, draftAnswer, model, null, Map.of(), QuestionCoverage.COMPLETE, null);
     }
@@ -276,6 +283,7 @@ public class ClaimVerifierService {
             ClaimExtraction extraction = requestedQuestion != null
                     ? completeDraftSpans(spans, strictSpans, ordinary ? MAX_BINDING_RECOVERY_SPANS : 8)
                     : com.example.lms.service.chat.ChatRunExecutionContext.requiresChatOAuth()
+                            || (spans.equals(List.of(draftAnswer)) && isExactSourceLink(context, draftAnswer))
                             ? completeDraftSpans(spans, false, MAX_BINDING_RECOVERY_SPANS)
                             : extractClaimsDetailed(draftAnswer, model);
             if (!extraction.outcomeKnown()) {

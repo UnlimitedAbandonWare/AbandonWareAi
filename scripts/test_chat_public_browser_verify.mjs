@@ -383,6 +383,24 @@ await test('browser PASS via --boot-jar: jar entries prove freshness end-to-end'
   } finally { server.close(); }
 });
 
+await test('boot JAR with model picker requires the document to load it', async () => {
+  const jarPath = path.join(ROOT, SELF_TEST_DIR, 'picker-required.jar');
+  fs.mkdirSync(path.dirname(jarPath), { recursive: true });
+  fs.writeFileSync(jarPath, makeZip([
+    ['BOOT-INF/classes/static/js/chat.js', JS_BYTES],
+    ['BOOT-INF/classes/static/js/chat-model-picker.js', JS_BYTES],
+    ['BOOT-INF/classes/static/css/chat-style.css', CSS_BYTES],
+  ]));
+  const { server, base } = await startFixture({
+    '/chat': chatHtml(), '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+    '/js/chat-model-picker.js': JS_BYTES });
+  try {
+    const r = await verifyChatPage(optsFor(base, { bootJarPath: jarPath }));
+    assert.equal(r.verdict, 'FAIL');
+    assert.ok(r.freshness.probed.some(x => x.path === '/js/chat-model-picker.js' && x.result === 'NOT_LOADED'));
+  } finally { server.close(); }
+});
+
 await test('heartbeat buildId: match PASS and mismatch FAIL', async () => {
   const hb = Buffer.from(JSON.stringify({
     statusBand: 'OK',

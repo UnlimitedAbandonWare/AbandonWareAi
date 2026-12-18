@@ -58,6 +58,10 @@ final class RequestedSourcePageReader {
             boolean oversized, boolean unsupportedEncoding) {}
 
     Result read(URI selected, int timeoutMs) {
+        return read(selected, timeoutMs, null);
+    }
+
+    Result read(URI selected, int timeoutMs, String member) {
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         URI target = selected;
         String repository = null;
@@ -81,7 +85,7 @@ final class RequestedSourcePageReader {
                 Hop hop = get(target, remaining);
                 ChatRunExecutionContext.throwIfCancelled();
                 if (hop.status() < 300 || hop.status() >= 400) {
-                    return decode(selected, repository, hop, attempts);
+                    return decode(selected, repository, hop, attempts, member);
                 }
                 if (hop.location() == null || redirects == MAX_REDIRECTS) break;
                 target = redirectTarget(target, hop.location());
@@ -177,7 +181,7 @@ final class RequestedSourcePageReader {
         return media.equals("text/html") || media.equals("application/xhtml+xml");
     }
 
-    private static Result decode(URI selected, String repository, Hop hop, int attempts) {
+    private static Result decode(URI selected, String repository, Hop hop, int attempts, String member) {
         Outcome error = httpFailure(hop.status());
         if (error != null) return failed(error, attempts);
         if (hop.oversized()) return failed(Outcome.RESPONSE_TOO_LARGE, attempts);
@@ -193,7 +197,7 @@ final class RequestedSourcePageReader {
                 var metadataTitle = doc.selectFirst("head meta[property=og:title], head meta[name=og:title]");
                 if (metadataTitle != null) title = metadataTitle.attr("content");
             }
-            passage = PageContentScraper.extractBodyText(doc);
+            passage = PageContentScraper.extractBodyText(doc, member);
         } else if (!media.startsWith("text/") && !media.equals("application/json")) {
             return failed(Outcome.UNSUPPORTED_CONTENT, attempts);
         }

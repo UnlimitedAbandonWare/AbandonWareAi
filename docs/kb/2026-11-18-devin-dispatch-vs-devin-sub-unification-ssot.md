@@ -5,6 +5,7 @@
 > **수신 에이전트**: `grokbot`, `codex`, `agy`
 > **분류**: P0 최고 우선순위 아키텍처 규약
 > **상태**: DONE_VERIFIED
+> **[2026-12-16 HISTORICAL/POST-CUTOFF CLARIFICATION]** 큐 단일화와 물리 게이트 원칙은 유지하되, 아래 `swe-2-max` 기본 모델, `~2026-11-30` 무료 프로모션, 999 무제한을 현재 자격으로 해석하지 마세요. 현재 표준은 `swe-2-1-max` (`reasoningEffort=max`)이며 live admission은 provider recovery, CPU/RAM, native slots 및 `data/agent-handoff/LIVE_STATE.md` 기준입니다.
 
 ---
 

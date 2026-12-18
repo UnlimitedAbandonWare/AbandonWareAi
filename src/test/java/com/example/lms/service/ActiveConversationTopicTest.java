@@ -135,6 +135,33 @@ class ActiveConversationTopicTest {
         assertFalse(prompt.contains(original));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"What is Redis?", "하이젠베르크 불확정성 원리가 뭐야?"})
+    void separatesAnIndependentDefinitionOnItsFirstTurn(String question) {
+        var history = mock(ChatHistoryService.class);
+        var opener = user(1, "What is Rayleigh scattering?");
+        var oldAnswer = new RecentHistoryTurn(2L, "assistant", "Rayleigh scattering explains the sky.", 1);
+        when(history.getUserHistoryBefore(SESSION, CURRENT, 64)).thenReturn(Optional.of(new UserHistoryWindow(
+                List.of(opener, user(3, "Tell me more.")), true)));
+
+        var topic = ActiveConversationTopic.load(history, boundRun(), SESSION, OWNER, true, false, question);
+        assertTrue(topic.resetNow());
+        assertFalse(render(topic, question, List.of(opener, oldAnswer)).contains("Rayleigh scattering"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"What is TLS?", "Tell me more."})
+    void keepsDeclaredRelatedContextOnTheCurrentTurn(String question) {
+        var history = mock(ChatHistoryService.class);
+        var opener = user(1, "Design a study guide covering TLS and TCP. Keep exactly three bullets.");
+        when(history.getUserHistoryBefore(SESSION, CURRENT, 64))
+                .thenReturn(Optional.of(new UserHistoryWindow(List.of(opener), true)));
+
+        var topic = ActiveConversationTopic.load(history, boundRun(), SESSION, OWNER, true, false, question);
+        assertFalse(topic.resetNow());
+        assertTrue(render(topic, question, List.of(opener)).contains("exactly three bullets"));
+    }
+
     @Test
     void keepsRelatedDefinitionsWithinADeclaredGoal() {
         var history = mock(ChatHistoryService.class);

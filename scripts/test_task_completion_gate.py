@@ -137,12 +137,119 @@ class CompletionGateTest(unittest.TestCase):
         context = output["hookSpecificOutput"]
         self.assertEqual(context["hookEventName"], "PostCompact")
         posture = context["additionalContext"]
-        self.assertLessEqual(len(posture.encode("utf-8")), 700)
+        self.assertLessEqual(len(posture.encode("utf-8")), 1200)
         for phrase in ("8-step pre-ask investigation", "parse request", "approval scope",
                        "local evidence", "approved alternative", "reversibility/cost/risk",
                        "delegate or verify", "record and act", "lane-isolated continuation",
                        "independent runnable lanes", "resumeWhen", "401/403/429"):
             self.assertIn(phrase, posture)
+
+    def test_postcompact_carries_exact_lane_probe_and_copyable_resume_hint(self):
+        source = self.root / "scripts/example.py"
+        source.parent.mkdir()
+        source.write_text("local_boundary = True\n", encoding="utf-8")
+        probe = {"kind": "source-check", "path": "scripts/example.py",
+                 "sha256": doctor.file_digest(source), "selector": "local_boundary"}
+        held = {"id": "remote-write", "status": "BLOCKED", "evidence": "hosted write authority missing",
+                "resumeWhen": "exact hosted write approval is granted", "fallbacksExhausted": True,
+                "runId": "remote-run-keep-me"}
+        runnable = {"id": "local-loopback", "status": "PENDING", "runId": "exact-worker-id",
+                    "nextProbe": probe}
+        dependent = {"id": "dependent-sync", "status": "PENDING", "dependencies": ["remote-write"],
+                     "runId": "dependent-run-id"}
+        self.update(remaining=[held, runnable, dependent])
+        event = dict(self.event, hook_event_name="PostCompact", trigger="auto")
+        posture = gate.record_codex_compaction(self.root, event)["hookSpecificOutput"]["additionalContext"]
+        digest = doctor.file_digest(self.state)
+        resume = f"AWX_RESUME example user:req-1 {self.doc['revision']} {digest}"
+        for text in ('"statePath":"data/agent-handoff/codex-autonomy/example/state.md"',
+                     '"copyableResumeHint":"' + resume + '"',
+                     '"runnableLaneIds":["local-loopback"]', '"heldLaneIds":["remote-write"]',
+                     '"local-loopback":"exact-worker-id"', '"remote-write":"remote-run-keep-me"',
+                     '"dependent-sync":"dependent-run-id"',
+                     '"nextProbe"', '"kind":"source-check"', '"path":"scripts/example.py"',
+                     '"selector":"local_boundary"', probe["sha256"]):
+            self.assertIn(text, posture)
+
+    def test_postcompact_over_budget_lane_details_keep_exact_checkpoint_bounded(self):
+        lanes = [{"id": f"lane-{index:02d}", "status": "PENDING", "runId": f"run-{index:02d}"}
+                 for index in range(40)]
+        self.update(remaining=lanes)
+        event = dict(self.event, hook_event_name="PostCompact", trigger="auto")
+        posture = gate.record_codex_compaction(self.root, event)["hookSpecificOutput"]["additionalContext"]
+        digest = doctor.file_digest(self.state)
+        resume = f"AWX_RESUME example user:req-1 {self.doc['revision']} {digest}"
+        self.assertLessEqual(len(posture.encode("utf-8")), gate.POST_COMPACT_CONTEXT_LIMIT)
+        self.assertIn('"statePath":"data/agent-handoff/codex-autonomy/example/state.md"', posture)
+        self.assertIn('"copyableResumeHint":"' + resume + '"', posture)
+        self.assertIn('"runnableLaneCount":40', posture)
+        self.assertIn('"runIdCount":40', posture)
+        self.assertNotIn('"lanes"', posture)
+
+    def test_postcompact_non_grammar_instruction_ref_is_not_copyable(self):
+        digest = "c" * 64
+        state_path = "data/agent-handoff/codex-autonomy/example/state.md"
+        for instruction_ref in ("user:manual review", "manual-review"):
+            with self.subTest(instruction_ref=instruction_ref):
+                doc = dict(self.doc, instructionRef=instruction_ref)
+                posture = gate.post_compact_posture(doc, state_path, digest)
+                payload = json.loads(posture.split(" Continuity state: ", 1)[1])
+                self.assertIsNone(payload["copyableResumeHint"])
+                self.assertEqual(payload["resumeHintUnavailableReason"],
+                                 "instructionRef-outside-resume-grammar")
+                self.assertNotIn(f"AWX_RESUME example {instruction_ref}", posture)
+
+    def test_postcompact_max_length_resume_identifiers_stay_within_budget(self):
+        task_id = "a" * 120
+        instruction_ref = "user:" + "b" * 256
+        revision = 1234567890
+        digest = "c" * 64
+        state_path = f"data/agent-handoff/codex-autonomy/{task_id}/state.md"
+        doc = dict(self.doc, taskId=task_id, instructionRef=instruction_ref,
+                   revision=revision, remaining=[], blockers=[])
+        posture = gate.post_compact_posture(doc, state_path, digest)
+        self.assertLessEqual(len(posture.encode("utf-8")), gate.POST_COMPACT_CONTEXT_LIMIT)
+        payload = json.loads(posture.split(" Continuity state: ", 1)[1])
+        self.assertEqual(payload["statePath"], state_path)
+        self.assertEqual(payload["stateSha256"], digest)
+        expected = f"AWX_RESUME {task_id} {instruction_ref} {revision} {digest}"
+        self.assertEqual(payload["copyableResumeHint"], expected)
+        self.assertIsNotNone(gate.RESUME_REQUEST.fullmatch(payload["copyableResumeHint"]))
+
+    def test_postcompact_bounded_candidate_keeps_probe_and_exact_lane_samples(self):
+        digest = "c" * 64
+        state_path = "data/agent-handoff/codex-autonomy/example/state.md"
+        probe = {"kind": "focused-test", "path": "scripts/test_task_completion_gate.py",
+                 "selector": "sample"}
+        held = {"id": "held-remote-write", "status": "BLOCKED", "evidence": "approval missing",
+                "resumeWhen": "approval granted", "fallbacksExhausted": True,
+                "runId": "held-run-id"}
+        runnable = []
+        for index in range(18):
+            lane = {"id": f"lane-{index:02d}-" + "x" * 24, "status": "PENDING",
+                    "runId": f"run-{index:02d}-" + "y" * 24}
+            if index == 0:
+                lane["nextProbe"] = probe
+            runnable.append(lane)
+        doc = dict(self.doc, remaining=[held] + runnable, blockers=[])
+        posture = gate.post_compact_posture(doc, state_path, digest)
+        self.assertLessEqual(len(posture.encode("utf-8")), gate.POST_COMPACT_CONTEXT_LIMIT)
+        payload = json.loads(posture.split(" Continuity state: ", 1)[1])
+        self.assertEqual(payload["nextProbe"], probe)
+        self.assertEqual(payload["runnableLaneCount"], 18)
+        self.assertEqual(payload["heldLaneCount"], 1)
+        self.assertEqual(payload["runIdCount"], 19)
+        self.assertIs(payload["truncated"], True)
+        self.assertTrue(payload["runnableLaneIds"])
+        self.assertLess(len(payload["runnableLaneIds"]), 18)
+        self.assertEqual(payload["heldLaneIds"], ["held-remote-write"])
+        self.assertTrue(payload["runIds"])
+        self.assertLess(len(payload["runIds"]), 19)
+        expected_run_ids = {lane["id"]: lane["runId"] for lane in [held] + runnable}
+        for lane_id in payload["runnableLaneIds"] + payload["heldLaneIds"]:
+            self.assertIn(lane_id, expected_run_ids)
+        for lane_id, run_id in payload["runIds"].items():
+            self.assertEqual(expected_run_ids[lane_id], run_id)
 
     def test_turn_and_instruction_match_and_pause_are_enforced(self):
         self.assertIsNone(gate.inspect(self.root, "codex", dict(self.event, turn_id="turn-2")))
@@ -168,7 +275,10 @@ class CompletionGateTest(unittest.TestCase):
         gate.arm(self.root, "agy", session, execution, "example", "user:req-1", "desktop")
         self.assertEqual(gate.hook(self.root, "agy", event)["decision"], "continue")
         self.assertEqual(gate.hook(self.root, "agy", dict(event, executionNum=2)), {})
-        self.assertEqual(gate.hook(self.root, "agy", dict(event, lastUserInput="other prompt")), {})
+        unarmed = gate.hook(self.root, "agy", dict(event, lastUserInput="other prompt"))
+        self.assertNotIn("decision", unarmed)
+        self.assertEqual(unarmed["recoveryHint"]["kind"], "UNARMED")
+        self.assertIs(unarmed["recoveryHint"]["authorizing"], False)
         gate.arm(self.root, "agy", session, execution, "example", "user:req-1", "desktop")
         self.assertEqual(gate.hook(self.root, "agy", dict(event, executionNum=3))["decision"], "continue")
         self.assertEqual(gate.hook(self.root, "agy", dict(event, terminationReason="error")), {})
@@ -270,7 +380,15 @@ class CompletionGateTest(unittest.TestCase):
     def test_new_turn_fences_automatic_checks_from_older_turn(self):
         gate.arm(self.root, "codex", "session-1", "turn-2", "example", "user:req-1", "desktop")
         self.assertEqual(gate.inspect(self.root, "codex", self.event)["status"], "CONTINUE")
-        self.assertEqual(gate.hook(self.root, "codex", self.event), {})
+        mismatch = gate.hook(self.root, "codex", self.event)
+        self.assertNotIn("decision", mismatch)
+        hint = mismatch["recoveryHint"]
+        self.assertEqual(hint["kind"], "ANCHOR_MISMATCH")
+        self.assertIs(hint["authorizing"], False)
+        self.assertEqual(hint["anchorExecution"], "turn-2")
+        self.assertEqual(hint["eventExecution"], "turn-1")
+        self.assertIn("execution", hint["mismatchedFields"])
+        self.assertIn("grants no authority", hint["resumeCondition"])
         self.assertEqual(gate.hook(self.root, "codex", dict(self.event, turn_id="turn-2"))["decision"], "block")
 
     def test_same_task_keeps_progress_and_pivot_across_compacted_turns(self):
@@ -395,6 +513,21 @@ class CompletionGateTest(unittest.TestCase):
         for turn in ("turn-1", "turn-2"):
             with self.subTest(turn=turn), self.assertRaisesRegex(ValueError, "resume-contract-changed"):
                 gate.arm(self.root, "codex", "session-1", turn, "example", "user:req-1", "desktop")
+
+    def test_stale_hook_emits_structured_non_authorizing_recovery_hint(self):
+        self.update(instructionRef="user:req-2", supersedes="user:req-1")
+        output = gate.hook(self.root, "codex", self.event)
+        self.assertNotIn("decision", output)
+        hint = output["recoveryHint"]
+        self.assertEqual(hint["schema"], "completion-recovery-hint/v1")
+        self.assertEqual(hint["kind"], "STALE")
+        self.assertIs(hint["authorizing"], False)
+        self.assertEqual(hint["statePath"], "data/agent-handoff/codex-autonomy/example/state.md")
+        self.assertIn("instructionRef", hint["contractMismatches"])
+        self.assertNotIn("copyableResumeHint", hint)
+        self.assertIn("stateSha256", hint)
+        self.assertIn("AWX_RESUME <taskId>", hint["resumeHintFormat"])
+        self.assertIn("grants no authority", hint["resumeCondition"])
 
     def test_dropping_required_delivery_cannot_mark_work_complete(self):
         changed = dict(self.doc, taskStatus="completed", deliverables=[], remaining=[])
@@ -587,8 +720,14 @@ class CompletionGateTest(unittest.TestCase):
         event = dict(self.event, session_id="unbound")
         with patch("devin_fleet_supervisor_helper.find_active_workspace_fleets",
                    side_effect=AssertionError("workspace scan")):
-            self.assertEqual(gate.hook(self.root, "codex", event), {})
-            self.assertEqual(gate.hook(self.root, "codex", dict(event, turn_id=None)), {})
+            for current in (event, dict(event, turn_id=None)):
+                output = gate.hook(self.root, "codex", current)
+                self.assertNotIn("decision", output)
+                hint = output["recoveryHint"]
+                self.assertEqual(hint["kind"], "UNARMED")
+                self.assertIs(hint["authorizing"], False)
+                self.assertIn("AWX_RESUME <taskId>", hint["resumeHintFormat"])
+                self.assertIn("grants no authority", hint["resumeCondition"])
             self.assertEqual(gate.hook(self.root, "codex", dict(event, session_id=None)), {})
 
     def test_bound_stop_observes_only_its_fleet_and_continues_on_progress(self):
@@ -618,3 +757,28 @@ class CompletionGateTest(unittest.TestCase):
             self.update(taskStatus="paused")
             self._running_fleet(owned, "j3")
             self.assertEqual(gate.hook(self.root, "codex", event), {})
+
+    def test_fleet_continue_cap_emits_explicit_non_authorizing_receipt(self):
+        owned = self.state.parent / "owned.fleet-progress.json"
+        self._running_fleet(owned)
+        gate.arm(self.root, "codex", "fleet-session", "session-anchor", "example",
+                 "user:req-1", "desktop", fleet_manifest=owned.relative_to(self.root).as_posix())
+        event = dict(self.event, session_id="fleet-session", turn_id=None)
+        with patch.object(gate, "MAX_CONTINUATIONS", 1):
+            first = gate.hook(self.root, "codex", event)
+            self.assertEqual(first["decision"], "block")
+            self._running_fleet(owned, "j2")
+            output = gate.hook(self.root, "codex", event)
+        self.assertNotIn("decision", output)
+        receipt = output["receipt"]
+        self.assertEqual(receipt["schema"], "completion-fleet-cap-receipt/v1")
+        self.assertEqual(receipt["kind"], "FLEET_CONTINUE_CAP")
+        self.assertIs(receipt["authorizing"], False)
+        self.assertEqual(receipt["continuationCount"], 1)
+        self.assertEqual(receipt["cap"], 1)
+        self.assertEqual(receipt["fleetManifest"], owned.relative_to(self.root).as_posix())
+        self.assertEqual(receipt["statePath"], "data/agent-handoff/codex-autonomy/example/state.md")
+        self.assertEqual(receipt["runIds"], {"j2": "run-j2"})
+        self.assertIn("fresh explicitly armed continuation", receipt["resumeCondition"])
+        self.assertIn("do not continue this binding silently", receipt["resumeCondition"])
+        self.assertEqual(receipt["resumeWhen"], receipt["resumeCondition"])

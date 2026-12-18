@@ -6,6 +6,7 @@ const test = require("node:test");
 
 const graphPath = resolve(__dirname, "../../../main/resources/static/js/chat-evidence-graph.js");
 const { create } = require(graphPath);
+const marked = require("../../../main/resources/static/js/vendor/chat/marked-18.0.14.min.js");
 
 function camelDataName(name) {
   return name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
@@ -455,18 +456,30 @@ test("linked markers bind to a document, never to a different hash-routed docume
   }
 });
 
-test("a plain-render fallback cannot turn Markdown link or code syntax into a citation", () => {
+test("plain-render fallback counts unambiguous prose and excludes ambiguous syntax", async t => {
   for (const mode of ["no-body", "text-body", "no-walker"]) {
-    for (const [raw, cited] of [["A claim [W1].", true], ["See [W1](https://docs.example.org/other).", false],
-      ["A literal `[W1]`.", false], ["    [W1]\n", false], ["\\[W1]", false]]) {
-      const doc = createDocument();
-      const graph = create({ document: doc });
-      const { answer, body } = addAnswer(doc, raw);
-      if (mode === "no-body") body.className = "";
-      if (mode === "no-walker") doc.createTreeWalker = undefined;
-      const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source: "https://docs.example.org/guide" }], raw).sources;
-      assert.equal(row.cited, cited, mode + ": " + raw);
-    }
+    await t.test(mode, () => {
+      for (const [raw, cited] of [["A claim [W1].", true], ["See [W1](https://docs.example.org/other).", false],
+        ["A literal `[W1]`.", false], ["    [W1]\n", false], ["\\[W1]", false],
+        ["Formula $[W1]$.", false], ["$$\n[W1]\n$$", false],
+        ["Formula \\([W1]\\).", false], ["\\[\n[W1]\n\\]", false]]) {
+        const doc = createDocument();
+        const graph = create({ document: doc });
+        const { answer, body } = addAnswer(doc, raw);
+        if (mode === "no-body") body.className = "";
+        if (mode === "no-walker") {
+          const paragraph = doc.createElement("p");
+          paragraph.textContent = raw;
+          body.replaceChildren(paragraph);
+          doc.createTreeWalker = undefined;
+        }
+        const [row] = finalizeEvidence(graph, answer, [{ marker: "W1", title: "Guide", source: "https://docs.example.org/guide" }], raw).sources;
+        assert.equal(row.cited, cited, raw);
+        assert.equal(row.use, cited ? "BODY_MARKER" : "UNKNOWN", raw);
+        assert.equal(row.verifiedSupport, null, raw);
+        if (!cited) assert.equal(body.querySelector('[data-role="inline-citation"]'), null, raw);
+      }
+    });
   }
 });
 
@@ -494,6 +507,201 @@ test("projection preserves source identity and citation semantics without pseudo
   assert.equal(local.cited, false);
   assert.equal(Object.isFrozen(view.sources), true);
   assert.equal(Object.isFrozen(docs), true);
+});
+
+test("rendered evidence appendix rows stay distinct from body citations", async t => {
+  for (const [heading, depth, separatorShown, secondCited, variant] of [
+    ["Evidence", 3, true, false], ["References", 3, false, false],
+    ["Citations", 3, true, false], ["sOuRcEs \t", 3, true, false],
+    ["Sources", 2, true, true],
+    ["References", 3, false, false, "no-preface"],
+    ["References", 3, false, false, "code-preface"],
+    ["References", 3, true, false, "trailing-prose"],
+    ["Sources", 3, true, true, "closing-hashes"],
+    ["Sources", 3, true, true, "extra-space"]
+  ]) {
+    await t.test(variant || heading.trim(), () => {
+      const doc = createDocument();
+      const graph = create({ document: doc, marked });
+      const { answer, body } = addAnswer(doc, "");
+      const claim = doc.createElement("p");
+      claim.textContent = "First claim [W1].";
+      const separator = doc.createElement("hr");
+      const appendixHeading = doc.createElement("h" + depth);
+      appendixHeading.textContent = heading;
+      const list = doc.createElement("ul");
+      const row = doc.createElement("li");
+      row.textContent = "[W2] Repository";
+      list.appendChild(row);
+      let prefix = claim.textContent + "\n\n";
+      if (variant !== "no-preface") body.append(claim);
+      else prefix = "";
+      if (variant === "code-preface") {
+        const code = doc.createElement("pre");
+        code.textContent = "### Sources";
+        body.append(code);
+        prefix += "~~~\n### Sources\n~~~\n\n";
+      }
+      if (separatorShown) body.append(separator);
+      body.append(appendixHeading, list);
+      let answerText = prefix + (separatorShown ? "---\n" : "") +
+        "#".repeat(depth) + (variant === "extra-space" ? "  " : " ") + heading +
+        (variant === "closing-hashes" ? " ###" : "") + "\n- [W2] Repository";
+      let trailing;
+      if (variant === "trailing-prose") {
+        trailing = doc.createElement("p");
+        trailing.textContent = "Appendix commentary [W1].";
+        body.append(trailing);
+        answerText += "\n\n" + trailing.textContent;
+      }
+      const { sources } = finalizeEvidence(graph, answer, uxEvidence(), answerText);
+      const first = sources.find(source => source.marker === "W1");
+      const second = sources.find(source => source.marker === "W2");
+      assert.equal(first.use, variant === "no-preface" ? "UNKNOWN" : "BODY_MARKER", variant || heading);
+      assert.equal(first.verifiedSupport, null);
+      assert.equal(second.cited, secondCited, variant || heading);
+      assert.equal(second.use, secondCited ? "BODY_MARKER" : "UNKNOWN");
+      assert.equal(list.hidden, false);
+      assert.equal(Boolean(row.querySelector('[data-role="inline-citation"]')), secondCited);
+      if (trailing) {
+        assert.equal(trailing.hidden, false);
+        assert.equal(trailing.querySelector('[data-role="inline-citation"]'), null);
+        assert.deepEqual(first.citationLocations, ["First claim."]);
+      }
+    });
+  }
+});
+
+test("source pagination makes every source reachable exactly once across graph and list", () => {
+  for (const count of [23, 28]) {
+    const doc = createDocument();
+    const graph = create({ document: doc });
+    const evidence = Array.from({ length: count }, (_, i) => ({
+      title: "Document " + (i + 1), marker: "W" + (i + 1)
+    }));
+    const answerText = evidence.map(row => "[" + row.marker + "]").join(" ");
+    const { answer, wrapper } = addAnswer(doc, answerText);
+    finalizeEvidence(graph, answer, evidence, answerText);
+    const panel = wrapper.querySelector("[data-answer-provenance]");
+    const expand = panel.querySelector('[data-role="expand"]');
+    expand.focus();
+    dispatch(expand, "click");
+    assert.strictEqual(doc.activeElement, expand);
+    const visible = panel.querySelectorAll('[data-role="source-node"]');
+    assert.equal(visible.length, 11);
+    const names = [];
+    for (const node of visible) {
+      dispatch(node, "click");
+      names.push(panel.querySelector('[data-role="selected-source"]').textContent);
+    }
+    const next = panel.querySelector('[data-role="next-page"]');
+    const previous = panel.querySelector('[data-role="previous-page"]');
+    const pageLengths = [];
+    for (let page = 0; page < 2; page++) {
+      const listed = panel.querySelectorAll('[data-role="list-source"]');
+      pageLengths.push(listed.length);
+      for (const node of listed) {
+        dispatch(node, "click");
+        names.push(panel.querySelector('[data-role="selected-source"]').textContent);
+      }
+      if (next.disabled) break;
+      next.focus();
+      dispatch(next, "click");
+      const first = panel.querySelector('[data-role="list-source"]');
+      assert.equal(first.textContent, "Document 28");
+      assert.equal(doc.activeElement.textContent, first.textContent, "focus moves to the first source on the next page");
+    }
+    assert.deepEqual(pageLengths, count === 23 ? [12] : [16, 1]);
+    assert.equal(next.disabled, true);
+    assert.deepEqual(names, evidence.map(row => row.title));
+    if (count === 28) {
+      previous.focus();
+      dispatch(previous, "click");
+      assert.equal(previous.disabled, true);
+      assert.equal(panel.querySelectorAll('[data-role="list-source"]').length, 16);
+      const first = panel.querySelector('[data-role="list-source"]');
+      assert.equal(first.textContent, "Document 12");
+      assert.equal(doc.activeElement.textContent, first.textContent, "focus moves to the first source on the previous page");
+    }
+    dispatch(panel, "keydown", { key: "Escape" });
+    assert.equal(expand.getAttribute("aria-expanded"), "false");
+    assert.strictEqual(doc.activeElement, expand);
+  }
+});
+
+test("fallback source details preserve allowed attachment pages and revisions only", () => {
+  const doc = createDocument();
+  const graph = create({ document: doc });
+  const { answer, wrapper } = addAnswer(doc, "Claim [W1].");
+  const createElement = doc.createElement;
+  let failed = false;
+  doc.createElement = tag => {
+    if (tag === "div" && !failed) {
+      failed = true;
+      throw new Error("simulated graph layout failure");
+    }
+    return createElement.call(doc, tag);
+  };
+  const evidence = [
+    { marker: "W1", title: "Book extract", attachment: {
+      filename: "sample.pdf", locator: "page 8", revision: 9, sourceId: "private-source"
+    } },
+    { marker: "W2", title: "Unavailable location", attachment: {
+      filename: "sample.pdf", locator: "C:/private/internal.txt", revision: -1
+    } }
+  ];
+  finalizeEvidence(graph, answer, evidence, "Claim [W1].");
+  const panel = wrapper.querySelector("[data-answer-provenance]");
+  const choices = panel.querySelectorAll('[data-role="list-source"]');
+  assert.equal(choices.length, 2);
+  const inspector = panel.querySelector('[data-role="inspector"]');
+  dispatch(choices[0], "click");
+  assert.equal(inspector.querySelector('[data-role="citation-source-location"]')?.textContent, "page 8");
+  assert.match(inspector.querySelector('[data-role="citation-source-revision"]').textContent, /9$/);
+  assert.equal(inspector.querySelector('[data-role="citation-excerpt-note"]').textContent, "원문 발췌 미제공");
+  dispatch(choices[1], "click");
+  assert.equal(inspector.querySelector('[data-role="citation-source-location"]'), null);
+  assert.equal(inspector.querySelector('[data-role="citation-source-revision"]'), null);
+  assert.doesNotMatch(inspector.textContent + attributeTrail(inspector), /private|internal[.]txt/);
+});
+
+test("restored references and empty evidence remain answer-owned and unverified", () => {
+  const doc = createDocument();
+  const graph = create({ document: doc });
+  const rows = uxEvidence().slice(0, 2);
+  const restore = (turnId, answerText, evidence) => {
+    const nodes = addAnswer(doc, answerText);
+    nodes.answer.dataset.sessionId = "44";
+    nodes.answer.dataset.turnId = String(turnId);
+    const view = graph.restore(nodes.answer, { sessionId: 44, turnId, answerText, evidence });
+    return { view, panel: nodes.wrapper.querySelector("[data-answer-provenance]") };
+  };
+  const { view, panel } = restore(901, "Claim [W1]. Repository is available.", rows);
+  assert.equal(view.status, "ready");
+  assert.equal(view.graphKind, "source-only");
+  assert.deepEqual(view.sources.map(row => [row.marker, row.cited, row.use, row.verifiedSupport]),
+    [["W1", true, "BODY_MARKER", null], ["W2", false, "UNKNOWN", null]]);
+  assert.equal(panel.querySelector('[data-role="source-summary"]').textContent, "본문 인용 1 · 참고 자료 1");
+  const expand = panel.querySelector('[data-role="expand"]');
+  dispatch(expand, "click");
+  const reference = panel.querySelector('[data-source-use="reference"]');
+  dispatch(reference.querySelector('[data-role="relation"]'), "click");
+  const inspector = panel.querySelector('[data-role="inspector"]');
+  assert.equal(inspector.querySelector('[data-role="selected-source"]').textContent, "Repository");
+  assert.equal(inspector.querySelector('[data-role="citation-location"]'), null);
+  assert.equal(inspector.querySelector('[data-role="citation-excerpt-note"]').textContent, "원문 발췌 미제공");
+  assert.match(inspector.textContent, /본문 인용 위치 미확인/);
+  assert.equal(inspector.querySelector('[data-role="source-original"]').getAttribute("href"), rows[1].source);
+  dispatch(panel, "keydown", { key: "Escape" });
+  assert.strictEqual(doc.activeElement, expand);
+  assert.equal(expand.getAttribute("aria-expanded"), "false");
+
+  const empty = restore(902, "Next answer [W1].", []);
+  assert.equal(empty.view.sources.length, 0);
+  assert.equal(empty.panel.hidden, true);
+  assert.equal(empty.panel.getAttribute("aria-hidden"), "true");
+  assert.doesNotMatch(empty.panel.textContent, /Example Docs|Repository/);
+  assert.equal(view.sources[0].url, rows[0].source);
 });
 
 test("graph distinguishes actual body links and reference sources, with a selected citation inspector", () => {
@@ -555,6 +763,43 @@ test("arrow keys traverse cited source nodes accessibly with a roving tab stop",
   assert.equal(doc.activeElement, nodes[0]);
   assert.equal(nodes[0].dataset.navigationCurrent, "true");
   assert.equal(nodes[1].dataset.navigationCurrent, "false");
+});
+
+test("selecting a reference preserves keyboard re-entry to cited source nodes", () => {
+  const doc = createDocument();
+  const graph = create({ document: doc });
+  const answerText = "First claim [W1]. Second claim [W2].";
+  const { wrapper, answer } = addAnswer(doc, answerText);
+  finalizeEvidence(graph, answer, uxEvidence(), answerText);
+  const panel = wrapper.querySelector("[data-answer-provenance]");
+  const toggle = panel.querySelector('[data-role="expand"]');
+  dispatch(toggle, "click");
+  const nodes = panel.querySelectorAll('[data-role="source-node"]');
+  const cited = nodes.filter(node => node.__source?.cited);
+  const reference = nodes.find(node => node.__source && !node.__source.cited);
+  assert.equal(cited.length, 2);
+  assert.ok(reference);
+  dispatch(panel, "keydown", { key: "End", target: cited[0] });
+  assert.equal(doc.activeElement, cited[1]);
+  assert.deepEqual(cited.map(node => node.tabIndex), [-1, 0]);
+
+  dispatch(reference, "click");
+  assert.equal(doc.activeElement, reference);
+  assert.equal(reference.getAttribute("aria-pressed"), "true");
+  assert.equal(reference.tabIndex, 0);
+  assert.equal(panel.querySelector('[data-role="selected-source"]').textContent, reference.textContent);
+  assert.deepEqual(cited.map(node => node.tabIndex), [-1, 0]);
+  assert.deepEqual(cited.map(node => node.dataset.navigationCurrent), ["false", "true"]);
+
+  cited[1].focus();
+  const left = dispatch(panel, "keydown", { key: "ArrowLeft", target: cited[1] });
+  assert.equal(left.defaultPrevented, true);
+  assert.equal(doc.activeElement, cited[0]);
+  assert.deepEqual(cited.map(node => node.tabIndex), [0, -1]);
+  const escape = dispatch(panel, "keydown", { key: "Escape", target: cited[0] });
+  assert.equal(escape.defaultPrevented, true);
+  assert.equal(doc.activeElement, toggle);
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
 });
 
 test("inline citation popovers frame answer excerpts and clamp their measured position in the viewport", () => {

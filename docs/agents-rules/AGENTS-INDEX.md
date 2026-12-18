@@ -43,7 +43,7 @@
 - DEMO1-DEVIN-SOURCE-ORCHESTRATOR: 멀티심 지시서 단계 분해
 - DEMO1-DEVIN-DIRECTIVE-LOOP: 보고 회신/지시서 DRAFT/REVIEW/CLOSE
 - DEMO1-DEVIN-ONE-TURN-CYCLE: 한 턴=사이클 완주
-- DEMO1-DEVIN-7ROLE-STABLE-CYCLE: Devin 7역할 비겹침 편제·도구개량·침범타점해소·5대축 조화
+- DEMO1-DEVIN-7ROLE-STABLE-CYCLE: Devin 7역할 비겹침 편제(동적 0~7 범위)·도구개량·침범타점해소·5대축 조화(SOL 6.2)
 - DEMO1-GROKBOT-ROLE: 점/Codex 채팅 Grok Bot 대타
 <!-- END DEMO1-RULES-ROUTING -->
 <!-- BEGIN DEMO1-RULES-RUNTIME -->
@@ -76,7 +76,7 @@
 - DEMO1-META-RAYBAN-DISPLAY-RUNTIME: 렌즈 표시 계약·설정 우선
 - DEMO1-META-DISPLAY: Display webapp/검증 입구
 - DEMO1-LENS-VISUAL-VERIFY: 렌즈 레이아웃 변경 = Meta Display 링크 실렌더(600x600 PNG+DOM 지표) 없으면 최대 PARTIAL
-- DEMO1-G2-EVEN-REALITIES-TIMEOUT-GUARD: Even G2/G1 Add Agent 8초 컷 타임아웃 방어·120~250자 HUD 예산·0 URLs·코덱스 수정 전 필수 참조
+- DEMO1-G2-EVEN-REALITIES-TIMEOUT-GUARD: 커스텀 Even Add Agent 8초 컷 타임아웃 방어(일반 `/api/chat/sync` 24초와 분리)·120~250자 HUD 예산·0 URLs·코덱스 수정 전 필수 참조
 - DEMO1-NOVA-FOCUS: 노바 포커스 — focus/hint 분리
 - DEMO1-CONVERSATE-HINT-EVIDENCE: 힌트 근거 라우팅·맥락
 - DEMO1-RAG-DEBUG-TRAIL: 스킬 없는 첫 진단·TRAIL
@@ -133,4 +133,4 @@
 
 - [HISTORICAL] 만료된 Devin→Codex 릴레이·Antigravity successor·`demo1-devin-task-fit` 경로는 현재 라우팅에 사용하지 않는다. 관리형 큐와 역할은 `DEMO1-ROUTING-TABLE.md` §F, 보고서 인수는 `DEMO1-DEVIN-DIRECTIVE-LOOP.md`를 참조한다. <!-- SECONDBOT-1018 -->
 
-- DEMO1-RULE-SUPERSEDE-LEDGER: 규칙 충돌 시 현행값 표(effort·Devin 동시·Bypass·비용순서). 2026-10-18
+- DEMO1-RULE-SUPERSEDE-LEDGER: 규칙 충돌 시 현행값 표(effort·Devin 동시·Bypass·비용순서·Carbon/Hydrogen/Codex 지휘권). 2026-12-16

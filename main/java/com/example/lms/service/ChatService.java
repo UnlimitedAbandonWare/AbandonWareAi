@@ -180,6 +180,24 @@ public class ChatService {
         };
     }
 
+    /** Keeps the producing mode on this result only, across the list-based workflow contract. */
+    public static List<String> scopedPrefetch(List<String> snippets, com.example.lms.gptsearch.dto.SearchMode mode) {
+        return snippets == null || snippets.isEmpty() ? List.of() : new ScopedPrefetch(snippets, mode);
+    }
+
+    static final class ScopedPrefetch extends java.util.AbstractList<String> {
+        private final List<String> snippets;
+        final com.example.lms.gptsearch.dto.SearchMode mode;
+
+        private ScopedPrefetch(List<String> snippets, com.example.lms.gptsearch.dto.SearchMode mode) {
+            this.snippets = java.util.Collections.unmodifiableList(new java.util.ArrayList<>(snippets));
+            this.mode = mode;
+        }
+
+        @Override public String get(int index) { return snippets.get(index); }
+        @Override public int size() { return snippets.size(); }
+    }
+
     public ChatResult ask(String userMsg) {
         return workflow.ask(userMsg);
     }

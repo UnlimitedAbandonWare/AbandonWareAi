@@ -15,6 +15,7 @@ import dev.langchain4j.rag.content.Content;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -77,6 +78,10 @@ final class ChatPromptContextStep {
                 .interactionPolicyDecision(policy.interaction())
                 .conversationFrame(turn.frame())
                 .verbosityHint(verbosity.hint())
+                .audience(switch (Objects.toString(verbosity.audience(), "")) {
+                    case "dev", "pm", "enduser" -> verbosity.audience();
+                    default -> null;
+                })
                 .minWordCount(verbosity.minWordCount())
                 .targetTokenBudgetOut(verbosity.targetTokenBudgetOut())
                 .sectionSpec(policy.sections())

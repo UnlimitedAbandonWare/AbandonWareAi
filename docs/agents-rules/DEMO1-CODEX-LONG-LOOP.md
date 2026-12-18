@@ -19,7 +19,7 @@
 
 ## 필수 완료 게이트
 - **완료 게이트:** 각 필수 사용자 성공 조건에 대응하는 실행 영수증을 먼저 정한다. `--done-cmd`는 그 인수 조건을 검사해야 한다. 공개 검증은 대상 빌드와 동일 요청·실제 모델·설정에 연결한다. `LOOP_CHECKS`와 `--min-pass`는 보조 집계이며 필수 인수 근거가 누락된 경우 결과는 미완료다.
-- **금지:** push·force-push·히스토리 재작성(로컬 커밋은 사용자 승인 2026-11-12), 401/403/429 재시도(감독기가 BLOCKED_AUTH로 멈춤), 루프 안에서 다시 위임. sandbox는 dispatcher 기본(maxperm) 유지.
+- **금지:** push·force-push·히스토리 재작성(로컬 커밋은 사용자 승인 2026-11-12), 401/403/429 재시도(감독기가 BLOCKED_AUTH로 멈춤), 루프 안에서 다시 위임. sandbox 인자를 생략하면 `codex_loop.py:1228`대로 `workspace-write`가 기본이다. `--sandbox default`는 dispatcher에 `-Sandbox`를 넘기지 않아 dispatcher 기본(maxperm)에 위임하고(`codex_loop.py:267-268`), 읽기 전용 작업에서는 시작 절차 2의 `--sandbox read-only` 지정이 우선한다.
 
 ## 진척 판정
 
@@ -33,3 +33,5 @@ Desktop Stop 훅과 체크포인트에 바인딩된 감독기가 같은 `remaini
 2. `C:\Users\nninn\grokbot-tools\codex-loop\codex_loop.cmd start --goal-file <파일> --budget-min 180 --tag <짧은이름>` (읽기 전용이면 `--sandbox read-only`). 출력의 `loopId`, `supervisorPid`를 채팅에 적는다.
 3. 감독기가 SOL 6.1 ultra 레인(codex_dispatch.ps1, -Profile cli, workspace-write)을 턴마다 새로 띄우고, 각 턴 결과의 `LOOP_STATE: DONE|CONTINUE|BLOCKED`를 읽어 DONE/예산/최대 턴까지 이어 간다. 턴 사이 기억은 `var\codex-loop\<loopId>\PROGRESS.md`.
 -->
+
+> 현행 정정(2026-12-16): 위 historical anchor의 `SOL 6.1` 표기는 revision anchor 보존용 원문이다. 현행 루프 검수는 SOL 6.2 ultra 레인이다. <!-- economy-ok: sol62 -->

@@ -1,6 +1,6 @@
 {
   "schema": "awx.orchestration-legacy-registry.v1",
-  "updatedAtUtc": "2026-12-06T02:45:00+00:00",
+  "updatedAtUtc": "2026-12-16T05:13:03+00:00",
   "baseCommit": "d325a1e2d00e7c45226ed7c455a543ad4feda6a7",
   "auditedBy": [
     "agy-main-orchestrator",
@@ -56,7 +56,7 @@
       "path": "scripts/agy_fleet_mcp.py",
       "disposition": "ACTIVE_CANONICAL",
       "role": "Low-token stdio MCP conductor (10 tools) supporting both executionOwner='agy' and 'codex'",
-      "blastRadius": "Fixed-core MCP server; 42 unit tests in scripts/test_agy_fleet_mcp.py"
+      "blastRadius": "Fixed-core MCP server; 47 unit tests in scripts/test_agy_fleet_mcp.py"
     },
     {
       "path": "scripts/agy_fleet_hook.py",
@@ -221,6 +221,120 @@
       "blastRadius": "Byte-locked JSONL under var/central-coord/execution_lineage.jsonl; exposed via CLI and agy_turn_cockpit(focus='lineage:*')"
     },
     {
+      "path": "scripts/orch/commander_state.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "SQLite rollback-journal shared-vision commander protocol, adaptive commander slot topology, candidate admission state, and Win32 Named Pipe wake-up primitives",
+      "blastRadius": "Used by mutual_vision.py, dyn/desktop_allocator.py, and shared_vision_commanders.py for commander topology and admission state"
+    },
+    {
+      "path": "scripts/orch/common.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Shared stdlib CLI, path normalization, JSON IO, lease-adjacent, locking, and emission helpers for scripts/orch utilities",
+      "blastRadius": "Support library only; owning orch tools retain their own write authority and locking semantics"
+    },
+    {
+      "path": "scripts/orch/contracts.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Single-source schemas, constants, validation contracts, task descriptors, telemetry rows, capability profiles, party plans, and JEV wire guards",
+      "blastRadius": "Imported by dyn kernels, stable facades, telemetry extractors, and offline tests; ZDR-forbidden invariant is part of the contract"
+    },
+    {
+      "path": "scripts/orch/board.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Read-only push-board snapshot combining open orchestration tickets, lease-blocked targets, active journal sessions, and restart-window state",
+      "blastRadius": "Read-only aggregation over existing queue, lease, and handoff artifacts; does not grant writes"
+    },
+    {
+      "path": "scripts/orch/plan.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Allowed-write-scope extraction and bounded assignment planning before existing source leases are acquired",
+      "blastRadius": "Advisory planner only; wildcard intersections never grant a write lease"
+    },
+    {
+      "path": "scripts/orch/queue.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Structured orchestration ticket sidecar add/select/complete queue with dependency and lease-block awareness",
+      "blastRadius": "Writes only data/agent-queue/orch-ticket-* sidecars under its byte lock; legacy Markdown remains non-authoritative"
+    },
+    {
+      "path": "scripts/orch/measure.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Current-day orchestration evidence counter for lease waits, restarts, investigations, and journal activity without raw session-log reads",
+      "blastRadius": "Read-only measurement CLI over existing handoff journals and lease scan output"
+    },
+    {
+      "path": "scripts/orch/restart_window.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Quiet-window restart request batching gated by fresh activity, busy-owner, live-test, and cooperative-writer evidence",
+      "blastRadius": "Restart execution remains explicitly gated; evaluation and request records live under data/agent-queue"
+    },
+    {
+      "path": "scripts/orch/know.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Verified map and conditional decision-rationale lookup with source-hash drift detection over configs/decision-rationale-registry.json",
+      "blastRadius": "Used by self-ask, mutual vision, orchestrator rules, and fleet-commander dedupe before broad source reads or duplicate dispatch"
+    },
+    {
+      "path": "scripts/orch/passive_capacity.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Unified read-only passive capacity snapshot across Devin, commander candidates, OS pressure, alternates, cooldowns, drains, and circuit breakers",
+      "blastRadius": "Zero-side-effect admission input used by commander_state, dyn/desktop_allocator, and subagent_router; never starts processes or ticks devin_sub"
+    },
+    {
+      "path": "scripts/orch/trace_reuse_index.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "SHA-256-fenced cross-session verified execution trace and counterexample reuse index with six reuse classifications",
+      "blastRadius": "Append-only JSONL under var/central-coord guarded by byte-range lock; queried by devin_session_hub, mutual_vision, agy_continuous_engine, and fleet progress before re-dispatch"
+    },
+    {
+      "path": "scripts/orch/intent/intent.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Cooperative session-intent declaration, overlap check, heartbeat, board, and completion registry",
+      "blastRadius": "Writes data/agent-intents artifacts only; source_edit_session and existing lease gates remain the write authority"
+    },
+    {
+      "path": "scripts/orch/devin_telemetry_extract.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Bounded redacted empirical telemetry extractor for Devin sub-runs and ATIF exports into TelemetryObservation rows",
+      "blastRadius": "Read-only extraction with secret redaction; feeds offline capability/calibration datasets"
+    },
+    {
+      "path": "scripts/orch/session_telemetry_extract.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Bounded redacted telemetry extractor for Codex rollout and Antigravity transcript JSONL into TelemetryObservation rows",
+      "blastRadius": "Read-only extraction with secret redaction; feeds offline capability/calibration datasets"
+    },
+    {
+      "path": "scripts/orch/execution_mode_eval.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Deterministic and seeded Monte Carlo evaluator comparing PARALLEL_WAVE, STAGGERED_BATCH, and SEQUENTIAL_CHAIN execution modes",
+      "blastRadius": "Decision-support library for dynamic orchestration; does not dispatch or mutate fleet state"
+    },
+    {
+      "path": "scripts/orch/experience_policy.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Distilled execution-experience schema, root-provenance dedupe, dynamic weighting, feedback folding, and bundle validation",
+      "blastRadius": "Offline/library policy surface for experience recall validation; no independent dispatch or provider authority"
+    },
+    {
+      "path": "scripts/orch/jev_orch_client.py",
+      "disposition": "COMPAT_FACADE",
+      "replacement": "scripts/orch/dyn/jev_wire.py",
+      "rationale": "Stable evaluate() facade over the canonical wire implementation; loopback/local modes remain testable while live external JEV mode stays DISABLED_CANCELLED."
+    },
+    {
+      "path": "scripts/orch/jev_orch_mock.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Strict 127.0.0.1 loopback /v1/evaluate mock for offline multi-question orchestration tests",
+      "blastRadius": "Loopback fixture only; retained metadata is bounded and it is not a live provider path"
+    },
+    {
+      "path": "scripts/orch/jev_surface_schema.py",
+      "disposition": "ACTIVE_CANONICAL",
+      "role": "Typed /v1/evaluate surface schema and validation for the six dynamic-JEV orchestration questions",
+      "blastRadius": "Schema/validation layer used by wire, client, mock, and offline tests; ZDR-named provider keys fail closed"
+    },
+    {
       "path": "ScheduledTasks: awx-oauth-refresh-aef5b5fde3, AWX_ChatGPT_OAuth_Keepalive",
       "disposition": "DEPRECATED_HISTORICAL",
       "replacement": "ScheduledTask: AWX-OAuthKeepalive (configs/post-boot.d/oauth.json)",
@@ -230,7 +344,7 @@
       "path": "ScheduledTask: GrokBot-Devin10-SOL3-AutoChain",
       "disposition": "DEPRECATED_HISTORICAL",
       "replacement": "scripts/agy_continuous_engine.py + scripts/devin_fleet_orchestrate.py",
-      "rationale": "Uses superseded Devin-10 / SOL-3 caps (LIVE_STATE.md §6); retire new intake after draining active run IDs."
+      "rationale": "Uses superseded Devin-10 / SOL-3 caps (LIVE_STATE.md section 6); retire new intake after draining active run IDs. As of 2026-12-16 the scheduled task object still exists and is Ready; the deprecation is an intake/state classification, not evidence that the task was removed."
     },
     {
       "path": "AgyAutoTriggerTick / external headless agy spawn",

@@ -17,10 +17,9 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
                 || !(summary.get("taa.outcome") instanceof String outcome)
                 || !(summary.get("taa.outcome.risk") instanceof Number risk)
                 || !Double.isFinite(risk.doubleValue()) || risk.doubleValue() < 0 || risk.doubleValue() > 1) {
-            return "<div class=\"trace-ablation-summary\"><strong>Trace-Ablation Attribution</strong>"
-                    + "<p>저장된 TAA 요약 없음 / NOT_OBSERVED: 누락된 최종 맥락으로 위험도를 재계산하지 않습니다.</p></div>";
+            return stateNotice("NOT_OBSERVED · 저장된 기여분해 요약 없음");
         }
-        return "<div class=\"trace-ablation-summary\"><strong>Trace-Ablation Attribution</strong>"
+        return "<div class=\"trace-ablation-summary trace-ablation-saved\"><strong>Trace-Ablation Attribution</strong>"
                 + "<div>outcome=" + escape(safeDisplay(outcome, 160))
                 + " / risk=" + String.format(java.util.Locale.ROOT, "%.3f", risk.doubleValue())
                 + " / v=" + escape(safeDisplay(version, 120)) + "</div>"
@@ -38,12 +37,12 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
         String unavailable = unavailableState(result.outcome());
         if (unavailable != null) return unavailable;
         if (result.contributors().isEmpty()) {
-            return stateNotice("기여도를 계산할 관측 항목이 없습니다.");
+            return "";
         }
 
         StringBuilder sb = new StringBuilder();
         sb.append(
-                "<div style=\"margin:8px 0 10px 0; padding:10px 12px; border-left:4px solid #4a90e2; background:#f7fbff; border-radius:6px;\">");
+                "<div class=\"trace-ablation\" style=\"margin:8px 0 10px 0; padding:10px 12px; border-left:4px solid #4a90e2; background:#f7fbff; border-radius:6px;\">");
         sb.append("<div style=\"font-weight:700; margin-bottom:4px;\">Trace-Ablation Attribution</div>");
         sb.append("<div style=\"font-size:12px; color:#555; margin-bottom:8px;\">");
         sb.append("outcome=").append(escape(safeDisplay(result.outcome(), 160)));
@@ -61,7 +60,7 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
                 .append(limit).append("개 합계 (반올림): ")
                 .append(String.format(java.util.Locale.ROOT, "%.1f%%", displayedShare * 100)).append("</p>");
         sb.append("<div style=\"font-size:13px;\">");
-        sb.append("<details open><summary style=\"cursor:pointer;\"><b>Top contributors</b></summary>");
+        sb.append("<details class=\"trace-ablation-contributors\" open><summary style=\"cursor:pointer;\"><b>Top contributors</b></summary>");
         sb.append("<ol style=\"margin:8px 0 0 18px; padding:0;\">");
 
         for (int i = 0; i < limit; i++) {
@@ -82,11 +81,14 @@ final class TraceHtmlAblationAttributionCalloutRenderer {
         if ("ERROR".equals(outcome)) {
             return stateNotice("ERROR · 트레이스 기여도 계산 실패");
         }
+        if ("NO_CANDIDATES".equals(outcome)) {
+            return stateNotice("NO_CANDIDATES · 기여도를 계산할 관측 항목 없음");
+        }
         return null;
     }
 
     private static String stateNotice(String message) {
-        return "<div class=\"trace-ablation-summary\"><strong>Trace-Ablation Attribution</strong><p>"
+        return "<div class=\"trace-ablation-summary trace-ablation-status\"><strong>Trace-Ablation Attribution</strong><p>"
                 + escape(message) + "</p></div>";
     }
 

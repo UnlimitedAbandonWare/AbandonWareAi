@@ -20,6 +20,8 @@ For new development, choose the controller using the [Desktop model policy](#car
 
 Current official terms list Standard SWE-2.1 as Free in Devin Desktop and CLI on Pro, Max, and Teams with no announced end. The December 8 Pacific cutoff applies to trial plans. Confirm the executing plan and exact Free model at launch. Cloud, Ultrafast and paid or cross-model fallback stay blocked. The dispatcher also applies provider and host capacity. Preserve the existing plan, queue identifiers and results across entitlement changes. [Devin Desktop and CLI model terms](https://docs.devin.ai/desktop/models#pricing)
 
+The SWE-2.1 policy executable is external to this repository: `C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py` (for example `python -B C:/Users/nninn/grokbot-tools/devin-dispatch/swe21_policy.py check --model swe-2-1-max --refresh`). Do not assume a repo-local `scripts/swe21_policy.py`. If a client does not admit the `agy_fleet` MCP, continue through the admitted `codex_sol` and `devin_sub` MCPs where present plus the repo CLI surfaces (`scripts/agy_continuous_engine.py`, `scripts/devin_fleet_orchestrate.py`, and `scripts/orch/devin_session_hub.py`); record actual MCP admission rather than treating the missing MCP as a missing script.
+
 <a id="antigravity-commander"></a>
 
 ## User-led Antigravity planning

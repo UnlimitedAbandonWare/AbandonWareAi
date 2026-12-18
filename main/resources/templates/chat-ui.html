@@ -13,7 +13,7 @@
     <link rel="stylesheet" href="/css/chat-workspace.css?v=home-hub-20261206b">
     <link rel="stylesheet" href="/css/chat-signature-layer.css?v=home-hub-20261206c">
     <link rel="stylesheet" href="/css/chat-answer-visuals.css?v=20261128">
-    <link rel="stylesheet" href="/css/chat-orchestration.css?v=transformer-block-20261204">
+    <link rel="stylesheet" href="/css/chat-orchestration.css?v=portfolio-20261216">
     <link rel="stylesheet" href="/css/chat-command-palette.css?v=command-palette-20261213">
     <script defer src="/js/fetch-wrapper.js"></script>
     <script defer src="/js/brain-state-ui.js"></script>
@@ -29,7 +29,7 @@
   <script defer src="/js/chat-conversation-export.js?v=context-export-20261213"></script>
   <script defer src="/js/chat-session-artifacts.js?v=session-artifacts-20261213"></script>
   <script defer src="/js/chat-command-palette.js?v=command-palette-20261213"></script>
-  <script defer src="/js/chat.js?v=chat-auto-cutover-20261214"></script>
+  <script defer src="/js/chat.js?v=chat-auto-cutover-20261216-4"></script>
   <script defer src="/js/chat-mechanism-map.js?v=rag-cube-20261209"></script>
   <script defer src="/js/chat-progress-view.js?v=chat-search-display-20261206"></script>
   <script defer src="/assets/interview/interview-core.js?v=interview-absorb-20261001"></script>
@@ -52,13 +52,14 @@
     <button id="modelBrowserTrigger" class="model-browser-trigger" type="button" aria-haspopup="dialog" aria-controls="modelBrowser" aria-labelledby="chatModelLabel chatRequestedModel"><span id="chatModelLabel" class="sr-only">요청 모델 선택</span><span id="chatRequestedModel" data-current-model th:text="${currentModel}">모델 선택</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
     <nav class="app-menu-bar" aria-label="채팅 메뉴">
         <button id="deviceHubTrigger" class="device-hub-trigger" type="button" aria-haspopup="dialog" aria-controls="deviceHubDialog" aria-label="기기 및 안경 허브" data-testid="device-hub-trigger">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="8" height="6" rx="2"/><rect x="14" y="9" width="8" height="6" rx="2"/><path d="M10 11h4M2 11V8.5A1.5 1.5 0 0 1 3.5 7H5m17 4V8.5A1.5 1.5 0 0 0 20.5 7H19"/></svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="8" height="6" rx="2"/><rect x="14" y="9" width="8" height="6" rx="2"/><path d="M10 11h4M2 11V8.5A1.5 1.5 0 0 1 3.5 7H5m17 4V8.5A1.5 1.5 0 0 0 20.5 7H19"/></svg>
             <span class="device-hub-trigger__label--desktop">기기 · 안경</span>
             <span class="device-hub-trigger__label--mobile">기기</span>
         </button>
         <details class="admin-tools workspace-menu">
             <summary class="workspace-icon" aria-label="더보기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary>
             <div class="admin-tools-menu">
+                <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi" target="_blank" rel="noopener noreferrer">GitHub<span aria-hidden="true">↗</span><span class="sr-only"> (새 탭)</span></a>
                 <button id="deviceHubMenuOpen" type="button" data-menu-action="open-device-hub" aria-haspopup="dialog" aria-controls="deviceHubDialog">기기 · 안경 통합 허브 <kbd>Alt+G</kbd></button>
                 <a href="/settings" data-menu-action="open-settings">운영 설정 · 로그인</a>
                 <a href="/settings#chatgpt-connection" target="_blank" rel="noopener">ChatGPT 연결 관리</a>
@@ -492,6 +493,12 @@
                     <div class="rag-intro__copy">
                         <h2 id="rag-intro-title">질문에서 <br>근거까지<span aria-hidden="true">.</span></h2>
                         <p class="welcome-guide">궁금한 것을 물어보세요. 답변에 쓰인 출처와 실제 검색 경로를 답변 아래에서 살펴볼 수 있습니다.</p>
+                        <nav class="rag-intro__project-links" aria-label="AbandonWareAi 프로젝트 자료">
+                            <a class="rag-intro__github" href="https://github.com/UnlimitedAbandonWare/AbandonWareAi" target="_blank" rel="noopener noreferrer">
+                                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.64 7.64 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+                                <span>GitHub <span aria-hidden="true">↗</span><span class="sr-only"> (새 탭)</span></span>
+                            </a>
+                        </nav>
                     </div>
                     <details class="rag-intro__details">
                         <summary>
@@ -539,6 +546,7 @@
                             </fieldset>
                             <p class="rag-intro__comparison">LLM 내부의 트랜스포머는 자기 주의·순방향 신경망·잔차 연결·정규화로 토큰 표현을 처리합니다. 이 큐브는 그 단계적 구조에서 착안해 앱이 질문을 분석하고 근거를 골라 LLM에 전달할 답변 문맥을 구성하는 과정을 보여 줍니다.</p>
                             <p>질문에 따라 바로 답변하거나 웹·문서·그래프를 탐색합니다. Self-Ask 보조 질문과 근거 정제는 실행 조건을 충족할 때만 적용됩니다. 검색된 관계가 실제 답변에 쓰였는지는 해당 답변의 인용과 실행 지도를 함께 확인하세요.</p>
+                            <p><a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/a499796209831e2841e458849c51b885c511905a/docs/chat-orchestration-ui.md" target="_blank" rel="noopener noreferrer">아키텍처와 재현 방법<span class="sr-only"> (새 탭)</span></a> · <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/main/docs/portfolio/2026-11-18-engineering-evidence.md" target="_blank" rel="noopener noreferrer">문제 해결 사례<span class="sr-only"> (새 탭)</span></a></p>
                             <p>공개 소스에서 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/codex/owned-runtime-browser-restart/main/java/com/example/lms/api/ChatStreamSignalBuilder.java">실행 신호 정의</a>와 <a href="https://github.com/UnlimitedAbandonWare/AbandonWareAi/blob/codex/owned-runtime-browser-restart/src/test/java/com/example/lms/api/ChatStreamSignalBuilderTransformerSyncTest.java">직접 답변·선택 단계 회귀 테스트</a>를 살펴볼 수 있습니다.</p>
                         </div>
                     </details>

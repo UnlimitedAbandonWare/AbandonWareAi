@@ -10,7 +10,7 @@
 | 로컬 비밀번호·DPAPI 등 로컬 전용 secret 생성 | 저장소 밖 로컬 전용 + 기존 .env 무변경이면 AUTO 승인. 값은 출력·커밋 금지. |
 | Playwright·k6 등 이미 설치된 로컬 도구 사용 | localhost 전용이면 AUTO. 인증 상태·쿠키·trace는 저장·커밋 금지. |
 | 다른 세션 lease에 걸린 파일 | `codex_auto_unblock.py lease-wait`로 대기 → 계속 막히면 `queued`로 기록하고 나머지 진행. live lease 강제 해제 금지. |
-| 이미 승인된 서버 재시작(토큰 유효) | `scripts\restart_approval.py check`가 VALID면 재질문 없이 진행하고 끝나면 `consume`. 유효 토큰이 있는데 다시 묻는 것은 규칙 위반. (2026-11-04 메모: 10/22 재시작 자유화로 토큰은 선택사항 — 토큰 없이 재시작해도 위반 아님) |
+| 이미 승인된 서버 재시작(토큰 선택) | 10/22 재시작 자유화와 [현행 진입 규칙](DEMO1-ENTRY-CARD.md#현행-진입-규칙)이 우선이다. 컴파일 green 후 이 루트 소유 프로세스의 승인된 재시작은 토큰 없이 진행한다. 기존 유효 토큰이 있으면 `scripts\restart_approval.py check` VALID를 확인하고 끝나면 `consume`한다. 토큰 부재·만료·소진은 재질문이나 지연 사유가 아니라 토큰 없는 무료 재시작 경로로 기록한다. |
 | 기존 테스트 실패(내 변경과 무관해 보임) | 기준선에서 재현되면 `PRE_EXISTING` + data\agent-queue 티켓, 직접 수정하지 않고 계속. |
 | 모델·provider 선택 | 화력 우선: API 먼저(gpt-6-astra 등) → 무료 → 로컬 Ollama 마지막. RTX 3090 GPU lost 공지 중에는 로컬 GPU 금지(`LOCAL_GPU_UNAVAILABLE`). |
 | 동점·애매한 판단 | 되돌릴 수 있는 쪽 + 더 작은 변경을 고르고 이유 한 줄. |
@@ -27,7 +27,7 @@
 ## T0 자기 해결·레인 계속 규칙 (2026-12-08 SOL-01/D42-D44)
 - 사용자에게 묻기·승인 요청·불확실성 멈춤 전에 `parseRequest` → `establishApprovalScope` → `loadApplicableRules` → `gatherLocalEvidence` → `findApprovedAlternative` → `checkReversibilityCostRisk` → `delegateOrVerify` → `recordAndAct` 8단계 pre-ask lookup을 순서대로 끝내고 결정을 기록한다. 이 lookup 완료 전 question card·중간 채팅 멈춤 금지.
 - 승인·리소스·외부 대상이 쟁점이면 `python -B scripts/codex_auto_unblock.py resolve-question ...`을 읽기 전용으로 먼저 실행한다. `MATCHED`는 해당 lane 계속, `DENIED`는 실행 금지, `MISSING`/`STALE`/`UNVERIFIED`는 그 lane만 `resumeWhen`과 함께 HOLD하고 독립 lane은 계속한다. secret 경로는 열지 않는다.
-- 필수 `ASK_ONCE`는 신규·초과 비용, 운영 mutation/삭제, 신규 외부 권한, 인증·보안 정책 변경, 원격 Git·운영 배포, provider 삭제, 되돌릴 수 없는 행동, 미해결 요구사항 충돌뿐이다. 중간에 묻지 말고 독립 작업을 끝낸 뒤 최종 checkpoint에서 action당 정확히 1개씩만 묻는다.
+- 필수 `ASK_ONCE`는 신규·초과 비용, 운영 mutation/삭제, 신규 외부 권한, 인증·보안 정책 변경, 원격 Git·운영 배포, provider 삭제, 되돌릴 수 없는 행동, 미해결 요구사항 충돌뿐이다. 중간에 묻지 말고 독립 작업을 끝낸 뒤 최종 checkpoint에서 action당 정확히 1개씩만 묻는다. 복합 질문은 lane/action 단위로 나누고, 한 lane의 ASK_ONCE·HOLD가 독립 lane의 실행이나 최종 보고를 막지 않는다.
 - D42: 상시 승인된 루프백 OAuth/SOL 6.2 수락 범위(임시 운영자, 정상 로그인, 기존 승인 OAuth 연결, 작업 소유 loopback 종단 검증)는 AUTO. 운영 인증·DB·토큰 복제, 보안 우회, 권한 확대, 신규 유료 비용, 운영 배포, GitHub 반영이 섞이면 이 예외를 적용하지 않는다.
 - D43: 비운영 원격 리소스/Pinecone의 승인 대상 조회와 `0원`/free-tier billing 확인은 키·토큰을 읽지 않고 AUTO로 로컬 evidence에서 찾는다. 승인되지 않은 hosted/remote 생성·쓰기·upsert·reindex·등록·수정·삭제(합성 데이터 포함)는 `ask-remote-resource`로 필수 `ASK_ONCE`다. `REMOTE_RESOURCE_UNVERIFIED`면 원격 쓰기 lane만 HOLD하고 로컬 loopback·독립 검증은 계속한다.
 - D44: 지시서 절단·외부 브라우저/UI evidence 요청은 사용자 재전송을 기다리기 전에 workspace와 로컬 evidence를 먼저 검색한다. 명확한 독립 lane은 실행하고, 입력이 정말 없으면 `PARTIAL_INPUT`, 원격 리소스가 미확인이면 `REMOTE_RESOURCE_UNVERIFIED`로 해당 lane만 표시한다.

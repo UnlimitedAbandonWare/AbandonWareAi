@@ -10,9 +10,21 @@ java -version
 .\gradlew.bat --no-daemon --console=plain :test --tests '*.ChatApiControllerEvidenceIntegrityTest' --tests '*.StandardPromptBuilderEvidenceTest' :bootJar
 ```
 
-The Windows wrapper uses `JAVA_HOME` for the launcher. The Gradle definition includes `:app` and compiles the Java service from the root source set. Optional legacy modules are selected through `includeLegacyModules`. Keep the wrapper JAR, its properties, both settings files and the `:app` build definition with the service when preparing a distribution.
+The Windows wrapper uses `JAVA_HOME` for the launcher. The Gradle definition includes `:app` and compiles the Java service from the root source set. Optional legacy modules are selected through `includeLegacyModules`. Keep the wrapper JAR, its properties, `settings.gradle`, the sentinel `settings.gradle.kts`, and the `:app` build definition with the service when preparing a distribution. `settings.gradle` is authoritative for Gradle settings; `settings.gradle.kts` is a hook sentinel that is not evaluated, so do not edit it expecting build effects.
 
 `:compileTestJava` checks the entire root test source set. The two named tests exercise the server’s evidence attribution and the evidence admitted to the prompt. Inspect the executed test count in Gradle’s test report. The optional `:crossSubsystemContractTest` task can finish with `NO-SOURCE` when its declared inputs are absent. To run the entire root suite, use `.\gradlew.bat --no-daemon :test`. The December 8 review executed selected suites and recorded their counts separately.
+
+## Build logs and chat evidence
+
+| Entry point | Input | Result and failure handling | Focused tests |
+| --- | --- | --- | --- |
+| [Build Error Miner](../../.github/workflows/build-error-miner.yml) → [CI checks](../../tools/build_error_miner_ci.py) | A temporary synthetic log, then optional checkout files under `build-logs/` selected by `collect_inputs` | The self-test requires one masked `JavacCannotFindSymbol`. No matches skip real analysis and upload. Missing tools, lost inputs, incomplete reports, inconsistent counts or detected secrets fail the job. | `tools/test_build_error_miner_ci.py`, `tools/test_build_error_secret_mask.py`, `scripts/test_git_guard_fast.py`, `scripts/test_git_publish_review.py` |
+| [Miner CLI](../../tools/build_error_miner.py) · `scan --in DIR --out analysis/report` | Explicit files, directories or ZIPs | Writes JSON, CSV, NDJSON and Markdown. Zero examples allow empty NDJSON. A missing path returns 2 before writing. | `scripts/test_build_error_miner.py` also covers the separate scripts classifier |
+| `ChatApiController` → `ChatService` → [ChatWorkflow](../../main/java/com/example/lms/service/ChatWorkflow.java) | Prompt or retrieved web and vector documents, request flags and local documents | `extractUrlOrFallback`, `safeTitle` and `safeSnippet` supply the three-argument `EvidenceDoc` constructor. Its ID also supplies the URL. Keep selection, limits and fallback numbering at each caller. | `ChatWorkflowFinalVerificationReleaseGateTest`, `EvidenceAwareGuardCitationContractTest` |
+| `continueChatInRequestContext` → `composeForPrompt` | Query, web and vector documents, graph scope | Retain original evidence if corroborating locators, graph or refutation evidence disappear, or compression throws. | `ChatInitialEvidencePipelineTest`, `ChatPromptContextStepTest` |
+| `ChatWorkflow` → `appendFinalEvidenceOnce` | Release decision and promoted evidence | Apply the release decision before appending references. Check write eligibility separately before saving memory. | `ChatWorkflowCitationLaneReleaseTest`, `ChatWorkflowContributingLanesAndStreamingTest`, `ChatLlmGenerationStepTest` |
+
+Run the Python tests individually with `python -B` from the repository root. The separate [shared context workflow](../../.github/workflows/shared-context.yml) publishes project context. Its success gives no product test result.
 
 ## Run a configured service
 

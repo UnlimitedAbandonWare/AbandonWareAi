@@ -247,6 +247,7 @@ function firstSessionHarness(settings = { source: "factory" }) {
   const values = new Map(settings ? [["chat.controlSettings", JSON.stringify(settings)]] : []);
   const session = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
   const context = vm.createContext({
+    Event,
     dom: { modelSelect: ui.select, modelSelectionMode: mode }, window: { sessionStorage: session },
     CONTROL_SETTINGS_STORAGE_KEY: "chat.controlSettings", CURRENT_SESSION_STORAGE_KEY: "chat.currentSessionId",
     controlHydrationPhase: "READY",
@@ -261,12 +262,31 @@ function firstSessionHarness(settings = { source: "factory" }) {
   return { ...ui, mode, session, context };
 }
 
-test("first-session model applies once when only factory init settings exist", async () => {
+function measuredCatalog(t, ui, rows) {
+  const catalog = [...rows, ...Array.from({ length: 100 - rows.length }, (_, index) => row(100 + index))];
+  const fetch = t.mock.fn(async () => jsonResponse(catalog));
+  const rebuild = t.mock.method(ui.list, "replaceChildren");
+  const append = t.mock.method(ui.list, "appendChild");
+  const picker = createPicker(ui.doc, { fetch, storage: ui.storage, sessionStorage: ui.session, autostart: false });
+  return {
+    picker,
+    assertInitialWork() {
+      assert.deepEqual({ requests: fetch.mock.callCount(), rebuilds: rebuild.mock.callCount(),
+        rowsAdded: append.mock.callCount() }, { requests: 1, rebuilds: 1, rowsAdded: 80 });
+      assert.equal(choiceButtons(ui.list).length, 80);
+    }
+  };
+}
+
+test("first-session model applies once when only factory init settings exist", async (t) => {
   const ui = firstSessionHarness();
-  const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([
+  const { picker, assertInitialWork } = measuredCatalog(t, ui, [
     row(1, { id: firstSessionModel }), row(2), row(3, { defaultChoice: true })
-  ]), storage: ui.storage, sessionStorage: ui.session, autostart: false });
-  await picker.refresh(false);
+  ]);
+  let catalogReady;
+  ui.doc.addEventListener("chat:model-catalog", event => { catalogReady = event.detail; });
+  assert.equal((await picker.refresh(false)).ok, true);
+  assert.deepEqual(catalogReady, { ready: true, hydrated: true });
   assert.equal(ui.select.value, firstSessionModel);
   assert.equal(ui.mode.value, "preferred");
   const saved = JSON.parse(ui.session.getItem("chat.controlSettings"));
@@ -275,6 +295,7 @@ test("first-session model applies once when only factory init settings exist", a
   assert.notEqual(saved.source, "user");
   assert.notEqual(saved.source, "factory");
   assert.equal(ui.context.localControlOverrideActive, false);
+  assertInitialWork();
   await picker.refresh(false);
   assert.equal(ui.select.value, firstSessionModel);
 });
@@ -364,17 +385,18 @@ test("first-session list falls through to 5.5", async () => {
   }
 });
 
-test("first-session list with no candidate keeps server default", async () => {
+test("first-session list with no candidate keeps server default", async (t) => {
   for (const serverDefault of [false, true]) {
     const ui = firstSessionHarness();
     ui.select.dataset.firstSessionModel = "chatgpt-oauth:gpt-5.6-sol,chatgpt-oauth:gpt-5.5";
-    const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([
+    const { picker, assertInitialWork } = measuredCatalog(t, ui, [
       row(2), row(3, { defaultChoice: serverDefault }), row(4, { id: "gpt-5.6-sol" }),
       row(5, { id: "chatgpt-oauth:gpt-5.5-extra" })
-    ]), storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    ]);
     await picker.refresh(false);
     assert.equal(ui.select.value, serverDefault ? "id-3" : "id-2");
     assert.equal(ui.mode.value, serverDefault ? "auto" : "strict");
+    assertInitialWork();
   }
 });
 
@@ -431,16 +453,16 @@ test("chat initializes factory controls without stamping or restoring an unverif
   }
 });
 
-test("first-session model never overrides saved selections or existing sessions", async () => {
+test("first-session model never overrides saved selections or existing sessions", async (t) => {
   for (const scenario of ["user", "", "missing-source", "malformed", "chat.currentSessionId", "chat.activeRun"]) {
     const ui = firstSessionHarness(["user", ""].includes(scenario) ? { source: scenario } : scenario === "missing-source" ? {} : { source: "factory" });
     if (scenario.startsWith("chat.")) ui.session.setItem(scenario, "present");
     if (scenario === "malformed") ui.session.setItem("chat.controlSettings", "present");
-    const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([row(1, { id: firstSessionModel, defaultChoice: true }), row(2)]),
-      storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    const { picker, assertInitialWork } = measuredCatalog(t, ui, [row(1, { id: firstSessionModel, defaultChoice: true }), row(2)]);
     await picker.refresh(false);
     assert.equal(ui.select.value, "id-2", scenario);
     assert.equal(ui.mode.value, "strict", scenario);
+    assertInitialWork();
   }
 });
 
@@ -626,6 +648,8 @@ test("picking a model replaces restored automatic routing for the next request",
   const choice = choiceButtons(ui.list).find(button => button.getAttribute("data-model-id") === "id-3");
   choice.dispatchEvent({ type: "click" });
   assert.deepEqual(payload(), { model: "id-3", modelSelectionMode: "strict", strictModelSelection: true });
+  const selected = choiceButtons(ui.list).find(button => button.getAttribute("aria-pressed") === "true");
+  assert.equal(selected?.getAttribute("data-model-id"), "id-3");
 });
 
 test("explicit routing preference survives catalog default and manual model choice", async () => {
@@ -774,7 +798,7 @@ test("rescue owner verification preserves explicit and unknown control provenanc
 
 const verifiedPreferenceOwner = "b".repeat(64);
 
-function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPreferences) {
+function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPreferences, prepare) {
   const ui = firstSessionHarness(stored);
   const save = ui.doc.createElement("button");
   save.setAttribute("id", "chat-save-defaults");
@@ -806,6 +830,7 @@ function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPref
     control.addEventListener("change", ui.context.handleControlChange);
     ui.doc.append(control);
   }
+  prepare?.(ui);
   installBridge({ document: ui.doc, sessionStorage: ui.session, localStorage: ui.storage,
     Event, CustomEvent, addEventListener() {}, fetch: fetchPreferences || (async () => ({ ok: true, redirected: false,
       json: async () => ({ revision: 0, hash: null, defaultsVersion: "test", overrides, factoryDefaults: {},
@@ -813,6 +838,107 @@ function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPref
         sources: Object.fromEntries(Object.keys(effective).map(key => [key, key in overrides ? "USER" : "FACTORY"])),
         effective }) })) });
   return ui;
+}
+
+function bindStoredModelRestore(ui) {
+  Object.assign(ui.context, {
+    document: ui.doc, pendingRestoredModelRoute: null, chatModelCatalogReady: false,
+    markControlHydrationReady() {}, syncSendButtonState() {}
+  });
+  const slice = (start, end) => chatSource.slice(chatSource.indexOf(`function ${start}(`), chatSource.indexOf(`function ${end}(`));
+  vm.runInContext(slice("restoreStoredControlSettings", "defaultSelectOption")
+    + slice("restoredSessionSetting", "applyRestoredTerminalStoppedState"), ui.context);
+  for (const type of ["awx:control-settings-owner-verified", "chat:model-catalog"]) {
+    const start = chatSource.indexOf(`document.addEventListener("${type}"`);
+    assert.ok(start >= 0, `the current ${type} handler must be bound`);
+    vm.runInContext(chatSource.slice(start, chatSource.indexOf("\n});", start) + 4), ui.context);
+  }
+}
+
+for (const [scenario, initialAvailable, storedModel, prefsFirst, manual] of [
+  ["catalog first with initial model unavailable", false, "id-fresh", false, false],
+  ["catalog first with initial model available", true, "id-fresh", false, false],
+  ["catalog first with stored model unavailable", true, "id-unlisted", false, false],
+  ["preferences first", false, "id-fresh", true, false],
+  ["manual model before preferences", false, "id-fresh", false, true]
+]) {
+  test(`verified stored model readiness: ${scenario}`, async (t) => {
+    let resolvePreferences, picker;
+    const preferences = new Promise(resolve => { resolvePreferences = resolve; });
+    const rows = [row(3), row(8, { id: "id-fresh" })];
+    if (initialAvailable) rows.push(row(2));
+    const fetch = t.mock.fn(async () => jsonResponse(rows));
+    const draft = { source: "user", ownerScopeId: verifiedPreferenceOwner, sessionId: null,
+      model: storedModel, modelSelectionMode: "strict", executionMode: "SELF_ASK",
+      executionModeEdited: true, executionModePolicy: 1 };
+    const ui = inheritedPreferenceFixture(draft, {}, {}, () => preferences, ui => {
+      ui.select.replaceChildren(ui.select.children[0]);
+      ui.select.value = "id-2";
+      Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
+      delete ui.select.dataset.awxModelCatalogHydrated;
+      ui.context.dom.executionMode.options.push({ value: "SELF_ASK" });
+      bindStoredModelRestore(ui);
+      picker = createPicker(ui.doc, { fetch, storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    });
+    const choose = id => choiceButtons(ui.list).find(button => button.getAttribute("data-model-id") === id);
+    if (!prefsFirst) {
+      assert.equal((await picker.refresh(false)).ok, true);
+      assert.equal(ui.context.chatModelCatalogReady, initialAvailable);
+    }
+    if (manual) choose("id-3").dispatchEvent({ type: "click" });
+    resolvePreferences({ ok: true, redirected: false, json: async () => ({ revision: 0, hash: null,
+      defaultsVersion: "test", ownerScopeId: verifiedPreferenceOwner, overrides: {}, factoryDefaults: {},
+      effective: { model: "id-fresh", modelSelectionMode: "strict", executionMode: "AUTO" },
+      sources: { model: "USER", modelSelectionMode: "USER", executionMode: "FACTORY" } }) });
+    await new Promise(resolve => setImmediate(resolve));
+    if (prefsFirst) assert.equal((await picker.refresh(false)).ok, true);
+
+    const expectedModel = manual ? "id-3" : storedModel;
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(ui.select.value, expectedModel);
+    assert.equal(ui.mode.value, "strict");
+    assert.equal(ui.select.dataset.awxModelCatalogHydrated, "true");
+    const unavailable = storedModel === "id-unlisted";
+    assert.equal(ui.select.dataset.awxSettingsReady, unavailable ? "blocked" : "ready");
+    assert.equal(ui.context.chatModelCatalogReady, !unavailable);
+    if (unavailable) {
+      const option = ui.select.options.find(item => item.value === storedModel);
+      assert.equal(option.disabled, true);
+      assert.match(option.textContent, /사용 가능 여부 확인 필요/);
+      assert.equal(ui.select.dataset.awxSettingsStatus, "pending-unavailable");
+      choose("id-3").dispatchEvent({ type: "click" });
+      assert.equal(ui.select.value, "id-3");
+      assert.equal(ui.context.chatModelCatalogReady, true);
+      assert.equal(ui.select.dataset.awxSettingsReady, "ready");
+    } else {
+      assert.equal(choose(expectedModel).getAttribute("aria-pressed"), "true");
+    }
+  });
+}
+
+for (const sessionFirst of [false, true]) {
+  test(`restored session reconciles catalog readiness without a user change, session first=${sessionFirst}`, async (t) => {
+    const ui = firstSessionHarness(null);
+    ui.select.value = "id-2";
+    Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
+    Object.assign(ui.context, { state: { currentSessionId: 7 }, normalizeSessionIdValue: String, restoredSessionHydrationGeneration: 1 });
+    bindStoredModelRestore(ui);
+    const fetch = t.mock.fn(async () => jsonResponse([row(8)]));
+    const picker = createPicker(ui.doc, { fetch, storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    const restore = () => ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "id-8", modelSelectionMode: "strict" } });
+    if (sessionFirst) restore();
+    assert.equal((await picker.refresh(false)).ok, true);
+    if (!sessionFirst) {
+      assert.equal(ui.context.chatModelCatalogReady, false);
+      restore();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui.select.value, "id-8");
+    assert.equal(ui.context.chatModelCatalogReady, true);
+    assert.equal(ui.context.localControlOverrideActive, false);
+    assert.equal(ui.session.getItem("chat.controlSettings"), null);
+    assert.equal(fetch.mock.callCount(), 1);
+  });
 }
 
 test("an unscoped, foreign or other-conversation draft cannot override verified defaults", async () => {

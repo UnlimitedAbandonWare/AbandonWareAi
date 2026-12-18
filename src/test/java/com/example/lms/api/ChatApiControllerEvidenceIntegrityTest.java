@@ -12,6 +12,7 @@ import com.example.lms.service.ChatHistoryService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
@@ -26,6 +27,122 @@ import static org.mockito.Mockito.*;
 
 class ChatApiControllerEvidenceIntegrityTest {
     private static final String BODY = "The observing window opens on Tuesday [W1].";
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(value = {
+        "T01| | |UNOBSERVED|FINAL_EVIDENCE_GAP",
+        "T02|0| |PROMOTION|PROMOTION_EVIDENCE_GAP",
+        "T03|2| |VERIFICATION_RELEASE|FINAL_EVIDENCE_GAP",
+        "T04|2|0|PROMOTION|PROMOTION_EVIDENCE_GAP",
+        "T05|2|2|VERIFICATION_RELEASE|FINAL_EVIDENCE_GAP"
+    }, delimiter = '|')
+    void terminalLineageSeparatesRetrievedPromotedAndObservedCitableCounts(String id,
+            Integer promoted, Integer citable, String firstBrokenStage, String verdict) {
+        TraceStore.clear();
+        var input = lineageInput();
+        if (promoted != null) input.put("rag.evidence.promotion.promotedCount", promoted);
+        if (citable != null) input.put("prompt.citableEvidenceCount", citable);
+
+        var trace = ChatApiController.capturePublicAnswerTrace(input, List.of(), false, "fixture", true, 40, null);
+        var facts = AnswerExecutionTrace.decode(trace.encode()).facts();
+
+        assertAll(id,
+                () -> assertEquals(5L, facts.get("rag.lineage.retrievedCount")),
+                () -> assertEquals(5L, facts.get("rag.lineage.promptEvidenceCount")),
+                () -> assertEquals(0L, facts.get("rag.lineage.finalPublicCount")),
+                () -> assertEquals(true, facts.get("rag.lineage.silentDrop")),
+                () -> assertEquals(firstBrokenStage, facts.get("rag.lineage.firstBrokenStage")),
+                () -> assertEquals(verdict, facts.get("rag.lineage.verdict")),
+                () -> assertEquals(promoted == null ? null : promoted.longValue(),
+                        facts.get("rag.evidence.promotion.promotedCount")),
+                () -> assertEquals(citable != null, facts.containsKey("rag.lineage.promptCitableCount")),
+                () -> assertEquals(citable == null ? null : citable.longValue(),
+                        facts.get("rag.lineage.promptCitableCount")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2, 3, 4, 5, 6})
+    void absentOrInvalidCitableObservationCannotInheritOrInventAPromptCount(int caseIndex) {
+        TraceStore.clear();
+        var input = lineageInput();
+        input.put("rag.lineage.promptCitableCount", 4);
+        var invalid = java.util.Arrays.asList(null, -1, 1_000_000_001L, 4_294_967_296L, "bad", "0", 1.5);
+        if (invalid.get(caseIndex) != null) input.put("prompt.citableEvidenceCount", invalid.get(caseIndex));
+
+        var facts = ChatApiController.capturePublicAnswerTrace(input, List.of(), false, "fixture", true, 40, null).facts();
+
+        assertFalse(facts.containsKey("rag.lineage.promptCitableCount"));
+        assertFalse(facts.containsKey("prompt.citableEvidenceCount"));
+        assertEquals("UNOBSERVED", facts.get("rag.lineage.firstBrokenStage"));
+        assertEquals("FINAL_EVIDENCE_GAP", facts.get("rag.lineage.verdict"));
+        assertEquals(4, input.get("rag.lineage.promptCitableCount"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {" |VERIFICATION_RELEASE", "0|PROMOTION", "2|VERIFICATION_RELEASE"}, delimiter = '|')
+    void terminalReceiptRequiresRenderedRowsForTheLegacyPromptAlias(Integer rendered, String firstBrokenStage) {
+        TraceStore.clear();
+        var input = lineageInput();
+        input.put("rag.evidence.promotion.promotedCount", 3);
+        input.put("prompt.citableEvidenceCount", 3);
+        if (rendered != null) input.put("prompt.citableEvidenceRenderedCount", rendered);
+
+        var trace = ChatApiController.captureTerminalPublicAnswerTrace(input, List.of(), false, "fixture", true, 40, null);
+        var facts = trace.facts();
+
+        assertEquals(3L, facts.get("rag.evidence.promotion.promotedCount"));
+        assertEquals(firstBrokenStage, facts.get("rag.lineage.firstBrokenStage"));
+        assertEquals(rendered != null, facts.containsKey("prompt.citableEvidenceCount"));
+        assertEquals(rendered != null, facts.containsKey("rag.lineage.promptCitableCount"));
+        assertEquals(rendered == null ? null : rendered.longValue(), facts.get("rag.lineage.promptCitableCount"));
+        assertEquals(3, input.get("prompt.citableEvidenceCount"));
+
+        var persistenceMeta = new java.util.LinkedHashMap<>(input);
+        persistenceMeta.put("rag.lineage.promptCitableCount", 3);
+        ChatApiController.normalizeTerminalPromptCitableCount(persistenceMeta);
+        persistenceMeta.put(AnswerExecutionTrace.KEY, trace);
+        assertFalse(persistenceMeta.containsKey("rag.lineage.promptCitableCount"));
+        assertEquals(3, persistenceMeta.get("rag.evidence.promotion.promotedCount"));
+        var history = mock(ChatHistoryService.class);
+        when(history.appendMessageReturningId(eq(7L), eq("system"), anyString())).thenReturn(81L);
+        assertEquals(81L, ChatTraceSnapshotPointerPersister.persist(7L, 80L, "fixture", "SSE",
+                "/api/chat/stream", persistenceMeta, null, null, history,
+                LoggerFactory.getLogger(ChatApiControllerEvidenceIntegrityTest.class), false, List.of()));
+        var pointer = ArgumentCaptor.forClass(String.class);
+        verify(history).appendMessageReturningId(eq(7L), eq("system"), pointer.capture());
+        var restored = ChatTraceMetaMessageRestorer.parseSnapshotPointer(pointer.getValue(), 81L).orElseThrow();
+        assertEquals(rendered == null ? null : rendered.longValue(),
+                restored.diagnostics().get("prompt.citableEvidenceCount"));
+        assertEquals(facts, restored.executionTrace().facts());
+    }
+
+    @Test
+    void observedZeroKeepsAnExplicitReleaseHoldAfterPromotion() {
+        TraceStore.clear();
+        var input = lineageInput();
+        input.put("rag.evidence.promotion.promotedCount", 2);
+        input.put("prompt.citableEvidenceCount", 2);
+        input.put("prompt.citableEvidenceRenderedCount", 0);
+        input.put("finalAnswer.presentationHeld", true);
+        input.put("finalAnswer.releaseStatus", "HOLD");
+        input.put("finalAnswer.releaseReason", "claim_source_binding_unresolved");
+        input.put("chat.evidence.deliveryState", "PROMOTED_WITHHELD_AT_RELEASE");
+
+        var facts = ChatApiController.captureTerminalPublicAnswerTrace(
+                input, List.of(), false, "fixture", true, 40, null).facts();
+
+        assertEquals(0L, facts.get("rag.lineage.promptCitableCount"));
+        assertEquals(2L, facts.get("rag.evidence.promotion.promotedCount"));
+        assertEquals("WITHHELD_BY_POLICY", facts.get("rag.lineage.verdict"));
+        assertEquals("VERIFICATION_RELEASE", facts.get("rag.lineage.firstBrokenStage"));
+        assertEquals(false, facts.get("rag.lineage.silentDrop"));
+    }
+
+    private static Map<String, Object> lineageInput() {
+        return new java.util.LinkedHashMap<>(Map.of(
+                "rag.lineage.retrievedCount", 5,
+                "rag.lineage.promptEvidenceCount", 5));
+    }
 
     @AfterEach
     void clearTrace() {
@@ -80,7 +197,8 @@ class ChatApiControllerEvidenceIntegrityTest {
         var result = ChatResult.of(semantic, "fixture", true, java.util.Set.of(), evidence);
         var finalProjection = new Projection(normalized, normalized, false, null);
         var snapshot = ChatApiController.freezePublicAnswer(result, semantic, false, finalProjection);
-        var trace = ChatApiController.capturePublicAnswerTrace(Map.of(), snapshot.evidence(),
+        var trace = ChatApiController.captureTerminalPublicAnswerTrace(
+                Map.of("prompt.citableEvidenceCount", 1, "prompt.citableEvidenceRenderedCount", 1), snapshot.evidence(),
                 snapshot.evidenceWithdrawn(), "fixture", true, 10, null);
         var sync = new ChatResponseDto(snapshot.presentation().visibleAnswer(), 7L, "fixture", true,
                 null, null, LearningContextMetadata.empty(), snapshot.evidence()).withExecutionTrace(trace);
@@ -116,8 +234,11 @@ class ChatApiControllerEvidenceIntegrityTest {
         assertAll(
                 () -> assertFalse(snapshot.evidenceWithdrawn(), "Normalizing line endings preserves the approved claim"),
                 () -> assertEquals(evidence, sync.getEvidence()),
+                () -> assertEquals(trace, sync.getExecutionTrace()),
                 () -> assertEquals(evidence, sse.evidence()),
+                () -> assertEquals(trace, sse.observation().executionTrace()),
                 () -> assertEquals(evidence, restored.evidence()),
+                () -> assertEquals(1L, restored.executionTrace().facts().get("rag.lineage.promptCitableCount")),
                 () -> assertEquals(1L, restored.executionTrace().facts().get("finalAnswer.publicEvidenceCount")));
     }
 

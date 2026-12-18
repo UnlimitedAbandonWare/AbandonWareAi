@@ -17,6 +17,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StandardPromptBuilderEvidenceTest {
@@ -45,6 +46,22 @@ class StandardPromptBuilderEvidenceTest {
 
         builder.build(context.toBuilder().web(List.of()).rag(List.of()).build());
         assertEquals(0L, AnswerExecutionTrace.capture(TraceStore.getAll(), null, true, 1L).facts().get(fact));
+    }
+
+    @Test
+    void rebuildingWithoutContextClearsPriorCitableRenderCount() {
+        var citation = new RagEvidenceMetadata("W1", "WEB", "Sensor", "https://example.org/sensor",
+                null, null, null, 1, null, null);
+        var context = PromptContext.builder().userQuery("How does the sensor work?")
+                .evidence(List.of(citation)).build();
+
+        String first = builder.build(context);
+        assertTrue(first.contains("[W1] kind=WEB"));
+        assertEquals(1, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+
+        String rebuilt = builder.build(List.of(), "Rewrite this sentence.");
+        assertFalse(rebuilt.contains("[W1] kind=WEB"));
+        assertNull(TraceStore.get("prompt.citableEvidenceRenderedCount"));
     }
 
     @Test

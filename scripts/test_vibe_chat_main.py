@@ -2,6 +2,7 @@ from contextlib import ExitStack
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -12,6 +13,54 @@ from urllib.error import HTTPError
 from zipfile import ZipFile
 
 from test_vibe_chat_refresh import manager
+
+
+class ProcessIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.live = {'ProcessId': 420, 'created': '2026-12-14T12:45:15.8370420Z',
+                     'ExecutablePath': r'C:\jdk\bin\java.exe', 'CommandLine': 'managed-command'}
+        self.record = manager.identity(self.live)
+        self.native = self.enterContext(patch.object(
+            manager, '_win32_process_identity',
+            return_value=(self.record['exe'], self.record['commandHash']),
+        ))
+
+    def test_complete_cim_remains_authoritative(self):
+        self.assertTrue(manager.same(self.live, self.record))
+        self.assertFalse(manager.same({**self.live, 'CommandLine': 'another-command'}, self.record))
+        self.native.assert_not_called()
+
+    def test_incomplete_cim_is_corroborated_by_native_identity(self):
+        for missing in (('ExecutablePath',), ('CommandLine',), ('ExecutablePath', 'CommandLine')):
+            with self.subTest(missing=missing):
+                self.native.reset_mock()
+                self.assertTrue(manager.same({**self.live, **dict.fromkeys(missing)}, self.record))
+                self.native.assert_called_once_with(self.record['pid'], self.record['created'])
+
+    def test_missing_conflicting_or_reused_process_is_rejected(self):
+        partial = {**self.live, 'ExecutablePath': None}
+        for details in (None, ('different-path', self.record['commandHash']),
+                        (self.record['exe'], 'different-hash')):
+            with self.subTest(details=details):
+                self.native.return_value = details
+                self.assertFalse(manager.same(partial, self.record))
+        self.native.reset_mock()
+        self.assertFalse(manager.same({**partial, 'CommandLine': 'different-command'}, self.record))
+        self.assertFalse(manager.same({**partial, 'created': '2026-12-14T12:45:16Z'}, self.record))
+        self.assertFalse(manager.same(None, self.record))
+        self.native.assert_not_called()
+
+
+@unittest.skipUnless(os.name == 'nt', 'Windows process metadata')
+class NativeProcessIdentityTest(unittest.TestCase):
+    def test_live_handle_must_match_creation_time(self):
+        process = manager.process(os.getpid())
+        self.assertTrue(all(process.get(key) for key in ('created', 'ExecutablePath', 'CommandLine')))
+        image, command_hash = manager._win32_process_identity(os.getpid(), process['created'])
+        expected = manager.identity(process)
+        self.assertTrue(Path(image).samefile(expected['exe']))
+        self.assertEqual(command_hash, expected['commandHash'])
+        self.assertIsNone(manager._win32_process_identity(os.getpid(), '2000-01-01T00:00:00Z'))
 
 
 class LegacyG2CliRollbackTest(unittest.TestCase):

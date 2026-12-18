@@ -1,6 +1,6 @@
 # DEMO1-ROLE-OPT-20261018 — Devin · dot(Codex) · Grok Bot 역할 최적화 (SSOT)
 작성: Grok Bot (New Bot 세션), 2026-10-18 12:45 KST. 상태: ACTIVE (사용자 요청 "역할 최적화 최대치", 2026-10-18).
-> 갱신 2026-10-18 14:12 KST (SecondBot): 사용자 결정 12:48(Bypass 자동 실행 승인)·13:05(Devin 동시 3)이 R2·R4·§6-1보다 우선. §8 참고. <!-- SECONDBOT-1018-ADDENDUM -->
+> 갱신 2026-10-18 14:12 KST (SecondBot): 사용자 결정 12:48(Bypass 자동 실행 승인)이 R2·R4·§6-1보다 우선. 13:05(Devin 동시 3)는 [SUPERSEDED 2026-12-16 → 현행 standingTargetDevin=20, LIVE_STATE.md/ledger]이므로 현행 한도가 아니다. §8 참고. <!-- SECONDBOT-1018-ADDENDUM -->
 근거 원본: `C:\Users\nninn\Downloads\GROK_DOT_CHANNEL.md`(1605행), `C:\Users\nninn\grokbot-tools\devin-dispatch\runs\`(41 run/3일), `grokbot-tools\crosscheck\crosscheck_log.csv`, dot 인계 `data\agent-handoff\orchestra\grok-session-handoff-20261018-1226\HANDOFF.md`(rev1).
 되돌리기: 이 파일 삭제 + AGENTS.md를 `AGENTS.md.bak-roleopt-<ts>`로 복원. 제품 소스·설정 변경 0.
 

@@ -131,7 +131,8 @@ public class ConstraintRoutingResolver {
                     + "(?:뭐|무엇을|어떤\\s*(?:일|것|기능)을?)\\s*(?:할|도와줄|해\\s*줄)\\s*수\\s*있(?:어(?:요)?|나요|습니까|니))"
                     + "[\\s?!.~。！？]*$");
     private static final Pattern CASUAL_COMPANIONSHIP_OR_STORY = Pattern.compile(
-            "(?iu)^(?:그냥\\s*(?:너랑|당신이랑|잠깐)?\\s*(?:이야기|얘기|대화|수다)(?:하고\\s*싶|나누고\\s*싶|좀\\s*하자|할래)|"
+            "(?iu)^(?:(?:안녕(?:하세요)?[\\s,.!~]*)?(?:오늘은?\\s*)?그냥\\s*(?:너랑|당신이랑|잠깐|가볍게)?\\s*"
+                    + "(?:이야기|얘기|대화|수다)\\s*(?:(?:하고|나누고)\\s*싶(?:어(?:요)?)?|좀\\s*하자|할래)|"
                     + "(?:심심한데|지루한데|잠이\\s*안\\s*오는데)?\\s*(?:짧고\\s*)?(?:재미있는|재밌는|웃긴|힐링되는|따뜻한)\\s*"
                     + "(?:이야기|얘기|동화|농담|유머)(?:\\s*하나만?)?\\s*(?:해\\s*(?:줘|주세요)|들려\\s*(?:줘|주세요))|"
                     + "고마워(?:요)?[,\\s]*덕분에\\s*[가-힣\\s]{2,30}|"
@@ -144,12 +145,35 @@ public class ConstraintRoutingResolver {
                     + "(?:자연스러운\\s*)?(?:비즈니스\\s*)?(?:영어|한국어|일본어|중국어|우리말)로\\s*"
                     + "(?:번역|바꿔)\\s*(?:해\\s*)?(?:줘|주세요)[\\s.!?]*)$");
 
+    private static final Pattern EMPATHY_ONLY = Pattern.compile(
+            "(?iu)^(?:[^!?\\n]{1,75}(?:해결책|조언|방법)\\s*말고\\s*(?:그냥\\s*)?(?:한마디|위로)만\\s*해\\s*(?:줘|주세요))[.!?~]*$");
+
+    // The date in a supplied message describes the sender's plans, not a request for current facts.
+    private static final Pattern SUPPLIED_DRAFT = Pattern.compile(
+            "(?u)^(?:[^!?\\r\\n]{4,180}(?:에게|한테|께)\\s*(?:보낼|전할)\\s*(?:메시지|문자|톡|메일|문안)(?:을|를)?"
+            + "(?:\\s*(?:한|두|세|[1-5])\\s*(?:문장|줄)(?:으로|로|만))?"
+            + "|[^!?\\r\\n]{0,75}(?:면접관|지원자)[^!?\\r\\n]{0,50}[‘“\"「][^’”\"」\\r\\n]{2,160}[’”\"」]"
+            + "[^!?\\r\\n]{0,70}(?:후속|추가)\\s*질문[^!?\\r\\n]{0,70})"
+            + "\\s*(?:써|작성해|만들어)\\s*(?:줘|주세요)[.!?]*$");
+    private static final Pattern DRAFT_LOOKUP = Pattern.compile(
+            "검색|조회|조사|찾아|공식|예보|최신|실시간|인용|검증|팩트\\s*체크|확인(?:해|하[고여]|해서)");
+
+    private static final Pattern CONVERSATION_ONLY = Pattern.compile(
+            "(?iu)^(?:[^.!?\\n]{1,50}(?:보내고|전하고)\\s*싶(?:어|어요)[. ]+\\s*(?:한\\s*)?문장만\\s*써\\s*(?:줘|주세요)"
+            + "|[^!?\\n]{0,65}\\d+\\s*시[^!?\\n]{0,55}\\d+\\s*분[^!?\\n]{0,50}몇\\s*시에\\s*(?:끝나|마쳐|끝나요|끝날까)"
+            + "|(?:끝나는|시작하는|도착)\\s*(?:시각|시간)만\\s*(?:24시간제로\\s*)?HH:mm\\s*형식으로\\s*써\\s*(?:줘|주세요)"
+            + "|[^.!?\\n]{0,55}(?:왜\\s*필요한지|원리(?:를|와))\\s*(?:쉬운|일상적인)\\s*예로\\s*"
+            + "(?:한|두|세)\\s*문장만\\s*설명해\\s*(?:줘|주세요)"
+            + "|[^.!?\\n]{0,40}(?:방금|직전)\\s*예(?:시)?로\\s*(?:하나|한\\s*가지)만\\s*들어\\s*(?:줘|주세요))[.!?~]*$");
+
     // --- 5. Multi-Turn Coreference / Correction / Formatting Follow-Up ---
     private static final Pattern SESSION_LOCAL_REPAIR_OR_FOLLOWUP = Pattern.compile(
             "(?iu)^(?:(?:아까|방금|직전(?:에)?|위에서|앞에서)\\s*(?:말한|설명한|정리한|답한|알려준|보여준)\\s*"
                     + "(?:내용|것|거|답변|부분|항목|방법|표|목록)(?:에서|을|를|은|는)?\\s*.*|"
                     + "(?:첫|두|세|네|\\d+)\\s*번째\\s*(?:방법|항목|이유|장점|단점|단계|대안|선택지)(?:은|는|이|가|만|도)?\\s*"
                     + "(?:뭐야|뭔데|어떻게|왜|더\\s*자세히|설명해|알려줘|\\?+).*|"
+                    + "같은\\s*(?:내용|문장|표현)(?:인데|을|으로)?\\s*[^.!?\\r\\n]{0,35}(?:존댓말|반말)로\\s*"
+                    + "(?:바꿔|고쳐)\\s*(?:줘|주세요)[.!?]*|"
                     + "아니[,\\s]*(?:내가\\s*말한\\s*건|그게\\s*아니라|그\\s*뜻이\\s*아니라).*)");
 
     // --- 6. Internal Homepage / AbandonWareAi Architecture vs. General Concept ---
@@ -326,7 +350,26 @@ public class ConstraintRoutingResolver {
         return isPersonalExperientialTurn(normalized)
                 || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
                 || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()
+                || (SUPPLIED_DRAFT.matcher(normalized).matches()
+                    && !EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find() && !DRAFT_LOOKUP.matcher(normalized).find())
+                || isEmpathyRequest(normalized)
                 || SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches();
+    }
+
+    private static boolean isEmpathyRequest(String normalized) {
+        return EMPATHY_ONLY.matcher(normalized).matches()
+                && !EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find()
+                && !EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find();
+    }
+
+    private static final Pattern PRIOR_PUBLIC_SOURCES = Pattern.compile(
+            "^(?:그럼\\s*)?(?:방금|직전|바로\\s*전|앞선|이전)\\s*(?:답변|답)(?:에서|에|의)?\\s*"
+            + "(?:실제로\\s*)?(?:(?:어떤|무슨|어느)\\s*)?(?:(?:참고|사용|인용)한\\s*|쓴\\s*)?"
+            + "(?:자료|출처|근거)(?:를|을|만|는|가|은)?\\s*(?:(?:썼|사용했|참고했|인용했)(?:나요|어|어요|습니까)|뭐(?:야|예요|였어))?"
+            + "[?.!\\s]*(?:확인할\\s*수\\s*있는\\s*것만\\s*)?(?:(?:알려|보여|말해)\\s*(?:줘|주세요))?[?.!]*$");
+
+    public static boolean asksForPreviousAnswerSources(String query) {
+        return query != null && query.length() <= 150 && PRIOR_PUBLIC_SOURCES.matcher(query.strip()).matches();
     }
 
     public static boolean isSessionLocalFollowUpOrRepair(String query) {
@@ -344,7 +387,8 @@ public class ConstraintRoutingResolver {
                             + "(?:다른\\s*(?:이야기|얘기|주제)(?:로)?\\s*(?:하자|해\\s*보자|바꾸자)?[.,!\\s]*)", "").strip();
             return afterReset.isEmpty() || isSelfContainedVisitorTurn(afterReset);
         }
-        return SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches();
+        return SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches()
+                || CONVERSATION_ONLY.matcher(normalized).matches();
     }
 
     public static boolean isInternalHomepageArchitectureQuery(String query) {
@@ -508,6 +552,7 @@ public class ConstraintRoutingResolver {
         boolean personalExperiential = isPersonalExperientialTurn(normalized);
         boolean casualOrSocial = NoEvidenceChatFallback.isCasualGreetingOnly(normalized)
                 || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
+                || isEmpathyRequest(normalized)
                 || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches();
         boolean internalHomepage = isInternalHomepageArchitectureQuery(normalized) || internalOnlyScope || bothRagAndGraph;
         boolean conditionalSearch = CONDITIONAL_SEARCH_CUE.matcher(normalized).find() && !explicitNoSearch;

@@ -94,12 +94,15 @@ public class TraceHtmlBuilder {
         RiskLevel risk = evaluateRisk(safeExtraMeta);
         String riskClass = cssRiskClass(risk);
         boolean autoOpen = risk != RiskLevel.OK;
+        boolean finalContextObserved = webEnabled || vectorEnabled || webSearchAttempted != null
+                || (extraMeta != null && !extraMeta.isEmpty());
 
         String summaryLine = buildSummaryLine(rawTrace, rawCount, webTopK, vectorTopK,
                 safeExtraMeta, risk, webTraceUnavailable);
 
         StringBuilder sb = new StringBuilder();
         sb.append("<details data-trace-redacted=\"1\" class=\"search-trace ").append(riskClass);
+        sb.append(finalContextObserved ? " trace-final" : " trace-preview");
         if (autoOpen) {
             sb.append(" trace-open-suggested");
         }
@@ -118,7 +121,7 @@ public class TraceHtmlBuilder {
                 webEnabled ? webTopK : null,
                 vectorEnabled ? vectorTopK : null));
         sb.append(TraceHtmlCitableEvidenceRenderer.render(safeExtraMeta));
-        sb.append(renderOrchestrationPanel(safeExtraMeta, webTopK, vectorTopK, risk, true, attributionMeta));
+        sb.append(renderOrchestrationPanel(safeExtraMeta, webTopK, vectorTopK, risk, finalContextObserved, attributionMeta));
 
         sb.append("</div>");
         sb.append("</details>");
@@ -939,7 +942,14 @@ public class TraceHtmlBuilder {
             }
             TraceAblationAttributionResult res = traceAblationAttributionService.analyze(extraMeta, webTopK,
                     vectorTopK);
-            if (attributionMeta != null && res != null && res.contributors() != null && !res.contributors().isEmpty()) {
+            String outcome = res == null ? "NO_TRACE" : res.outcome();
+            if ("NO_TRACE".equals(outcome) || "ERROR".equals(outcome)) {
+                return renderAblationStatus(attributionMeta, outcome);
+            }
+            if (res.contributors().isEmpty()) {
+                return renderAblationStatus(attributionMeta, "NO_CANDIDATES");
+            }
+            if (attributionMeta != null) {
                 attributionMeta.put("taa.version", res.version());
                 attributionMeta.put("taa.outcome", res.outcome());
                 attributionMeta.put("taa.outcome.risk", res.outcomeRisk());
@@ -957,8 +967,13 @@ public class TraceHtmlBuilder {
             TraceStore.put("traceHtml.ablation.suppressed.render.errorType", errorType);
             LOG.log(System.Logger.Level.DEBUG, "Trace ablation callout suppressed errorType={0}",
                     errorType);
-            return "";
+            return renderAblationStatus(attributionMeta, "ERROR");
         }
+    }
+
+    private String renderAblationStatus(Map<String, Object> attributionMeta, String outcome) {
+        if (attributionMeta != null) attributionMeta.put("taa.outcome", outcome);
+        return TraceHtmlAblationAttributionCalloutRenderer.renderSummary(Map.of("taa.outcome", outcome));
     }
 
     private static String errorType(Throwable failure) {

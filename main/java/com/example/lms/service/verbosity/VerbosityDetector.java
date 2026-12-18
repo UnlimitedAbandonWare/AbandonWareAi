@@ -58,8 +58,13 @@ public class VerbosityDetector {
                     + "|\\b(?:do\\s+not|don't)\\b[^.!?\\r\\n]{0,48}" + SENTENCE_OR_LINE_COUNT
                     + "|" + SENTENCE_OR_LINE_COUNT + "(?:으로|로|만)?\\s*(?:답하지|말하지|제한하지)\\s*말",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern DEV   = Pattern.compile("(개발자|코드|API|소스|예제)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern PM    = Pattern.compile("(기획|PM|로드맵)", Pattern.CASE_INSENSITIVE);
+    // Require a reader cue. Topic words alone do not identify the intended audience.
+    private static final Pattern AUDIENCE = Pattern.compile(
+            "(?<![\\p{L}\\p{N}_])(?:(?<plain>비\\s*개발자|일반인|초보자|입문자)|(?<pm>기획자|PM)|개발자)"
+                    + "(?:\\s*면접관)?(?:용(?:으로)?|\\s*(?:입장|관점|눈높이|대상|수준)"
+                    + "|(?:에게|한테|를?\\s*위한)(?!\\s*(?:보낼|보내|전달할))"
+                    + "|(?:이|가|도)\\s*(?:이해|알아들을|들을))"
+                    + "(?!\\s*(?:말고|아니라|아닌|이\\s*아닌))", Pattern.CASE_INSENSITIVE);
     private static final Pattern STANDARD_LENGTH = Pattern.compile(
             "(?:표준|스탠다드)\\s*(?:길이|분량)|standard\\s+(?:length|detail|response)|^\\s*standard\\s*$",
             Pattern.CASE_INSENSITIVE);
@@ -130,10 +135,17 @@ public class VerbosityDetector {
             minWords = 0;
             tokOut = tokBrief > 0 ? Math.min(tokBrief, 160) : 160;
         }
-        String audience = (query != null && DEV.matcher(query).find()) ? "dev"
-                : (query != null && PM.matcher(query).find())  ? "pm"
-                : "enduser";
-        return new VerbosityProfile(hint, minWords, tokOut, audience, "inline", List.of());
+        return new VerbosityProfile(hint, minWords, tokOut, audienceFor(query), "inline", List.of());
+    }
+
+    private static String audienceFor(String query) {
+        var matches = AUDIENCE.matcher(
+                com.example.lms.gptsearch.decision.ConstraintRoutingResolver.stripQuotedAndCodeSpans(query));
+        String audience = null;
+        while (matches.find()) {
+            audience = matches.group("plain") != null ? "enduser" : matches.group("pm") != null ? "pm" : "dev";
+        }
+        return audience;
     }
 
     public static boolean suppressesGlobalSentenceLimit(String query) {

@@ -61,9 +61,6 @@ os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 SCHEMA = "awx.dot-tool-pick.v1"
 SCRIPTS = Path(__file__).resolve().parent
 DEFAULT_ROOT = SCRIPTS.parent
-# [WHY 2026-11-11] uaw-dynamic-skill-bridge: 정적 키워드 점수와 볼츠만 동적
-# 점수의 결합 비율 (p * 후보수 * 계수 → 균등 분포 시 계수만큼 가산).
-UAW_BLEND = 0.5
 MAX_SKILL_LOADOUT = 3
 
 CHAN = r"C:\Users\nninn\grokbot-tools\channel\chan.py"
@@ -378,7 +375,9 @@ TRIGGERS = [
     },
     {
         "id": "git-experience-recall",
-        "keywords": ["git_experience_recall", "experience recall", "prior commit lookup", "pitfall check"],
+        "keywords": ["git_experience_recall", "experience recall", "prior commit lookup", "pitfall check",
+                     r"re:\bcommit\s+(?:history|log)\b|커밋(?:의)?\s*(?:이력|로그|교훈|경험|실패\s*원인)|(?:지난|과거|이전)\s*변경\s*이력",
+                     r"re:\b(?:inspect|show|read)\s+(?:git\s+)?commit\s+metadata\b"],
         "intent": "git-experience-recall",
         "skill": "demo1-git-readonly-safe",
         "primary": 'python -B scripts/git_experience_recall.py --ask "<query>" --limit 3 --compact',
@@ -3087,6 +3086,16 @@ RECIPES = {
 # [WHY 2026-11-10] dot-tool-pick-opt: 매 호출마다 pattern 문자열을 re 모듈
 # 캐시에 조회하던 비용을 모듈 로드 1회 컴파일로 고정한다.
 _WS_RE = re.compile(r"\s+")
+_GIT_WRITE_ROUTES = {"conditional-commit", "conditional-auto-commit", "git-experience-trailers"}
+_GIT_COMMIT_DENIED = re.compile(
+    r"\b(?:do not|don't|must not|never|no)\s+(?:(?:run|perform|make)\s+(?:a\s+)?)?"
+    r"(?:git\s+)?(?:auto[- ]?)?commit\b"
+    r"|커밋\s*(?:은|는|을|를)?\s*(?:하지\s*(?:말|마|않)|금지|없이)"
+)
+_GIT_COMMIT_REQUESTED = re.compile(
+    r"(?:^|[,.;]|\b(?:then|and)\b)\s*(?:please\s+)?(?:git\s+)?commit\b(?!\s+(?:history|log)\b)"
+    r"|커밋\s*(?:해|하자|하라|(?:을\s*)?진행)"
+)
 _RECIPE_WS_RE = re.compile(r"[\s_]+")
 _FM_KV_RE = re.compile(r"^(name|description)\s*:\s*(.*)$")
 _FM_DEDENT_RE = re.compile(r"^\S")
@@ -3444,53 +3453,50 @@ def _fallback_preflight(root: Path, ask: str = "") -> dict:
     }
 
 
-def _uaw_cache_fresh(uaw, root: Path) -> bool:
-    """캐시 파일만 읽어 신선도 확인 — 세션 재스캔 없음 (cockpit fast path)."""
-    try:
-        return bool(uaw._cache_fresh(uaw._load_cache(root)))
-    except Exception:
-        return False
-
-
 def _uaw_reweight(root: Path, scored, cached_only: bool = False):
-    """정적 키워드 점수와 UAW 볼츠만 동적 점수를 결합해 재정렬한다.
-
-    fail-soft: 브릿지 예외/결측 시 (원본 scored, None) — 기존 정적 경로 100% 유지.
-    scored 항목 키는 entry.skill(세션 관측 단위) 우선, 없으면 entry.id.
-    cached_only=True면 캐시가 신선할 때만 가중치를 쓰고, 아니면 cold
-    9.7s 세션 스캔을 생략한다 (codex_turn_start_cli/agy cockpit 경로).
-    """
+    """Break keyword-score ties with UAW's session mention and friction signals."""
     if not scored:
         return scored, None
     try:
         import uaw_dynamic_skill_bridge as uaw
-        if cached_only and not _uaw_cache_fresh(uaw, root):
+        cache = uaw.load_fresh_cache(root) if cached_only else None
+        if cached_only and cache is None:
             return scored, None
         keys = [(e.get("skill") or e["id"]) for _, _, e in scored]
-        dyn = uaw.rank_skills(keys, root=root)
+        dyn = uaw.rank_skills(keys, root=root, precomputed=cache)
         probs = dyn.get("scores") or {}
         if not probs:
             return scored, None
-        n = len(scored)
-        merged = []
-        for neg_s, order, e in scored:
-            key = e.get("skill") or e["id"]
-            row = probs.get(key) or {}
-            p = row.get("p", 1.0 / n)
-            # Dawn Bypass: 열린 서킷은 점수를 강등해 대체 스킬이 승격된다.
-            penalty = 4.0 if row.get("circuitOpen") else 0.0
-            merged.append((-((-neg_s) + p * n * UAW_BLEND - penalty),
-                           order, e))
-        merged.sort(key=lambda item: (item[0], item[1]))
+
+        def tie_order(item):
+            match, order, entry = item
+            row = probs.get(entry.get("skill") or entry["id"]) or {}
+            return match, bool(row.get("circuitOpen")), -row.get("p", 1.0 / len(scored)), order
+
+        merged = sorted(scored, key=tie_order)
         info = {"temperature": dyn.get("temperature"),
                 "gear": dyn.get("gear"),
                 "circuitStatus": dyn.get("circuitStatus"),
                 "openSkills": dyn.get("openSkills") or [],
                 "scores": {k: (v or {}).get("p") for k, v in probs.items()},
-                "rankedSkills": dyn.get("rankedSkills") or []}
+                "rankedSkills": dyn.get("rankedSkills") or [],
+                "evidenceSource": "session-mention-proxy",
+                "selectionScope": "equal-keyword-score"}
         return merged, info
     except Exception:
         return scored, None
+
+
+def _git_candidates(scored, text: str, commit_denied: bool):
+    ids = {entry["id"] for _, _, entry in scored}
+    if commit_denied:
+        excluded = _GIT_WRITE_ROUTES
+    elif "git-experience-recall" in ids and ids & _GIT_WRITE_ROUTES:
+        excluded = ({"git-experience-recall"} if _GIT_COMMIT_REQUESTED.search(text)
+                    else _GIT_WRITE_ROUTES)
+    else:
+        return scored
+    return [item for item in scored if item[2]["id"] not in excluded]
 
 
 def _uaw_field(root: Path, keys, chosen: Optional[str] = None,
@@ -3499,9 +3505,10 @@ def _uaw_field(root: Path, keys, chosen: Optional[str] = None,
     info = None
     try:
         import uaw_dynamic_skill_bridge as uaw
-        if cached_only and not _uaw_cache_fresh(uaw, root):
+        cache = uaw.load_fresh_cache(root) if cached_only else None
+        if cached_only and cache is None:
             return None
-        info = uaw.dynamic_field(keys, root=root)
+        info = uaw.dynamic_field(keys, root=root, precomputed=cache)
     except Exception:
         return None
     if not info:
@@ -3586,6 +3593,8 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
             score = 0
         if score:
             scored.append((-score, order, entry))
+    commit_denied = bool(_GIT_COMMIT_DENIED.search(text))
+    scored = _git_candidates(scored, text, commit_denied)
     scored.sort(key=lambda item: (item[0], item[1]))
     if not scored:
         # [WHY 2026-11-10] Zero-Miss Fallback: agent_tool_find 2차 탐색으로
@@ -3593,7 +3602,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
         atf_error = None
         try:
             import agent_tool_find as atf
-            found = atf.find(root, ask, agent=for_agent)
+            found = None if commit_denied else atf.find(root, ask, agent=for_agent)
             if found and found.get("toolId") and found.get("verifiedExisting"):
                 tool_id = found["toolId"]
                 cmd = _resolve_ask_cmd(found["command"], ask)
@@ -3667,8 +3676,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
         out["verifiedExisting"] = verified_existing
         out["missingPaths"] = missing_paths
         return out
-    # [WHY 2026-11-11] uaw-dynamic-skill-bridge: 정적 점수에 볼츠만 동적
-    # 가중치를 결합한다. 브릿지 실패 시 uaw_dyn=None 으로 정적 순위 그대로.
+    # UAW can reorder equally matched candidates. Exact routes retain precedence.
     # Exact Spring-cycle actions outrank generic build/port routes and preserve their safety flags.
     spring_entry = min((item for item in scored if item[2].get("springAction")),
                        key=lambda item: item[1], default=None)

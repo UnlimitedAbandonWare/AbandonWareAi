@@ -1223,14 +1223,14 @@
       ['VectorRAG', 'chat.subsystem.vectorRagState'],
       ['GraphRAG', 'chat.subsystem.graphRagState'],
       ['오케스트레이션', 'chat.subsystem.agentOrchState'],
-      ['근거전달', 'chat.evidence.deliveryState'],
-      ['기여레인', 'rag.attribution.contributingLanes']
+      ['근거전달', 'chat.evidence.deliveryState']
     ].flatMap(([label, key]) => {
       const value = receipt.facts[key];
       return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_,.-]{0,79}$/.test(value)
         ? [`${label}: ${value}`] : [];
     });
     detailRow(list, '6종 서브시스템 상태', subsystemLines);
+    detailRow(list, '근거 기여 경로', summary.mechanismProjection?.subsystems?.contributingLanes || []);
     detailRow(list, '에이전트 검증', labeledValues(receipt.facts, {
       'rag.dynamic.agentCalls': '실행 횟수',
       'chat.agentOrch.executedAgents': '실행 에이전트',
@@ -1319,11 +1319,22 @@
       if (duration) relationSearch.push('후속 검색 ' + duration);
       detailRow(list, '관계 후속 검색', relationSearch);
     }
+    const searchProjection = window.AwxChatMechanismProjection;
+    const web = summary.mechanismProjection?.lanes?.web;
     for (const [key, label, limit] of [['stages', '단계 및 분기', 20], ['searches', '검색 처리', 12],
       ['tools', '도구 호출', 8], ['modelAttempts', '모델 호출 경로', 8]]) {
       if (!Array.isArray(receipt[key])) continue;
-      detailRow(list, label, receipt[key].slice(0, limit)
-        .map(row => key === 'searches' ? formatSearchReceiptRow(row) : labeledValues(row, rowLabels).join(' · ')));
+      if (key === 'searches' && web?.authoritative && searchProjection?.describeSearchRow) {
+        const counted = web.rows.map(row => {
+          const { provider, text } = searchProjection.describeSearchRow(row);
+          return provider + ' · ' + text + (row.httpStatus ? ' · HTTP ' + row.httpStatus : '');
+        });
+        const related = receipt.searches.filter(row => !searchProjection.isProviderSearchRow(row)).slice(0, limit);
+        detailRow(list, label, [...counted, ...related.map(row => formatSearchReceiptRow(row))]);
+      } else {
+        detailRow(list, label, receipt[key].slice(0, limit)
+          .map(row => key === 'searches' ? formatSearchReceiptRow(row) : labeledValues(row, rowLabels).join(' · ')));
+      }
     }
     const evidence = Array.isArray(summary.traceEvidence) ? summary.traceEvidence : [];
     detailRow(list, '응답에 연결된 근거', evidence.filter(item => /^[A-Z]\d{1,6}$/.test(item?.marker || ''))

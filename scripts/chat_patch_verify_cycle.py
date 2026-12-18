@@ -41,7 +41,7 @@ HELPERS = ('central_exec_coordinator.py', 'safe_service_port_ctl.py',
            'chat_public_browser_verify.mjs', 'chat_verify_test_identity.gradle')
 AUDITED_DEPLOY_PATHS = (
     'run/g2-runtime', '__patch_drop__', 'scripts/chat_patch_verify_cycle.py',
-    'scripts/chat_static_release.py',
+    'scripts/chat_static_release.py', 'scripts/chat_scoped_js.py',
     'scripts/vibe_chat_autorefresh.py', 'scripts/vibe_chat_refresh.py', 'scripts/coop_verify.py',
     'scripts/use_project_keys.ps1', 'scripts/browser_model_select.js', *(f'scripts/{name}' for name in HELPERS),
 )
@@ -251,6 +251,23 @@ def step_preflight(ctx):
     rejection = candidate_role_rejection(cfg, ctx['role'])
     if rejection:
         fail(ctx, 'preflight', rejection)
+    if cfg.get('scoped_chat_js') or cfg.get('promote_prepared'):
+        from chat_static_release import plain
+        try:
+            if cfg.get('promote_prepared'):
+                previous = cfg['state_dir'] / 'cycles' / cfg['promote_prepared'] / 'receipt.json'
+                previous_build = (read_json(plain(cfg['root'], previous)) or {}).get('build') or {}
+                prior = previous_build.get('scopedChatJs')
+                if prior is not None:
+                    ctx['js_scope'] = validate_js_scope(ctx, 'preflight', prior['pin'])
+                    prepared_candidate(ctx, 'preflight')
+            elif (cfg.get('prepare_only') and cfg['target'] == 'main' and not cfg['tests']
+                  and not cfg.get('static_overlay') and not cfg.get('audited_candidate')):
+                ctx['js_scope'] = validate_js_scope(ctx, 'preflight', cfg['scoped_chat_js'])
+            else:
+                fail(ctx, 'preflight', 'invalid-scoped-js-mode')
+        except (OSError, RuntimeError, TypeError, AttributeError, ValueError, KeyError) as error:
+            fail(ctx, 'preflight', 'prepared-candidate-evidence-invalid', type(error).__name__)
     if intent := cfg.get('static_overlay'):
         from chat_static_release import StaticReleaseError, validate_intent
         try:
@@ -368,6 +385,8 @@ def full_fence_paths():
 
 
 def rollout_fence_paths(ctx):
+    if scope := ctx.get('js_scope'):
+        return (*AUDITED_DEPLOY_PATHS, *scope['inputs'], scope['bundle'])
     if intent := ctx.get('cfg', {}).get('static_overlay'):
         return (*AUDITED_DEPLOY_PATHS, intent['path'])
     if build := ctx.get('audited_build'):
@@ -388,7 +407,7 @@ def conflicting_writer(ctx, claim):
         if not all(isinstance(path, str) for path in paths):
             return True
         paths = [canon(path) for path in paths]
-        scoped = bool(ctx.get('cfg', {}).get('static_overlay')
+        scoped = bool(ctx.get('js_scope') or ctx.get('cfg', {}).get('static_overlay')
                       or (ctx.get('audited_build') or {}).get('classOverlay'))
         for path in paths:
             if any(overlap(path, fence.lower()) for fence in fences):
@@ -440,7 +459,10 @@ def freeze_rollout_sources(ctx):
     path = (cfg['cycle_dir'] / 'rollout-targets.json').resolve()
     intent = cfg.get('static_overlay')
     overlay = (ctx.get('audited_build') or {}).get('classOverlay')
-    if overlay:
+    if scope := ctx.get('js_scope'):
+        from chat_scoped_js import SOURCES
+        targets = [{'path': path, 'sha256': scope['inputs'][path]} for path in SOURCES]
+    elif overlay:
         paths = overlay.get('sourcePaths') or [overlay['sourcePath']]
         postimages = ctx['audited_build']['handoffPostimages']
         targets = [{'path': source, 'sha256': postimages[source.lower()]} for source in paths]
@@ -483,11 +505,25 @@ def gradlew_argv(cfg):
         argv += ['--project-cache-dir', str(cfg['project_cache_dir'])]
     return argv + [':bootJar']
 
+def validate_js_scope(ctx, step, pin):
+    from chat_scoped_js import validate
+    try:
+        return validate(ctx['cfg']['root'], pin, GATE_TESTS)
+    except (OSError, RuntimeError, TypeError, AttributeError, ValueError, KeyError, BadZipFile) as exc:
+        detail = str(exc) if re.fullmatch('js-scope-[a-z-]+', str(exc)) else type(exc).__name__
+        fail(ctx, step, 'scoped-js-evidence-invalid', detail)
+
+
 def checked_build_source(ctx, step):
     root = ctx['cfg']['root']
     info, rc = run_json_tool(ctx, [PY, '-B', str(root / 'scripts/codex_git_inspect.py'),
                                   '--root', str(root), 'head-rev', '--json'], timeout=25)
     head = info.get('commit')
+    if scope := ctx.get('js_scope'):
+        if (rc or info.get('ok') is not True or head != scope['jsHead']
+                or validate_js_scope(ctx, step, scope['pin']) != scope):
+            fail(ctx, step, 'scoped-js-source-changed')
+        return scope['pin'], scope['packaged'], scope['backendHead']
     src_sha, pkg_sha = source_fingerprints(root)
     if rc or info.get('ok') is not True or not isinstance(head, str) \
             or not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head) or not src_sha or not pkg_sha:
@@ -778,7 +814,16 @@ def prepared_candidate(ctx, step):
         report = candidate_browser_report(cfg, proof['browserReport'], provenance['archiveBuildId'])
         if sha256_file(report) != proof['browserReportSha256']:
             raise ValueError('browser report')
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as error:
+        if build.get('scopedChatJs') != ctx.get('js_scope'):
+            raise ValueError('changed JS scope')
+        if scope := ctx.get('js_scope'):
+            from chat_scoped_js import archive, browser_ok
+            if (proof['incumbentSha256'] != scope['base'] or digest != scope['sha256']
+                    or build['tests'] != scope['tests'] or proof['buildId'] != scope['buildId']
+                    or not browser_ok(read_json(report), scope['assets'])
+                    or archive(root, scope, jar, False) != build['changedEntries']):
+                raise ValueError('scoped JS delta')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, BadZipFile) as error:
         fail(ctx, step, 'prepared-candidate-evidence-invalid', type(error).__name__)
     if checked_build_source(ctx, step) != (build['sourceSha256'], build['packagedDigestsSha256'],
                                            provenance['headCommit']):
@@ -807,6 +852,26 @@ def step_build(ctx):
     if cfg.get('promote_prepared'):
         ctx['build'] = prepared_candidate(ctx, 'build')
         mark(ctx, 'build', 'PASS', 'prepared-candidate', {'sha256': ctx['build']['sha256'][:12]})
+        return
+    if scope := ctx.get('js_scope'):
+        from chat_scoped_js import archive
+        started = datetime.now(timezone.utc).isoformat()
+        source, packaged, head = checked_build_source(ctx, 'build')
+        jar = cfg['cycle_dir'] / 'scoped-chat.jar'
+        try:
+            changed = archive(cfg['root'], scope, jar, True)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, BadZipFile) as error:
+            fail(ctx, 'build', 'scoped-js-archive-invalid', type(error).__name__)
+        proof = archive_source_proof(jar, head)
+        if not proof or proof[0] != scope['sha256'] or proof[1]['archiveBuildId'] != scope['buildId']:
+            fail(ctx, 'build', 'archive-source-identity-mismatch')
+        ctx['build'] = dict(buildId=scope['buildId'], target='main', jar=str(jar), sha256=proof[0],
+                            sourceSha256=source, packagedDigestsSha256=packaged, sourceProvenance=proof[1],
+                            scopedChatJs=scope, changedEntries=changed, selectors=list(GATE_TESTS),
+                            observedSelectors=list(GATE_TESTS), testIdentitySchema=1, tests=scope['tests'],
+                            startedAt=started, verifiedAt=datetime.now(timezone.utc).isoformat())
+        save_json(cfg['cycle_dir'] / 'build.json', ctx['build'])
+        mark(ctx, 'build', 'PASS', 'scoped-chat-js', {'changedEntries': changed, 'tests': scope['tests']})
         return
     if intent := cfg.get('static_overlay'):
         from chat_static_release import StaticReleaseError, prepare
@@ -943,6 +1008,10 @@ def step_candidate(ctx):
                         or proof.get('buildId') != provenance['archiveBuildId']):
                     raise ValueError('candidate identity')
                 report = candidate_browser_report(cfg, proof['report'], provenance['archiveBuildId'])
+                if scope := ctx.get('js_scope'):
+                    from chat_scoped_js import browser_ok
+                    if incumbent_sha != scope['base'] or not browser_ok(read_json(report), scope['assets']):
+                        raise ValueError('scoped JS candidate browser')
                 root = cfg['root']
                 release = root / 'run/g2-runtime/releases' / ('boot-' + sha[:20])
                 if archive_source_proof(plain(root, release / 'app.jar'), provenance['headCommit']) != (sha, provenance):
@@ -1261,6 +1330,10 @@ def run_cycle(cfg, runner=None, http=None, env=None):
                 fail(ctx, 'browser', 'transaction-public-jar-mismatch')
             if cfg.get('promote_prepared') and proof['buildId'] != ctx['build']['sourceProvenance']['archiveBuildId']:
                 fail(ctx, 'browser', 'transaction-public-build-id-mismatch')
+            if scope := ctx.get('js_scope'):
+                from chat_scoped_js import browser_ok
+                if not browser_ok(read_json(Path(proof['report'])), scope['assets']):
+                    fail(ctx, 'browser', 'scoped-js-public-browser-proof-missing')
             if ctx.get('audited_build') and proof['buildId'] != ctx['build']['buildId']:
                 fail(ctx, 'browser', 'transaction-public-build-id-mismatch')
             if intent := cfg.get('static_overlay'):
@@ -1306,7 +1379,7 @@ def build_config(args):
     for key in ('target', 'verify_only', 'dry_run', 'skip_unchanged', 'role',
                 'store', 'project_cache_dir', 'gradle_timeout', 'with_chat_smoke', 'trace_live_model',
                 'browser_user_data_dir', 'browser_channel', 'require_operator_auth',
-                'prepare_only', 'promote_prepared'):
+                'prepare_only', 'promote_prepared', 'scoped_chat_js'):
         cfg[key] = getattr(args, key)
     cfg['tests'] = tuple(args.test or ())
     cfg['expected_packaged_sha'] = args.expected_packaged_sha
@@ -1342,6 +1415,8 @@ def plan(cfg, env=None):
         by_name['port-inspect'].update(tool='safe_service_port_ctl.py', port=target['web'])
     if cfg.get('promote_prepared'):
         by_name['build'].update(preparedCandidate=cfg['promote_prepared'], expectedJarSha256=cfg['expected_jar_sha256'])
+    elif cfg.get('scoped_chat_js'):
+        by_name['build'].update(tool='chat_scoped_js.py', intentSha256=cfg['scoped_chat_js'])
     elif cfg['audited_candidate']:
         by_name['build'].update(auditedCandidate=cfg['audited_candidate'], expectedJarSha256=cfg['expected_jar_sha256'])
     else:
@@ -1399,6 +1474,8 @@ def build_parser():
                    help='gate main promotion on three real replies and stored traces using an approved OAuth model')
     p.add_argument('--audited-candidate', help='promote an existing locally audited candidate by handoff task ID')
     p.add_argument('--prepare-only', action='store_true', help='build and browser-verify without changing main')
+    p.add_argument('--scoped-chat-js', metavar='INTENT_SHA256',
+                   help='prepare two tested JS assets on the verified main JAR')
     p.add_argument('--promote-prepared', metavar='CYCLE_ID', help='promote an approved prepare-only cycle without rebuilding')
     p.add_argument('--expected-jar-sha256', help='pin the immutable staged archive')
     p.add_argument('--expected-incumbent-sha256', help='pin the selected main archive')
@@ -1429,6 +1506,11 @@ def validated_args(parser, argv):
                   or not re.fullmatch(r'chatgpt-oauth:[A-Za-z0-9._-]{1,96}', model)):
         parser.error('--trace-live-model requires a main promotion and an OAuth model')
     prepared = cfg['promote_prepared']
+    if cfg['scoped_chat_js'] is not None and (
+            not re.fullmatch(r'[0-9a-f]{64}', cfg['scoped_chat_js']) or not cfg['prepare_only']
+            or cfg['test'] or cfg['skip_unchanged'] or cfg['expected_packaged_sha']
+            or any(cfg[k] for k in ('root', 'state_dir', 'browser_dir', 'build_root', 'store'))):
+        parser.error('--scoped-chat-js requires a pinned native prepare-only cycle')
     if cfg['prepare_only'] and (cfg['target'] != 'main' or cfg['verify_only'] or cfg['ticket']
             or cfg['audited_candidate'] or prepared or model or cfg['with_chat_smoke']
             or cfg['browser_user_data_dir'] or cfg['require_operator_auth'] or cfg['browser_channel']):

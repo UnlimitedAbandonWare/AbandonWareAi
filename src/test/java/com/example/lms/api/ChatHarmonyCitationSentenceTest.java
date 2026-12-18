@@ -11,6 +11,57 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class ChatHarmonyCitationSentenceTest {
+    @Test
+    void embeddedKoreanQuotationIsPartOfTheReportingSentence() {
+        String question = "두 문장만 설명해 주세요.";
+        for (String quote : List.of("“몇 시에 열어?”라고", "‘몇 시에 열어?’ 라고", "\"몇 시에 열어?\"라며")) {
+            String body = "고객이 " + quote + " 물으면 안내문을 찾습니다. 거기 적힌 시간으로 답합니다.";
+            assertEquals(body, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                    approved(), question, body + " 이 문장은 빼야 합니다."));
+        }
+        assertEquals("“몇 시에 열어?”", ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                approved(), "한 문장으로 답해 주세요.", "“몇 시에 열어?” 다음은 다른 문장입니다."));
+    }
+
+    @Test
+    void codeOnlyPreservesOneReleasedFenceAndItsEvidenceStatus() {
+        String notice = "> ⚠️ Note: This explanation is based on general model knowledge. Check current facts against primary sources.\n\n";
+        String code = "```java\nint count = 2;\n```";
+        String query = "선언을 코드 블록 하나로만 주세요.";
+        var meta = new HashMap<String, Object>();
+        meta.put("finalAnswer.releaseAllowed", true);
+        meta.put("finalAnswer.releaseReason", "verification_insufficient_parametric_release");
+        assertEquals(code, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, query, notice + code));
+        assertEquals("verification_insufficient_parametric_release", meta.get("finalAnswer.releaseReason"));
+        for (String other : List.of("코드 예제로 보여 주세요.", "코드만 주지 말고 설명해 주세요.",
+                "‘코드만 주세요’라는 말의 의미는?")) {
+            assertEquals(notice + code, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, other, notice + code));
+        }
+        for (String other : List.of(code + "\n배경 설명", code + "\n" + code, "```java\nint count = 2;")) {
+            assertEquals(notice + other, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, query, notice + other));
+        }
+        meta.put("finalAnswer.releaseAllowed", false);
+        assertEquals(notice + code, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, query, notice + code));
+    }
+
+    @Test
+    void disclosureCannotConsumeTheRequestedAnswerSentences() {
+        String notice = "> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식(Parametric Knowledge)을 바탕으로 작성된 답변입니다. 최신 사실이나 공식 발표는 반드시 1차 출처를 직접 확인해 주세요.";
+        String body = "교내 규정집에서 신청 기한을 찾습니다. 규정에 적힌 날짜로 안내할 수 있습니다.";
+        String released = notice + "\n\n" + body;
+        var meta = new HashMap<String, Object>();
+        meta.put("finalAnswer.releaseAllowed", true);
+        meta.put("finalAnswer.releaseReason", "verification_insufficient_parametric_release");
+        String question = "쉬운 예로 두 문장만 설명해 주세요.";
+        assertEquals("[일반 지식 · 외부 근거 미확인] " + body,
+                ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, question, released + " 세 번째 문장입니다."));
+        assertEquals(released, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "설명해 줘", released));
+        meta.put("finalAnswer.releaseReason", "evidence_unverified_release");
+        assertEquals("[일반 지식 · 외부 근거 미확인] 교내 규정집에서 신청 기한을 찾습니다.",
+                ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "한 문장으로 답해 주세요.", released));
+        meta.put("finalAnswer.releaseAllowed", false);
+        assertEquals(released, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, question, released));
+    }
     private static final String QUESTION = "D_joint_demo_record.md에서 내부 코드명과 첫 시연일을 함께 알려주는 문장 한 줄을 "
             + "원문 그대로 인용하고, 문장 끝에 해당 문서의 실제 출처 표지 [D번호]를 표시해줘.";
     private static final String QUOTE = "\"AWX 데모 프로젝트의 내부 코드명은 은하수-7이고, 첫 시연일은 2026-10-15이다.\"";

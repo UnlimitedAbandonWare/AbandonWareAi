@@ -84,6 +84,29 @@ Report exits separately. Keep earlier passing receipts when their inputs still
 match. Reuse a SOL reviewer for a concrete counterexample and reserve Devin
 for independent, authorized QA. An empty queue needs neither.
 
+## Audit tool selection and artifact reuse
+
+- Count Git path touches by exact ref and window. Record hosted Actions run IDs,
+  step summaries and uploaded artifacts separately. Measure live tool executions
+  from client-specific completion events. A tool recommendation marked
+  `NOT_RUN` or a UAW `session-mention-proxy` contributes no executed or accepted
+  outcome. Compare success, acceptance, elapsed time and rework on joined runs
+  with the same task, command, inputs and acceptance criteria.
+- Use either `codex_turn_start_cli.py --ask` for intake or `dot_tool_pick.py
+  --task` for a standalone recommendation. Intake already calls the selector.
+  For lessons from prior Git work, use `git_experience_recall.py --ask <query>
+  --target <owned-path> --limit 3 --dedupe-provenance --compact` when the task
+  needs recall. Keep lookup cost out of general intake. Use a configured
+  fallback when the primary tool is unavailable and the fallback can answer
+  the same request. Respect the source owner's failure and retry rules.
+- Check the practical artifact reuse index before adding a tool. Keep scratch
+  data in the task's local output directory, execution and ownership receipts
+  with the managed run or journal, current instructions in their owning skill,
+  and durable findings in the repository's report or reference location.
+  For a prior validation, use `run_verified_command.py status --output <run-dir>` and
+  verify the command and source bindings before citing it. Record reused
+  evidence against its original run ID and fresh checks against their own IDs.
+
 ## Compare evidence, source and outcomes
 
 1. Choose the strongest repeated pattern and one falsifying check. Record the

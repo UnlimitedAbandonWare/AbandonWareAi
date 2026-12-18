@@ -9,6 +9,7 @@
 - **로컬 엔드포인트**: `http://127.0.0.1:18180/chat`
 - **공개 배포 엔드포인트**: `https://abandonwareai.kro.kr/chat`
 - **수정 기본값 (2026-11-21 사용자 결정)**: LLM, RAG, 모델 라우팅과 면접관·개발자에게 보여줄 채팅 기능은 공개 `/chat`과 그 운영 서버 `18180`을 기준으로 수정하고 검증합니다. 작업 전에 대상 URL, 포트, 현재 릴리스 해시를 확인합니다.
+- **런타임 관리 노트 (2026-12-16)**: `Start-RAG.bat`은 기본 `-ManagedMain -MetaDisplay` 모드의 Windows operator entry이고, main/dev/candidate 포트 `18180`/`18190`/`19950`은 `run/g2-runtime/manage.py`가 관리합니다. `manage.py ensure`는 manual-stop·pending-transaction 복구(`manage.py:1646-1666`), 이미 기동 중인 committed 릴리스 확인(`:1667-1673`), 미기동 시 committed 릴리스 재기동(`:1683-1687`)을 수행하며 Start-RAG 전체 계약(새 릴리스 빌드/배포 포함)과 동의어가 아닙니다.
 - **역할 및 판정 기준**:
   - 모든 "채팅 작동", "RAG 응답 정상", "모델 스트리밍 검증", "서버 부팅 완료" 판정은 반드시 본 `/chat` 엔드포인트의 응답 결과(HTTP 200, SSE 스트리밍, RAG 프롬프트 빌드 정상)를 기준으로 판정합니다.
 
@@ -31,7 +32,7 @@
 
 ## 3. 스마트 안경 HUD 렌더링 표면 (Wearable Secondary Surface)
 - **타겟 규격**: Meta Ray-Ban Display (MRBD) 우안 단안 600×600 LCOS HUD
-- **엔드포인트**: `http://127.0.0.1:18180/display/meta/index.html` (또는 Netty 18182 포트)
+- **엔드포인트**: `http://127.0.0.1:18180/assets/display/meta/index.html?preview=1` (또는 Netty 18182 포트의 해당 MRBD surface)
 - **규칙**:
   - T0 불변 앵커: 600×600 고정 뷰포트, 글자 수 280자 제한, URL 0개(제목/사이트명 텍스트만 표시).
   - 웹 링크 삽입 금지 및 다크 배경(`#000`) 고정.

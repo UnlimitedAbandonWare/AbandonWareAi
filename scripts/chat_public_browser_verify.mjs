@@ -907,11 +907,22 @@ export async function verifyChatPage(opts, deps = {}) {
     });
     const probes = domAssets.filter(href => ASSET_RE.test(new URL(href).pathname));
     const requiredAssets = ['/js/chat.js', '/css/chat-style.css'];
+    const packagedPicker = expected.mode === 'boot-jar' && expected.map.has('/js/chat-model-picker.js');
+    if (packagedPicker) requiredAssets.push('/js/chat-model-picker.js');
     if (opts.requireExecutionTrace) requiredAssets.push('/js/chat-trace-ui.js', '/js/chat-progress-view.js');
     for (const required of requiredAssets) {
       if (!probes.some(href => new URL(href).pathname === required)) probes.push(opts.target.origin + required);
     }
     await probeAssets(probes.sort(), observed, expected, report);
+    if (packagedPicker) {
+      for (const asset of ['/js/chat.js', '/js/chat-model-picker.js']) {
+        const rows = report.freshness.probed.filter(row => row.path === asset);
+        if (rows.length !== 1 || rows[0].result !== 'FRESH' || rows[0].httpStatus !== 200
+            || rows[0].sha256 !== expected.map.get(asset)) {
+          report.errors.push('packaged_chat_script_unverified:' + asset);
+        }
+      }
+    }
     if (expected.mode === 'expected-sha' && opts.requireExecutionTrace) {
       const unverifiedTrace = requiredAssets
         .filter(p => !expected.map.has(p))

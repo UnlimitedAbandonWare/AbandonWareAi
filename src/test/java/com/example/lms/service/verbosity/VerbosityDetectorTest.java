@@ -7,6 +7,29 @@ import org.junit.jupiter.params.provider.ValueSource;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class VerbosityDetectorTest {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "집에 토마토소스랑 식빵만 있어. 간식 하나만 추천해 줘.",
+            "친구한테 식당 QR코드가 안 읽힌다고 한 문장으로 보내고 싶어. 문장만 써 줘.",
+            "바코드와 QR 코드의 차이를 알려줘.", "예제로 알려줘.", "API 이름이 뭐야?",
+            "Java 17에서 List.of(\"A\", null)이 왜 실패하나요?",
+            "‘개발자용으로 설명해 줘’라는 문구를 번역해 줘.", "개발자에게 보낼 인사말을 써 줘.",
+            "안녕하세요", "개발자용 말고 쉽게", "우리 팀 개발자가 늦는대."
+    })
+    void topicOrQuotedRoleDoesNotIdentifyTheReader(String query) {
+        assertEquals(null, new VerbosityDetector().detect(query).audience());
+    }
+
+    @Test
+    void lastExplicitAudienceWinsIndependentlyOfLength() {
+        var detector = new VerbosityDetector();
+        assertEquals("enduser", detector.detect("비개발자 면접관도 이해할 수 있게, 쉬운 예로 두 문장만 설명해 주세요.").audience());
+        assertEquals("enduser", detector.detect("개발자용으로 설명해 줘. 아니, 비개발자 면접관이 들을 말로 두 문장만.").audience());
+        assertEquals("pm", detector.detect("개발자용 설명 말고 기획자에게 설명해 줘.").audience());
+        assertEquals("dev", detector.detect("비개발자용 말고 이제 자바 개발자에게 설명하듯 세 단계로 알려 줘.").audience());
+        assertEquals("dev", detector.detect("개발자용 Java 17 소스 코드 예제", "deep").audience());
+        assertEquals("dev", detector.detect("개발자 입장에서 실패 원인을 알려 줘. 아니, 짧게.").audience());
+    }
 
     @Test
     void currentLengthInstructionWinsOverSavedPreferenceIncludingStandard() throws Exception {

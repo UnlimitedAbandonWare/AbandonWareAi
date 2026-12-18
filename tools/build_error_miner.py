@@ -87,19 +87,25 @@ def scan_text(text: str):
                     entry["examples"].append(normalize_line(snippet))
     return hits
 
-def scan_file(path: str):
+def scan_file(path: str, *, strict=False):
     try:
         with open(path, 'r', encoding='utf-8', errors='ignore') as f:
             return scan_text(f.read())
     except Exception:
+        if strict:
+            raise
         return {}
 
-def scan_zip(zpath: str):
+def scan_zip(zpath: str, *, strict=False):
     results = {}
+    selected = set()
     with zipfile.ZipFile(zpath, 'r') as z:
         for name in z.namelist():
             low = name.lower()
             if any(low.endswith(ext) for ext in LOG_EXTS) or "build" in low or "error" in low:
+                if strict and name in selected:
+                    raise zipfile.BadZipFile("ambiguous duplicate log member")
+                selected.add(name)
                 try:
                     with z.open(name) as fh:
                         data = fh.read().decode('utf-8', errors='ignore')
@@ -107,14 +113,20 @@ def scan_zip(zpath: str):
                     if hits:
                         results[name] = hits
                 except Exception:
+                    if strict:
+                        raise
                     continue
     return results
 
-def collect_inputs(paths):
+def collect_inputs(paths, *, strict=False):
+    def walk_error(error):
+        if strict:
+            raise error
+
     inputs = []
     for p in paths:
         if os.path.isdir(p):
-            for root, dirs, files in os.walk(p):
+            for root, dirs, files in os.walk(p, onerror=walk_error):
                 for f in files:
                     low = f.lower()
                     if any(low.endswith(ext) for ext in LOG_EXTS) or "build" in low or "error" in low:
@@ -125,7 +137,24 @@ def collect_inputs(paths):
             inputs.append(p)
     return inputs
 
-def main(argv):
+def report_sources(report):
+    """Yield one hit map per log, including each selected ZIP member."""
+    for path, hits in report["files"].items():
+        yield "file", path, hits
+    for archive, members in report["zips"].items():
+        for member, hits in members.items():
+            yield "zip", f"{archive}!{member}", hits
+
+
+def report_examples(report):
+    for scope, name, hits in report_sources(report):
+        for code, data in hits.items():
+            for ex in data.get("examples", []):
+                yield {"scope": scope, "source": name, "code": code,
+                       "example": ex, "fp": sha1(code + "|" + ex)}
+
+
+def main(argv, *, strict=False):
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest='cmd', required=True)
     sc = sub.add_parser('scan')
@@ -145,17 +174,21 @@ def main(argv):
         )
         return 2
     outputs = {"summary": {}, "files": {}, "zips": {}}
-    inputs = collect_inputs(paths)
+    inputs = collect_inputs(paths, strict=strict)
+    if strict and not inputs:
+        raise FileNotFoundError("no matching input")
     for p in inputs:
+        if strict and (os.path.islink(p) or not os.path.isfile(p)):
+            raise OSError("invalid log input")
         if os.path.isfile(p) and p.lower().endswith('.zip'):
-            zres = scan_zip(p)
+            zres = scan_zip(p, strict=strict)
             if zres:
                 outputs["zips"][p] = zres
                 for _, hits in zres.items():
                     for code, data in hits.items():
                         outputs["summary"][code] = outputs["summary"].get(code, 0) + data["count"]
         elif os.path.isfile(p):
-            hits = scan_file(p)
+            hits = scan_file(p, strict=strict)
             if hits:
                 outputs["files"][p] = hits
                 for code, data in hits.items():
@@ -177,25 +210,20 @@ def main(argv):
         for row in summary_sorted: w.writerow([row["code"], row["count"]])
     # NDJSON of examples
     with open(base + ".ndjson", "w", encoding="utf-8") as f:
-        for scope, obj in (("file", outputs["files"]), ("zip", outputs["zips"])):
-            for name, hits in obj.items():
-                for code, data in hits.items():
-                    for ex in data.get("examples", []):
-                        rec = {"scope": scope, "source": name, "code": code, "example": ex, "fp": sha1(code + "|" + ex)}
-                        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        for rec in report_examples(outputs):
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     # Markdown
     with open(base + ".md", "w", encoding="utf-8") as f:
         f.write(f"# Build Error Patterns — Report\n\n")
         for row in summary_sorted:
             f.write(f"- **{row['code']}**: {row['count']}\n")
         f.write("\n---\n")
-        for scope, obj in (("file", outputs["files"]), ("zip", outputs["zips"])):
-            for name, hits in obj.items():
-                f.write(f"\n## {scope.upper()}: {name}\n")
-                for code, data in hits.items():
-                    f.write(f"\n### {code} ({data['count']})\n")
-                    for ex in data.get("examples", [])[:3]:
-                        f.write(f"\n> {ex}\n")
+        for scope, name, hits in report_sources(outputs):
+            f.write(f"\n## {scope.upper()}: {name}\n")
+            for code, data in hits.items():
+                f.write(f"\n### {code} ({data['count']})\n")
+                for ex in data.get("examples", [])[:3]:
+                    f.write(f"\n> {ex}\n")
     print("Wrote:", base + ".[json|csv|ndjson|md]")
     return 0
 

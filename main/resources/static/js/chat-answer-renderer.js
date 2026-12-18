@@ -176,6 +176,71 @@
     }
   }
 
+  function createAnswerParser(mathPlaceholder) {
+    const mathToken = (raw, tex, display) => ({ type: display ? "answerBlockMath" : "answerInlineMath", raw, tex, display });
+    const parser = new root.marked.Marked({ gfm: true, breaks: true, async: false });
+    parser.use({
+      extensions: [{
+        name: "answerBlockMath", level: "block",
+        start(src) {
+          // Keep inline escapes intact. A backslash math delimiter starts a block only on its own line.
+          const index = src.search(/\$\$|\r?\n(?=\\\[)/);
+          return index < 0 ? undefined : index;
+        },
+        tokenizer(src) {
+          const match = /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n|$)/.exec(src);
+          if (!match) return undefined;
+          const tex = match[1] ?? match[2];
+          // Leave an intervening Markdown fence to the block lexer.
+          if (/\n {0,3}(?:`{3,}[^`\n]*|~{3,}[^\n]*)(?=\n|$)/.test(tex)) return undefined;
+          return mathToken(match[0], tex, true);
+        },
+        renderer: mathPlaceholder
+      }, {
+        name: "answerInlineMath", level: "inline",
+        start(src) { const index = src.search(/\$(?!\$)|\\\(/); return index < 0 ? undefined : index; },
+        tokenizer(src) {
+          const match = /^(?:\$(?!\$)([^\n$]+?)\$(?![$\d])|\\\(([^\n]+?)\\\))/.exec(src);
+          return match ? mathToken(match[0], match[1] ?? match[2], false) : undefined;
+        },
+        renderer: mathPlaceholder
+      }, {
+        name: "answerPaddedStrong", level: "inline",
+        start(src) {
+          const index = src.search(/\*\*[ \t]+(?:[^*\r\n]+?)\*\*/);
+          return index < 0 ? undefined : index;
+        },
+        tokenizer(src) {
+          const match = /^\*\*[ \t]+([^*`\r\n]+?)[ \t]+\*\*(?!\*)/.exec(src);
+          if (!match) return undefined;
+          const text = match[1].trim();
+          return text ? { type: "answerPaddedStrong", raw: match[0], tokens: this.lexer.inlineTokens(text) } : undefined;
+        },
+        renderer(token) { return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'; }
+      }, {
+        name: "answerCjkBoundaryStrong", level: "inline",
+        start(src) {
+          const re = /\*\*(?![\s*])(`[^`\r\n]+`|(?:[^\r\n*`\\]|\*(?!\*))+?[\p{P}\p{S}])\*\*(?=[\p{L}\p{N}])/gu;
+          let m;
+          while ((m = re.exec(src))) {
+            let backslashes = 0;
+            for (let i = m.index - 1; i >= 0 && src[i] === "\\"; i -= 1) backslashes += 1;
+            if (backslashes % 2 === 0) return m.index;
+          }
+          return undefined;
+        },
+        tokenizer(src) {
+          const match = /^\*\*(?![\s*])(`[^`\r\n]+`|(?:[^\r\n*`\\]|\*(?!\*))+?[\p{P}\p{S}])\*\*(?=[\p{L}\p{N}])/u.exec(src);
+          if (!match) return undefined;
+          const text = match[1];
+          return text ? { type: "answerCjkBoundaryStrong", raw: match[0], tokens: this.lexer.inlineTokens(text) } : undefined;
+        },
+        renderer(token) { return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'; }
+      }]
+    });
+    return parser;
+  }
+
   function render(target, value) {
     const source = String(value ?? "");
     const doc = target.ownerDocument;
@@ -186,13 +251,12 @@
       return { mode: "plain" };
     }
     const math = [];
-    const mathToken = (raw, tex, display) => ({ type: display ? "answerBlockMath" : "answerInlineMath", raw, tex, display });
     const mathPlaceholder = token => {
       const index = math.push(token) - 1;
       return '<span data-chat-math="' + index + '"></span>';
     };
     try {
-      const parser = new root.marked.Marked({ gfm: true, breaks: true, async: false });
+      const parser = createAnswerParser(mathPlaceholder);
       parser.use({
         renderer: {
           html(token) {
@@ -211,60 +275,7 @@
             const href = safeLink(token.href, doc.baseURI);
             return href ? '<a href="' + escapeHtml(href) + '">' + escapeHtml(label) + '</a>' : escapeHtml(label);
           }
-        },
-        extensions: [{
-          name: "answerBlockMath", level: "block",
-          start(src) {
-            // Keep inline escapes intact. A backslash math delimiter starts a block only on its own line.
-            const index = src.search(/\$\$|\r?\n(?=\\\[)/);
-            return index < 0 ? undefined : index;
-          },
-          tokenizer(src) {
-            const match = /^(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n|$)/.exec(src);
-            return match ? mathToken(match[0], match[1] ?? match[2], true) : undefined;
-          },
-          renderer: mathPlaceholder
-        }, {
-          name: "answerInlineMath", level: "inline",
-          start(src) { const index = src.search(/\$(?!\$)|\\\(/); return index < 0 ? undefined : index; },
-          tokenizer(src) {
-            const match = /^(?:\$(?!\$)([^\n$]+?)\$(?!\$)|\\\(([^\n]+?)\\\))/.exec(src);
-            return match ? mathToken(match[0], match[1] ?? match[2], false) : undefined;
-          },
-          renderer: mathPlaceholder
-        }, {
-          name: "answerPaddedStrong", level: "inline",
-          start(src) {
-            const index = src.search(/\*\*[ \t]+(?:[^*\r\n]+?)\*\*/);
-            return index < 0 ? undefined : index;
-          },
-          tokenizer(src) {
-            const match = /^\*\*[ \t]+([^*`\r\n]+?)[ \t]+\*\*(?!\*)/.exec(src);
-            if (!match) return undefined;
-            const text = match[1].trim();
-            return text ? { type: "answerPaddedStrong", raw: match[0], tokens: this.lexer.inlineTokens(text) } : undefined;
-          },
-          renderer(token) { return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'; }
-        }, {
-          name: "answerCjkBoundaryStrong", level: "inline",
-          start(src) {
-            const re = /\*\*(?![\s*])((?:[^\r\n*`\\]|\*(?!\*))+?[\p{P}\p{S}])\*\*(?=[\p{L}\p{N}])/gu;
-            let m;
-            while ((m = re.exec(src))) {
-              let backslashes = 0;
-              for (let i = m.index - 1; i >= 0 && src[i] === "\\"; i -= 1) backslashes += 1;
-              if (backslashes % 2 === 0) return m.index;
-            }
-            return undefined;
-          },
-          tokenizer(src) {
-            const match = /^\*\*(?![\s*])((?:[^\r\n*`\\]|\*(?!\*))+?[\p{P}\p{S}])\*\*(?=[\p{L}\p{N}])/u.exec(src);
-            if (!match) return undefined;
-            const text = match[1];
-            return text ? { type: "answerCjkBoundaryStrong", raw: match[0], tokens: this.lexer.inlineTokens(text) } : undefined;
-          },
-          renderer(token) { return '<strong>' + this.parser.parseInline(token.tokens) + '</strong>'; }
-        }]
+        }
       });
       const fragment = root.DOMPurify.sanitize(parser.parse(source), {
         RETURN_DOM_FRAGMENT: true,
@@ -410,6 +421,8 @@
     }
   }
 
-  root.ChatAnswerRenderer = Object.freeze({ render, renderStreaming, enhance });
+  root.ChatAnswerRenderer = Object.freeze({
+    render, renderStreaming, enhance, lex: source => createAnswerParser().lexer(source)
+  });
 })(typeof globalThis !== "undefined" ? globalThis : this);
 

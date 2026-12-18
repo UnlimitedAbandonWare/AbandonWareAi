@@ -10,6 +10,8 @@ import com.example.lms.service.ChatHistoryService;
 import com.example.lms.service.SettingsService;
 import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.service.guard.GuardContext;
+import com.example.lms.service.trace.TraceHtmlBuilder;
+import com.example.lms.trace.TraceSnapshotStore;
 import com.example.lms.web.ClientOwnerKeyResolver;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -17,11 +19,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -261,6 +265,39 @@ class ChatApiMobileRestoreAndSearchFlagTest {
             assertEquals(2L, result.get("assistantMessageId"));
             assertEquals(Map.of("observedModel", "fixture-model"), result.get("diagnostics"));
         }
+    }
+
+    @Test
+    void truncatedOwnedTraceReturnsOnlyTheDurableSummary() {
+        var history = mock(ChatHistoryService.class);
+        var store = mock(TraceSnapshotStore.class);
+        var session = adminOwnedSession("alice");
+        String snapshotId = "12345678-1234-1234-1234-123456789abc";
+        String projection = "storageMode=durable_fallback\nassistantMessageId=2\nreason=fixture\nmethod=POST\n"
+                + "pathHash=none\ndiag.taa.version=s:v1\ndiag.taa.outcome=s:OK\ndiag.taa.outcome.risk=f:0.5\n"
+                + "diag.taa.topContributor.id=s:fixture\ndiag.taa.topContributor.group=s:web\n";
+        String pointer = "?TRACESNAP?" + snapshotId + "|v3|" + Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(projection.getBytes(StandardCharsets.UTF_8));
+        session.setMessages(List.of(assistant(2L),
+                ChatMessage.builder().id(3L).role("system").content(pointer).build()));
+        when(history.getSessionWithMessages(7L)).thenReturn(session);
+        when(store.get(snapshotId)).thenReturn(Optional.of(new TraceSnapshotStore.TraceSnapshot(snapshotId,
+                1L, null, null, "7", null, null, "fixture", "POST", null, 200, null,
+                false, 0, Map.of(), Map.of(), Map.of(), "<p>incomplete fixture</p>", true)));
+        var controller = controller(history, mock(ClientOwnerKeyResolver.class));
+        ReflectionTestUtils.setField(controller, "traceSnapshotStore", store);
+        ReflectionTestUtils.setField(controller, "traceHtmlBuilder", new TraceHtmlBuilder(null));
+
+        var owned = controller.getSessionTraceHtml(7L, snapshotId, adminAuth("alice"), "html");
+        assertEquals(HttpStatus.OK, owned.getStatusCode());
+        assertEquals("durable_projection", owned.getHeaders().getFirst("X-Trace-Storage"));
+        assertEquals("true", owned.getHeaders().getFirst("X-Trace-Truncated"));
+        var html = assertInstanceOf(String.class, owned.getBody());
+        assertTrue(html.contains("trace-ablation-saved"));
+        assertTrue(html.contains("risk=0.500"));
+        assertFalse(html.contains("incomplete fixture"));
+        assertEquals(HttpStatus.NOT_FOUND,
+                controller.getSessionTraceHtml(7L, snapshotId, adminAuth("root"), "html").getStatusCode());
     }
 
     private static ChatSession adminOwnedSession(String ownerName) {

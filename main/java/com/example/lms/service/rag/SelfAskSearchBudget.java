@@ -97,6 +97,11 @@ public final class SelfAskSearchBudget {
         return query != null && !query.isBlank() && expansionHashes.contains(logicalQueryHash(query));
     }
 
+    public synchronized boolean isSoleBaseQuery(String query) {
+        return query != null && !query.isBlank() && expansionHashes.isEmpty()
+                && queryHashes.size() == 1 && queryHashes.contains(logicalQueryHash(query));
+    }
+
     private String logicalQueryHash(String query) {
         String hash = queryHash(query);
         return queryAliases.getOrDefault(hash, hash);

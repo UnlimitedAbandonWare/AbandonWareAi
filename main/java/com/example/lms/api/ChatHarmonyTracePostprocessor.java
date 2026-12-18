@@ -19,6 +19,9 @@ import java.util.regex.Pattern;
 
 final class ChatHarmonyTracePostprocessor {
     private static final int BALANCED_MIN_CHARS = 40;
+    private static final Pattern CODE_ONLY_END = Pattern.compile(
+            "(?<![\\p{L}\\p{N}_])코드(?:\\s*블록(?:\\s*(?:하나|한\\s*개|1개))?)?(?:으?로)?만"
+                    + "(?:\\s*(?:보여|작성해|출력해))?(?:\\s*(?:줘|주세요))?[.!\\s]*$");
     private static final Pattern USER_TOKEN = Pattern.compile("[\\p{L}\\p{Nd}]{2,}");
     private static final Pattern PUBLIC_CITATION_MARKER =
             Pattern.compile("(?<![A-Za-z0-9])\\[(?:W|V|D)\\d{1,3}](?![A-Za-z0-9])");
@@ -221,7 +224,18 @@ final class ChatHarmonyTracePostprocessor {
             answer = citationCleaned;
         }
         int requestedSentenceCount = requestedSentenceCount(userQuery);
+        String notice = generalKnowledgePrefix(meta, text);
         if (requestedSentenceCount <= 0) {
+            // The evidence panel retains the release status. Only unwrap a complete, single code block.
+            if (!notice.isEmpty() && CODE_ONLY_END.matcher(
+                    com.example.lms.gptsearch.decision.ConstraintRoutingResolver.stripQuotedAndCodeSpans(userQuery)).find()) {
+                String code = text.substring(notice.length()).strip();
+                if (code.startsWith("```") && code.endsWith("\n```") && code.indexOf("```", 3) == code.length() - 3
+                        && !code.substring(code.indexOf('\n'), code.length() - 3).isBlank()) {
+                    traceShape(meta, true, "single_code_block", text.length(), code.length(), sentenceCount(text), 1);
+                    return code;
+                }
+            }
             return answer;
         }
         boolean evidenceFallback = evidenceFallbackDiagnosticAnswer(text);
@@ -231,6 +245,20 @@ final class ChatHarmonyTracePostprocessor {
             traceShape(meta, true, "conditional_hold_user_request",
                     text.length(), "HOLD".length(), originalSentenceCount, 1);
             return "HOLD";
+        }
+        // Keep the disclosure visible without spending the user's sentence budget on it.
+        if (!notice.isEmpty()) {
+            String body = text.substring(notice.length()).strip();
+            String shaped = firstUserFacingSentences(body, requestedSentenceCount, userQuery,
+                    evidenceFallback, finalEvidence);
+            if (shaped != null && !shaped.isBlank()) {
+                String label = notice.startsWith("> ⚠️ 주의") ? "[일반 지식 · 외부 근거 미확인] "
+                        : "[General knowledge · externally unverified] ";
+                String result = label + shaped;
+                traceShape(meta, true, "bounded_general_knowledge_notice",
+                        text.length(), result.length(), originalSentenceCount, sentenceCount(result));
+                return result;
+            }
         }
         if (originalSentenceCount <= requestedSentenceCount && text.length() <= maxSatisfiedAnswerChars(requestedSentenceCount)) {
             if (containsMarkdownHeading(text)) {
@@ -836,6 +864,18 @@ final class ChatHarmonyTracePostprocessor {
                 || containsStandaloneKoreanPhrase(lower, "\ud55c\ubb38\uc7a5")
                 || containsStandaloneKoreanPhrase(lower, "\ud55c \uc904")
                 || containsStandaloneKoreanPhrase(lower, "\ud55c\uc904");
+    }
+
+    private static String generalKnowledgePrefix(Map<String, Object> meta, String text) {
+        if (meta == null || !Boolean.TRUE.equals(meta.get("finalAnswer.releaseAllowed"))) return "";
+        Object reason = meta.get("finalAnswer.releaseReason");
+        if (!"verification_insufficient_parametric_release".equals(reason)
+                && !"evidence_unverified_release".equals(reason)) return "";
+        String ko = "> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식(Parametric Knowledge)을 바탕으로 작성된 답변입니다. 최신 사실이나 공식 발표는 반드시 1차 출처를 직접 확인해 주세요.\n\n";
+        String en = "> ⚠️ Note: This explanation is based on general model knowledge. Check current facts against primary sources.\n\n";
+        if (text.startsWith(ko)) return ko;
+        if (text.startsWith(en)) return en;
+        return "";
     }
 
     private static int requestedSentenceCount(String query) {
@@ -2080,6 +2120,15 @@ final class ChatHarmonyTracePostprocessor {
     // only when a lowercase word follows, so a genuine clause end after them still counts.
     private static boolean isSentenceBoundary(String text, int index) {
         char c = text.charAt(index);
+        // Quoted punctuation followed by a Korean reporting particle belongs to the outer sentence.
+        if (".!?。！？".indexOf(c) >= 0 && index + 1 < text.length()
+                && "\"'”’」』".indexOf(text.charAt(index + 1)) >= 0) {
+            int next = index + 2;
+            while (next < text.length() && (text.charAt(next) == ' ' || text.charAt(next) == '\t')) next++;
+            if (text.startsWith("라고", next) || text.startsWith("라는", next) || text.startsWith("라며", next)) {
+                return false;
+            }
+        }
         if (c == '.' && index > 0 && index + 1 < text.length()
                 && Character.isDigit(text.charAt(index - 1)) && Character.isDigit(text.charAt(index + 1))) {
             return false;
