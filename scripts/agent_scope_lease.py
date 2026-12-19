@@ -1139,20 +1139,40 @@ def load_claim(root: Path, task_id: str, topic: str) -> dict:
     return claim
 
 
-def task_claims(root: Path, task_id: str) -> list:
+def task_claims(root: Path, task_id: str, *, strict=False, topic=None) -> list:
     folder = root / BASE / task_id
+    if strict and _unsafe_ancestor(folder):
+        raise ScopeError("scope-claim-path-unsafe")
     out = []
-    if not folder.is_dir():
+    try:
+        paths = ([claim_file(root, task_id, topic)] if topic else
+                 sorted(p for p in folder.iterdir() if p.match("scope-claim-*.json")))
+    except FileNotFoundError:
         return out
-    for path in sorted(folder.glob("scope-claim-*.json")):
+    except OSError:
+        if strict:
+            raise ScopeError("scope-claim-unavailable")
+        return out
+    for path in paths:
         try:
+            if strict and _unsafe_ancestor(path):
+                raise ScopeError("scope-claim-path-unsafe")
             doc = json.loads(path.read_bytes())
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            if strict and not topic:
+                raise ScopeError("scope-claim-unavailable")
             continue
-        if doc.get("schemaVersion") == CLAIM_SCHEMA and doc.get("taskId") == task_id:
+        except (OSError, ValueError, RecursionError):
+            if strict:
+                raise ScopeError("scope-claim-unavailable")
+            continue
+        if (isinstance(doc, dict) and doc.get("schemaVersion") == CLAIM_SCHEMA
+                and doc.get("taskId") == task_id
+                and (not topic or doc.get("topic") == topic)):
             out.append(doc)
+        elif strict:
+            raise ScopeError("scope-claim-invalid")
     return out
-
 
 def pick_claim(root: Path, task_id: str, topic=None) -> dict:
     claims = [c for c in task_claims(root, task_id) if not c.get("released")]
@@ -1169,11 +1189,24 @@ def pick_claim(root: Path, task_id: str, topic=None) -> dict:
     return claims[0]
 
 
-def save_claim(root: Path, claim: dict) -> None:
+def save_claim(root: Path, claim: dict, *, expected=None) -> None:
+    from owned_file_lock import OwnerLockBusy, owned_file_lock
+
     path = claim_file(root, claim["taskId"], claim["topic"])
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(claim, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    if _unsafe_ancestor(path):
+        raise ScopeError("scope-claim-path-unsafe")
+    try:
+        with owned_file_lock(path.with_suffix(".write.lock"), timeout=2):
+            if expected is not None and load_claim(root, claim["taskId"], claim["topic"]) != expected:
+                raise ScopeError("scope-claim-generation-changed")
+            tmp = path.with_name(path.name + "." + uuid4().hex + ".tmp")
+            try:
+                tmp.write_text(json.dumps(claim, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+    except OwnerLockBusy as error:
+        raise ScopeError("scope-claim-write-busy") from error
 
 
 _NAME_SORT_KEY = str.lower if os.name == "nt" else (lambda text: text)
@@ -1482,7 +1515,7 @@ def lease_summary(root: Path, use_cache=True) -> dict:
             pass  # unexpected fast-reader failure -> keep the ps1 observer
     proc = run_ps(root, "status", want_json=True)
     summary = parse_json_lines(proc.stdout)
-    if summary is None:
+    if proc.returncode != 0 or not isinstance(summary, dict):
         raise ScopeError("lease-evidence-unavailable")
     return summary
 
@@ -1768,7 +1801,7 @@ def cmd_claim(root: Path, args) -> int:
     }
     try:
         save_claim(root, claim)
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ScopeError, ValueError, TypeError) as error:
         if not release_unpublished():
             raise ScopeError("claim-save-failed:cleanup-unconfirmed") from error
         raise
@@ -1860,44 +1893,100 @@ def release_journal_close(root: Path, args, lease_failed: bool, reason: str,
     return result
 
 
+def release_inventory(root: Path) -> list:
+    """Observe the native ledger without a status cache."""
+    summary = lease_summary(root, use_cache=False)
+    rows = summary.get("sourceLeases") if isinstance(summary, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ScopeError("lease-evidence-unavailable")
+    # Path.glob() in the fast reader can suppress traversal errors. Supplement
+    # the status count with a strict enumeration before accepting absence.
+    locks = root / _LEASE_LOCKS_REL
+    if _unsafe_ancestor(locks):
+        raise ScopeError("lease-evidence-unavailable")
+    try:
+        with os.scandir(locks) as entries:
+            count = sum(entry.name.lower().endswith(".lock") for entry in entries)
+    except FileNotFoundError:
+        count = 0
+    if count != len(rows):
+        raise ScopeError("lease-evidence-unavailable")
+    return rows
+
+
 def cmd_release(root: Path, args, reason: str) -> int:
     wanted = getattr(args, "topic", None)
-    claims = [c for c in task_claims(root, args.task)
-              if not c.get("released") and (not wanted or c.get("topic") == wanted)]
+    expected_id = getattr(args, "lease_id", None)
+    task_hash = _sha256_text(args.task)
     results, released_topics = [], []
-    for claim in claims:
-        proc = run_ps(root, "end", topic=claim["topic"], owner=claim["ownerId"],
-                      fingerprint=claim["fingerprint"],
-                      release_disposition="abort" if reason == "abort" else None)
-        ok = proc.returncode == 0
-        results.append({"topic": claim["topic"], "released": ok,
-                        "exitCode": proc.returncode,
-                        "detail": (proc.stdout + proc.stderr).strip()[-200:]})
-        if ok:
-            claim["released"] = True
-            claim["releasedAtUtc"] = utcnow()
-            claim["releaseReason"] = reason
-            save_claim(root, claim)
+    completed = []
+    blocked_reason = None
+    own_leases_remain = False
+    claims = []
+    try:
+        if expected_id and (not wanted or not _LEASE_ID_HEX32.fullmatch(expected_id)):
+            raise ScopeError("lease-id-requires-topic")
+        records = task_claims(root, args.task, strict=True, topic=wanted)
+        claims = [c for c in records if not c.get("released")]
+        if expected_id and not any(c.get("leaseId") == expected_id for c in records):
+            raise ScopeError("lease-identity-changed")
+        for claim in claims:
+            if not (_HASH_HEX64.fullmatch(str(claim.get("fingerprint") or ""))
+                    and claim.get("topic") and claim.get("ownerId")):
+                raise ScopeError("scope-claim-identity-unavailable")
+            proc = run_ps(root, "end", topic=claim["topic"], owner=claim["ownerId"],
+                          fingerprint=claim["fingerprint"],
+                          release_disposition="abort" if reason == "abort" else None)
+            result = {"topic": claim["topic"], "released": False,
+                      "exitCode": proc.returncode,
+                      "detail": (proc.stdout + proc.stderr).strip()[-200:]}
+            results.append(result)
+            if proc.returncode == 0:
+                completed.append((claim, result))
+
+        after = release_inventory(root)
+        for claim, result in completed:
+            if any((claim.get("leaseId") and row.get("leaseId") == claim["leaseId"]) or
+                   (row.get("topic") == claim["topic"] and
+                    (row.get("taskIdHash") == task_hash or row.get("status") == "corrupt"))
+                   for row in after):
+                result["reason"] = "lease-still-present-or-unverified"
+                continue
+            save_claim(root, dict(claim, released=True, releasedAtUtc=utcnow(), releaseReason=reason),
+                       expected=claim)
+            result["released"] = True
             released_topics.append(claim["topic"])
+
+        remaining = [row for row in after
+                     if row.get("taskIdHash") == task_hash or row.get("status") == "corrupt"]
+        lease_ids = {c["leaseId"] for c in records if c.get("leaseId")}
+        if any((not wanted or row.get("topic") == wanted or row.get("topic") == "source-edit-locks")
+               for row in remaining) or any(row.get("leaseId") in lease_ids for row in after):
+            blocked_reason = "lease-still-present-or-unverified"
+        own_leases_remain = bool(args.close_result) and (
+            bool(remaining) or any(not c.get("released")
+                                   for c in task_claims(root, args.task, strict=True)))
+    except (ScopeError, OSError, ValueError) as error:
+        blocked_reason = str(error) if isinstance(error, ScopeError) else "lease-evidence-unavailable"
+
     if released_topics:
         kind = "hold" if reason == "abort" else "change"
         note = args.note or f"scope lease(s) released ({reason}): {','.join(released_topics)}"
         journal_note(root, args.task, kind, note,
                      [claim_ref(args.task, t) for t in released_topics])
-    failed = [r for r in results if not r["released"]]
-    own_leases_remain = bool(args.close_result) and any(
-        not claim.get("released") for claim in task_claims(root, args.task))
-    journal_close = release_journal_close(root, args, bool(failed), reason,
+    failed = bool(blocked_reason or any(not r["released"] for r in results))
+    journal_close = release_journal_close(root, args, failed, reason,
                                           own_leases_remain=own_leases_remain)
     receipt = {"schemaVersion": SCHEMA, "action": reason, "taskId": args.task,
                "released": not failed, "topics": released_topics, "results": results,
                "journalClose": journal_close}
-    if not claims:
+    if blocked_reason:
+        receipt["reason"] = blocked_reason
+    if not claims and not failed:
         receipt["alreadyReleased"] = True
     print(json.dumps(receipt, ensure_ascii=True))
     close_failed = bool(args.close_result) and not journal_close["closed"]
     return 6 if failed or close_failed else 0
-
 
 def cmd_recover(root: Path, args) -> int:
     proc = run_ps(root, "recover")
@@ -2050,6 +2139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("done", help="release lease(s) on completion (+journal note)")
     p.add_argument("--task", required=True)
     p.add_argument("--topic", help="release only this claim (default: all unreleased)")
+    p.add_argument("--lease-id", help="release only this acquisition; requires --topic")
     p.add_argument("--note")
     p.add_argument("--close-result", choices=("verified", "partial", "blocked", "superseded"))
     p.add_argument("--summary")
@@ -2060,6 +2150,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("abort", help="release lease(s) on abandon (+journal hold note)")
     p.add_argument("--task", required=True)
     p.add_argument("--topic", help="release only this claim (default: all unreleased)")
+    p.add_argument("--lease-id", help="release only this acquisition; requires --topic")
     p.add_argument("--note")
     p.add_argument("--close-result", choices=("abandoned", "blocked", "partial"))
     p.add_argument("--summary")

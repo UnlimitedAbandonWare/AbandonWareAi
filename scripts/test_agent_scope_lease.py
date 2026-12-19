@@ -746,6 +746,106 @@ class AgentScopeLeaseTests(unittest.TestCase):
         self.assertTrue(row["acquired"])
         self.call("done", "--task", row["taskId"], expect=0)
 
+    def test_done_missing_claim_cannot_report_release_or_close(self):
+        claimed = self.claim()
+        task_dir = self.root / _scope.BASE / claimed["taskId"]
+        claim = _scope.claim_file(self.root, claimed["taskId"], claimed["topic"])
+        claim.unlink()
+        proc, row = self.call("done", "--task", claimed["taskId"],
+                              "--close-result", "verified")
+        self.assertEqual(proc.returncode, 6)
+        self.assertFalse(row["released"])
+        self.assertFalse(row["journalClose"]["closed"])
+        self.assertEqual(json.loads((task_dir / "journal.json").read_bytes())["status"],
+                         "in_progress")
+
+    def test_done_expected_lease_id_limits_same_task_topic_replacement(self):
+        claimed = self.claim()
+        claim_file = _scope.claim_file(self.root, claimed["taskId"], claimed["topic"])
+        old_id = json.loads(claim_file.read_bytes())["leaseId"]
+        self.call("done", "--task", claimed["taskId"], expect=0)
+        self.call("claim", "--agent", "devin", "--task", claimed["taskId"],
+                  "--topic", claimed["topic"], "--path", "target.txt", expect=0)
+        lease_file = self.root / "__patch_drop__/source-edit-locks" / (claimed["topic"] + ".lock") / "lease.json"
+        before = lease_file.read_bytes()
+        proc, row = self.call("done", "--task", claimed["taskId"], "--topic", claimed["topic"],
+                              "--lease-id", old_id)
+        self.assertEqual(proc.returncode, 6)
+        self.assertFalse(row["released"])
+        self.assertEqual(lease_file.read_bytes(), before)
+
+    def test_done_exit_zero_with_live_lease_preserves_claim_and_journal(self):
+        claimed = self.claim()
+        path = _scope.claim_file(self.root, claimed["taskId"], claimed["topic"])
+        before = path.read_bytes()
+        fake = SimpleNamespace(returncode=0, stdout="", stderr="")
+        original = self._run_ps
+
+        def exit_zero(root, action, **kwargs):
+            return fake if action == "end" else original(root, action, **kwargs)
+
+        with mock.patch.object(self, "_run_ps", exit_zero):
+            proc, row = self.call("done", "--task", claimed["taskId"],
+                                  "--close-result", "verified")
+        self.assertEqual(proc.returncode, 6)
+        self.assertFalse(row["released"])
+        self.assertFalse(row["journalClose"]["closed"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_done_cannot_assume_release_on_incomplete_inventory(self):
+        claimed = self.claim()
+        path = _scope.claim_file(self.root, claimed["taskId"], claimed["topic"])
+        path.unlink()
+        with mock.patch.object(_scope, "lease_summary", return_value={"sourceLeases": []}):
+            proc, receipt = self.call("done", "--task", claimed["taskId"],
+                                      "--close-result", "verified")
+        self.assertEqual(proc.returncode, 6)
+        self.assertFalse(receipt["released"])
+        self.assertNotIn("alreadyReleased", receipt)
+        self.assertFalse(receipt["journalClose"]["closed"])
+
+
+    def test_done_corrupt_claim_cannot_close(self):
+        claimed = self.claim()
+        path = _scope.claim_file(self.root, claimed["taskId"], claimed["topic"])
+        path.write_text("corrupt claim", encoding="utf-8")
+        proc, row = self.call("done", "--task", claimed["taskId"],
+                              "--close-result", "verified")
+        self.assertEqual(proc.returncode, 6)
+        self.assertFalse(row["released"])
+        self.assertFalse(row["journalClose"]["closed"])
+
+    def test_release_does_not_renew_or_end_successor_and_keeps_third_lease(self):
+        first = self.claim()
+        first_claim = _scope.claim_file(self.root, first["taskId"], first["topic"])
+        first_record = json.loads(first_claim.read_bytes())
+        other = self.foreign_lease("unrelated", ["other.txt"], expired=False)
+        other_bytes = other.read_bytes()
+        self.call("check", "--path", "target.txt", expect=7)
+        _, blocked = self.call("claim", "--agent", "sol", "--topic", first["topic"],
+                               "--path", "target.txt", expect=7)
+        self.assertFalse(blocked["acquired"])
+        self.call("done", "--task", first["taskId"], "--topic", first["topic"], expect=0)
+        _, successor = self.call("claim", "--agent", "sol", "--task", blocked["taskId"],
+                                 "--topic", first["topic"],
+                                 "--path", "target.txt", expect=0)
+        live = self.root / "__patch_drop__/source-edit-locks" / (first["topic"] + ".lock") / "lease.json"
+        live_bytes = live.read_bytes()
+        self.assertNotEqual(first_record["leaseId"], json.loads(live_bytes)["leaseId"])
+        proc = self._run_ps(self.root, "heartbeat", topic=first["topic"],
+                            owner=first_record["ownerId"], fingerprint=first["fingerprint"])
+        self.assertEqual(proc.returncode, 3)
+        proc = self._run_ps(self.root, "end", topic=first["topic"],
+                            owner=first_record["ownerId"], fingerprint=first["fingerprint"])
+        self.assertEqual(proc.returncode, 3)
+        self.assertEqual(live.read_bytes(), live_bytes)
+        self.call("verify", "--task", successor["taskId"], expect=0)
+        (self.root / "target.txt").write_text("fixture successor edit\n", encoding="utf-8")
+        self.call("done", "--task", successor["taskId"], "--topic", first["topic"], expect=0)
+        self.call("check", "--path", "target.txt", expect=0)
+        self.assertEqual(other.read_bytes(), other_bytes)
+
+
     def test_done_retries_journal_close_after_release_only(self):
         claimed = self.claim()
         journal_path = (self.root / "data" / "agent-handoff" / "codex-autonomy"
