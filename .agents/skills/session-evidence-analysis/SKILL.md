@@ -11,14 +11,17 @@ the user opts out, or the request asks only for help or an example.
 
 ## Collect one bounded snapshot per selected client
 
+Confirm a project-only source first. Skip personal session trees and reuse an
+existing snapshot for identical inputs and scope. Choose one Codex collector.
+
 ```powershell
-python -B scripts/codex_session_friction.py --tool-summary --days 3 --max-files 24 --tail-kib 1024 --incremental
+python -B scripts/codex_session_friction.py --sessions-dir "<project-session-dir>" --tool-summary --days 3 --max-files 24 --tail-kib 1024 --incremental
 python -B scripts/agy_desktop_session_patterns.py --days 7 --max-files 24 --max-bytes-per-file 1048576 --incremental
 ```
 
 - **Codex** uses rollout filename dates. Report completed command and MCP events,
   failure classes, recorded command durations, repeated script calls and duplicate IDs.
-  Use `codex_efficiency_audit.py --json --days 3 --max-files 24` for compaction, waiting, repeat failures or doc reads. Classify failures (8 causes + false-success) via `python -B scripts/tool_failure_classifier.py audit-workspace --json` (`agy_turn_cockpit(focus="tools:health")`); never disable plugins on `401/403/429`. See [CLI quickstart](../../../docs/kb/SESSION-CLI-QUICKSTART.md) for read proxies and token-snapshot coverage. A task completion event does not prove acceptance.
+  Use `codex_efficiency_audit.py --sessions-dir "<project-session-dir>" --json --days 3 --max-files 24 --tail-kib 1024` for compaction, waiting, repeat failures or doc reads. Classify failures via `python -B scripts/tool_failure_classifier.py audit-workspace --json`. Stop the affected provider on `401/403/429` without replay. See [CLI quickstart](../../../docs/kb/SESSION-CLI-QUICKSTART.md) for read proxies and token-snapshot coverage.
 - **Antigravity** selects registered demo-1 transcripts by modification time.
   Report declared calls, positional step matches by status, missing matches,
   and repeated identical arguments for supported tools. A `RUNNING` status is
@@ -30,6 +33,18 @@ python -B scripts/agy_desktop_session_patterns.py --days 7 --max-files 24 --max-
   the same registration cohort. Report queued, native start, return, accepted,
   rework and queue wait with their own denominators. Ambiguous exact-ID rows
   reduce coverage. Use accepted work and matched timing for any efficiency claim.
+  Divide independently accepted tasks by unique registrations. Record first
+  submissions and rework separately. A failed run with a wrapper start counted
+  twice before the fix. Replay gives one registration, one failure and zero
+  acceptances. Require explicit native start evidence. Check the original ID
+  after a timeout or uncertain delivery and count a late return once.
+
+Treat `uses` as mentions. Report `linkedResults`, `linkedFailures` and
+`unpairedCalls` separately. Two questions containing “invalid hunk” previously
+opened a circuit. Replay keeps it closed while two linked failures still
+trigger protection. Reject the rule if either control regresses. Keep the
+latest valid cumulative token snapshot per session (100 then 160 gives 160).
+Leave missing totals unknown and never apportion them by skill mentions.
 
 Keep raw prompts, outputs, private paths, native session and tool IDs local.
 Share counts, coverage, timing, hashes and structured failure classes. Report
