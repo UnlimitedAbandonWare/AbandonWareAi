@@ -1,11 +1,3 @@
 {
-".agents/skills/demo1-browser-quality/SKILL.md":{"status":"M"},
-".agents/skills/demo1-browser-quality/scripts/campaign.py":{"importerCandidateCount":1,"importerCandidates":[".agents/skills/demo1-browser-quality/scripts/test_campaign.py"],"modifiedPythonSymbols":["report_for"],"status":"M"},
-".agents/skills/demo1-browser-quality/scripts/campaign_core.py":{"importerCandidateCount":1,"importerCandidates":[".agents/skills/demo1-browser-quality/scripts/campaign.py"],"modifiedPythonSymbols":["execute","execute_sample"],"status":"M"},
-".agents/skills/demo1-browser-quality/scripts/campaign_report.py":{"addedSymbols":["chat_metrics","fault_suite","read_chat_receipt"],"importerCandidateCount":1,"importerCandidates":[".agents/skills/demo1-browser-quality/scripts/campaign.py"],"modifiedPythonSymbols":["config_for_run","json_tail","report_for"],"status":"M"},
-".agents/skills/demo1-browser-quality/scripts/test_campaign.py":{"addedSymbols":["ChatReceiptTest","cell","evaluate","receipt","runner","setUp","test_cut_evidence_differs_from_runner_absence","test_duplicate_error_late_cannot_replace_cancel_late","test_explicit_unobserved_failure_is_fail","test_invalid_receipts_have_no_score","test_mismatched_summary_cannot_read_claimed_path","test_sample_binds_receipt_to_its_own_ledger","test_scenario_coverage_and_order"],"status":"M"},
-".agents/skills/demo1-session-friction-audit/SKILL.md":{"status":"M"},
-".agents/skills/session-evidence-analysis/SKILL.md":{"status":"M"},
-"scripts/agent_scope_lease.py":{"addedSymbols":["release_inventory"],"importerCandidateCount":28,"importerCandidates":["scripts/agent_change_plane.py","scripts/agent_coord_watch.py","scripts/agent_session_conflict_resolver.py","scripts/agent_worktree.py","scripts/codex_parallel_lib.py","scripts/conditional_local_git.py","scripts/git_backlog_triage.py","scripts/git_ship_concurrency.py","scripts/lease_conflict_autoflow.py","scripts/orch/common.py"],"modifiedPythonSymbols":["build_parser","cmd_claim","cmd_release","lease_summary","save_claim","task_claims"],"status":"M"},
-"scripts/test_agent_scope_lease.py":{"addedSymbols":["exit_zero","test_done_cannot_assume_release_on_incomplete_inventory","test_done_corrupt_claim_cannot_close","test_done_exit_zero_with_live_lease_preserves_claim_and_journal","test_done_missing_claim_cannot_report_release_or_close","test_release_does_not_renew_or_end_successor_and_keeps_third_lease"],"modifiedPythonSymbols":["AgentScopeLeaseTests"],"status":"M"}
+
 }
