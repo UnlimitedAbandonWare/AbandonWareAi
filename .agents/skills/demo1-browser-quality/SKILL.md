@@ -37,6 +37,23 @@ node .agents/skills/demo1-browser-quality/scripts/preview.cjs g2 --live --check
 - 최종 응답에서 `gpt-6-luna`와 `chatgpt_oauth`를 관측했을 때 양쪽 렌즈에 답을 표시한다. `--check`는 고정 검증용 입력으로 일반 답변, 후속 답변, 검색을 켠 답변의 표시와 시간을 기록한다. 보고서의 `evidenceCount`는 응답이 제공한 근거 수다.
 - 이 프리뷰는 로컬 일반 채팅의 완료 응답을 G2 화면에 표시한다. Native Add Agent 연결, 실제 안경과 마이크·스피커는 해당 표면에서 확인한다.
 
+## 오프라인 채팅 오류·취소 검사
+
+두 사례만 확인할 때는 새 작업 폴더에 아래 JSON을 UTF-8로 저장하고 `$cfg`에 그 경로를 지정한다. 기본 설정이 없어도 전체 설정을 복원하거나 운영 서버에 접속할 필요가 없다.
+
+```json
+{"suites":[{"id":"fault","title":"오류와 취소 뒤에 도착한 응답 확인","tool":"scripts/chat_ui_browser_fault_fixture.js","purpose":"none","estGenerations":0,"scenarios":["error-late","cancel-late"]}]}
+```
+
+```powershell
+$round = 'awx-' + [guid]::NewGuid().ToString('N').Substring(0,12)
+node scripts/codex_browser_agent.js --offline-synthetic --only fault --suites $cfg --run $round --ledger "var/$round/browser" --evidence-stage source
+```
+
+제출 전에 감시를 시작한다. 오류는 스트림 1회와 오류 표시를, 취소는 스트림 1회, 첫 응답과 중지 가능 상태, 확인 응답, 취소 요청과 입력창 복구를 대조한다. 늦은 표식의 순간 노출도 실패다. 두 화면에서 연결이 먼저 닫혔다면 늦은 프레임 전송은 미관측으로 남긴다. 최초 표시와 오류·취소 확인 시간은 캡처 포함 검사 시간과 구분한다.
+
+등록에 실패해도 필수 분모는 2다. 같은 실행과 결과 경로, 각 시나리오 1회, 종료 코드, PNG 두 장의 검증을 확인한다. 오류 2건을 100점으로 인정했던 반례와 명시적 조작 실패는 재검사에서 모두 `FAIL`이고 점수는 `null`이다. 설정 누락·미실행과 손상된 근거의 사유를 구별한다. 유효한 두 사례가 거부되거나 중복이 통과하면 판정 변경을 철회한다.
+
 ## 전체 벤치마크
 
 프로젝트 루트에서 실행한다. Chromium은 영역마다 새 브라우저 컨텍스트를 열고 합성 입력을 사용한다.

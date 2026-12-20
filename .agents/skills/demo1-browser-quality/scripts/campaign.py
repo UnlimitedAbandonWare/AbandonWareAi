@@ -63,8 +63,10 @@ def config_for_run(run: Path) -> Path:
     return _config_for_run(ROOT, CONFIG, run, write_json, input_hashes)
 
 
-def report_for(group: str, expected: int, code: int, output: str) -> dict:
-    return _report_for(group, expected, code, output, ROOT, LAYERS, EXPECTED_CHECKS)
+def report_for(group: str, expected: int, code: int, output: str, *,
+               chat_run: str | None = None, chat_evidence: Path | None = None) -> dict:
+    return _report_for(group, expected, code, output, ROOT, LAYERS, EXPECTED_CHECKS,
+                       chat_run=chat_run, chat_evidence=chat_evidence)
 
 
 def sample(run: Path, config: Path, seq: int, planned: int) -> dict:

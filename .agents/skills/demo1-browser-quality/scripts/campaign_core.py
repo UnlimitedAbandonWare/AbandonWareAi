@@ -73,9 +73,11 @@ def execute_sample(root: Path, scripts: Path, run: Path, config: Path, seq: int,
                    expected_checks: dict, report_fn) -> dict:
     out = run / f"sample-{seq:02d}"
     out.mkdir()
+    chat_run = f"{run.name}-{seq}"
+    chat_ledger = out / "chat"
     checks = {
         "chat": (2, ["scripts/codex_browser_agent.js", "--offline-synthetic",
-                     "--run", f"{run.name}-{seq}", "--ledger", out / "chat", "--suites", config]),
+                     "--run", chat_run, "--ledger", chat_ledger, "--suites", config]),
         "search": (len(expected_checks["search"]), [scripts / "observe.cjs", "search"]),
         "meta": (18, ["scripts/mrbd_focus_browser.cjs", "--root", root, "--out", out / "meta"]),
         "g2": (len(expected_checks["g2"]), [scripts / "observe.cjs", "g2"]),
@@ -85,7 +87,12 @@ def execute_sample(root: Path, scripts: Path, run: Path, config: Path, seq: int,
     def execute(item: tuple) -> tuple:
         group, (required, args) = item
         code, output, elapsed = run_node(root, args)
-        row = report_fn(group, required, code, output)
+        if group == "chat":
+            receipts = list((chat_ledger / "evidence").glob("browser-agent-*.json"))
+            evidence = receipts[0] if len(receipts) == 1 else None
+            row = report_fn(group, required, code, output, chat_run=chat_run, chat_evidence=evidence)
+        else:
+            row = report_fn(group, required, code, output)
         return group, {**row, "runnerMs": elapsed}
 
     began_at = utc()
