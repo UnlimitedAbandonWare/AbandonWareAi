@@ -2,6 +2,8 @@ package com.example.lms.service;
 
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.rag.LangChainRAGService;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import org.junit.jupiter.api.Test;
 
@@ -91,6 +93,78 @@ class ChatWorkflowCitationLaneReleaseTest {
         assertTrue(released.content().contains(approved.content()));
         assertEquals(promotion.evidence(), released.releasedEvidence(),
                 "An explicit optional-lane skip must preserve the already verified Web citation");
+        assertFalse(released.knowledgeWriteAllowed());
+    }
+
+    @Test
+    void optionalRagSkipNeedsBoundNonExecutionAndUnscopedEvidence() {
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, true, true, true, false, true, false);
+        var promotion = promotedWebOnly();
+        var request = new ChatRequestDto();
+        var confirmed = optionalSkipReceipts(request, contract, "web_evidence_ready", false, false);
+        var docsOnly = ChatRequestDto.builder().ragAnswerPolicy("evidence_only").build();
+        for (var receipt : List.of(
+                optionalSkipReceipts(request, contract, null, false, false),
+                optionalSkipReceipts(request, contract, "different_policy_skip", false, false),
+                optionalSkipReceipts(request, contract, "web_evidence_ready", true, false),
+                optionalSkipReceipts(request, contract, "web_evidence_ready", false, true),
+                optionalSkipReceipts(request, contract, "budget_exhausted", false, false),
+                optionalSkipReceipts(docsOnly, contract, "web_evidence_ready", false, false))) {
+            assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE,
+                    ChatWorkflow.deriveEvidenceReleaseState(promotion, promotion.evidence(), false,
+                            contract, receipt, false, true));
+        }
+        assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE,
+                ChatWorkflow.deriveEvidenceReleaseState(promotion, promotion.evidence(), true,
+                        contract, confirmed, false, true));
+        assertEquals(ChatWorkflow.EvidenceReleaseState.METADATA_INCOMPLETE,
+                ChatWorkflow.deriveEvidenceReleaseState(promotion, promotion.evidence(), false,
+                        contract, confirmed, true, true));
+    }
+
+    @Test
+    void productionPolicyUsesCitableRowsAndRequiresApprovedMatchingBodyCitation() {
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, true, true, true, false, true, false);
+        var promotion = promotedWebOnly();
+        var receipt = optionalSkipReceipts(new ChatRequestDto(), contract, "web_evidence_ready", false, false);
+        var state = ChatWorkflow.deriveEvidenceReleaseState(
+                promotion, promotion.evidence(), false, contract, receipt, false, true);
+        String citation = "[W1](https://example.org/danika)";
+        var approvedBodies = List.of("Schedule: " + citation, "Schedule: [W1]", "Schedule: [W1], code `[W2]`",
+                "Schedule: [W1], math $x[W2]$");
+        for (String body : List.of("Schedule: " + citation, "Schedule (unsupported): `" + citation + "`",
+                "Schedule: [W9](https://example.org/danika)", "Schedule: [W1](https://example.org/other)",
+                "Schedule.\n\n## Sources\n" + citation, "Schedule.\n\n### Sources\n" + citation,
+                "Schedule.\n\n```txt\n" + citation + "\n```", "Schedule: [W1]", "Schedule: [W1], code `[W2]`",
+                "Schedule: [W1], math $x[W2]$")) {
+            var base = new ChatWorkflow.FinalVerificationReleaseDecision(
+                    body, "APPROVE", "verification_accepted", true, false, true);
+            var released = ChatWorkflow.applyEvidenceReleasePolicy(
+                    base, state, true, false, false, promotion, contract, receipt, promotion.evidence());
+            boolean matchingBody = approvedBodies.contains(body);
+            assertEquals(matchingBody ? "APPROVE" : "HOLD", released.releaseStatus(), body);
+            assertEquals(matchingBody ? promotion.evidence() : List.of(), released.releasedEvidence(), body);
+            assertFalse(released.knowledgeWriteAllowed(), body);
+        }
+        var unknown = new ChatWorkflow.FinalVerificationReleaseDecision(
+                "Schedule: " + citation, "UNVERIFIED", "verification_unknown_release", true, false, false);
+        assertEquals(List.of(), ChatWorkflow.applyEvidenceReleasePolicy(
+                unknown, state, true, false, false, promotion, contract, receipt, promotion.evidence()).releasedEvidence());
+    }
+
+    private static ChatWorkflow.RetrievalLaneReceipts optionalSkipReceipts(ChatRequestDto request,
+            ChatWorkflow.RetrievalReleaseContract contract, String reason, boolean staleRequest, boolean secondExecution) {
+        TraceStore.clear();
+        try {
+            TraceStore.put("requestId", "optional-rag-skip-test");
+            TraceStore.put("webSearch.resultState", "ok");
+            if (reason != null) LangChainRAGService.observeVectorSkip(reason);
+            if (secondExecution) LangChainRAGService.observeVectorSkip(reason);
+            if (staleRequest) TraceStore.put("requestId", "different-test-request");
+            return ChatWorkflow.currentRetrievalLaneReceipts(request, contract, List.of());
+        } finally {
+            TraceStore.clear();
+        }
     }
 
     @Test

@@ -1,14 +1,37 @@
 'use strict';
-// Offline contract tests for codex_browser_agent: all child tools and the
-// policy/catalog seams are stubbed; no server, browser, or generation calls.
+// Offline contract tests for codex_browser_agent. Child tools, catalog and policy
+// are stubbed. The SSE test binds only its own ephemeral loopback fixture.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
 const { parseArgs, runAgent } = require('./codex_browser_agent');
 
-const SUITES = path.resolve(__dirname, '../configs/codex-browser-agent-suites.json');
+// The deployment plan is optional in a source checkout. The offline driver
+// still exercises all six tools and the same budget with stubbed children.
+const plan = path.resolve(__dirname, '../configs/codex-browser-agent-suites.json');
+const SUITES = fs.existsSync(plan) ? plan : offlineSuiteFixture();
+
+function offlineSuiteFixture() {
+  const dir = tempLedger();
+  const file = path.join(dir, 'offline-suites.json');
+  const bundle = (id, tool, purpose, estGenerations, extra = {}) =>
+    ({ id, title: id, tool: 'scripts/' + tool, purpose, estGenerations, ...extra });
+  fs.writeFileSync(file, JSON.stringify({ maxApiGenerationsPerRun: 25, suites: [
+    bundle('smoke', 'chat_practice_browser.js', 'auto', 2, {
+      prompts: [{ text: 'fixture one', attachment: false }, { text: 'fixture two', attachment: false }] }),
+    bundle('golden', 'chat_rag_golden_browser.js', 'quality', 10),
+    bundle('fault', 'chat_ui_browser_fault_fixture.js', 'none', 0, { scenarios: ['error-late', 'cancel-late'] }),
+    bundle('fullapp', 'phase2_full_app_browser_tests.js', 'regression', 5),
+    bundle('gesture', 'chat_auth_model_matrix_browser.js', 'smoke', 6, {
+      tests: 'scripts/chat_auth_model_matrix_browser_tests.js' }),
+    bundle('trace', 'trace_dock_browser_probe.js', 'none', 0)
+  ] }));
+  test.after(() => { fs.unlinkSync(file); fs.rmdirSync(dir); });
+  return file;
+}
 
 function makeDeps(over = {}) {
   const spawned = [];
@@ -445,20 +468,112 @@ test('offline session reads cannot broaden to a different conversation', async (
   assert.equal(aborted, 1);
 });
 
-test('offline fixture serves only template-declared local diagram assets', async () => {
+test('fault probe retains transient equal-length late assistant text', () => {
+  const { installFaultDomObserver } = require('./codex_browser_agent');
+  const initial = 'synthetic_before_cancel';
+  const late = 'synthetic_cancel_late__';
+  assert.equal(initial.length, late.length);
+  let mutationCallback;
+  const assistant = { closest: () => assistant };
+  const text = { nodeType: 3, parentElement: assistant, textContent: initial };
+  const clicks = {};
+  const window = {};
+  const document = { querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: (type, listener) => { clicks[type] = listener; },
+    documentElement: {} };
+  const MutationObserver = class {
+    constructor(callback) { mutationCallback = callback; }
+    observe() {}
+  };
+  vm.runInNewContext(`(${installFaultDomObserver})(${JSON.stringify({ initial, late: [late] })})`,
+    { window, document, MutationObserver, performance: { now: () => 10, timeOrigin: 100 } });
+  clicks.click({ target: { closest: selector => selector === '#sendBtn' } });
+  mutationCallback([{ type: 'characterData', target: text, oldValue: late }]);
+  assert.deepEqual(Array.from(window.__awxFaultObservation.lateMarkers), [late]);
+  assert.equal(text.textContent, initial);
+  window.__awxFaultObservation.lateMarkers.length = 0;
+  text.parentElement = null;
+  mutationCallback([{ type: 'characterData', target: text, oldValue: late },
+    { type: 'childList', target: assistant, removedNodes: [text] }]);
+  assert.deepEqual(Array.from(window.__awxFaultObservation.lateMarkers), [late]);
+});
+
+test('fault cancellation requires a positive response before stopped is rendered', () => {
+  const { faultLifecycleReasons } = require('./codex_browser_agent');
+  const dom = { submittedAt: 1, firstVisibleAt: 2, stopEnabledAt: 2, stopClickedAt: 4,
+    stoppedAt: 7, composerRestoredAt: 8, initialStillVisible: true, lateMarkers: [] };
+  const cancel = { requestedAt: 5, status: 200, completedAt: 6, confirmed: true };
+  const transport = { streams: [{status: 200, sse: true, completedAt: 9}],
+    readyAcks: [{status: 200, completedAt: 3}], cancels: [cancel] };
+  const fixture = { cancels: [{}], streams: [{ status: 200, closedAt: 9,
+    frames: [{type:'session'}, {type:'token'}], late: { disposition: 'closed-before-late' } }] };
+  const reasons = () => faultLifecycleReasons('cancel-late', dom, transport, fixture);
+  assert.deepEqual(reasons(), []);
+  cancel.confirmed = false;
+  assert.ok(reasons().includes('fixture_cancel_not_observed'));
+  cancel.confirmed = true;
+  cancel.completedAt = 9;
+  assert.ok(reasons().includes('cancel_ui_lifecycle_incomplete'));
+});
+
+test('fault fixture records late frames written to an open SSE connection', async () => {
+  const { createFaultFixture, FAULT_MARKERS } = require('./chat_ui_browser_fault_fixture');
+  const fixture = createFaultFixture({ targetPort: null });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  try {
+    const response = await fetch(`http://127.0.0.1:${fixture.address().port}/api/chat/stream`, { method: 'POST' });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), new RegExp(FAULT_MARKERS.errorLateFinal));
+    await fixture.waitForObservation();
+    const [stream] = fixture.observation.streams;
+    assert.equal(stream.termination, 'server-ended');
+    assert.equal(stream.late.disposition, 'written-to-stream');
+    assert.deepEqual(stream.frames.map(frame => frame.type), ['error', 'token', 'final']);
+  } finally {
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+  }
+});
+
+test('fault runner reports a missing suite configuration explicitly', async () => {
+  const suites = path.join(tempLedger(), 'missing-suites.json');
+  await assert.rejects(runAgent(opts({ offlineSynthetic: true, only: 'fault', suites }), makeDeps()),
+    /SUITE_CONFIG_MISSING/);
+});
+
+test('offline fixture serves only template-declared local diagram assets', async t => {
   const { routeOffline } = require('./codex_browser_agent');
-  let handler, aborted = 0;
-  const responses = [];
-  await routeOffline({ route: async (_p, cb) => { handler = cb; }, routeWebSocket: async () => {} },
-    'http://fixture.invalid', 'cancel-late', []);
-  const get = url => handler({ request: () => ({ method: () => 'GET', url: () => url }),
-    abort: async () => { aborted++; }, fulfill: async value => { responses.push(value); } });
-  await get('http://fixture.invalid/assets/chat/rag-orchestration.svg');
-  await get('http://fixture.invalid/assets/chat/unlisted.svg');
-  await get('https://foreign.invalid/assets/chat/rag-orchestration.svg');
-  assert.equal(responses.length, 1);
-  assert.equal(responses[0].contentType, 'image/svg+xml');
-  assert.equal(aborted, 2);
+  const origin = 'http://fixture.invalid';
+  const diagram = '/assets/chat/rag-orchestration.svg';
+  const stylesheet = '/css/chat-style.css';
+  const template = path.resolve(__dirname, '../main/resources/templates/chat-ui.html');
+  const diagramPath = path.resolve(__dirname, '../main/resources/static' + diagram);
+  const read = fs.readFileSync;
+
+  async function installRoute() {
+    let handler;
+    await routeOffline({ route: async (_pattern, callback) => { handler = callback; },
+      routeWebSocket: async () => {} }, origin, 'cancel-late', []);
+    return url => handler({ request: () => ({ method: () => 'GET', url: () => url }),
+      abort: async reason => reason, fulfill: async response => response });
+  }
+
+  const realTemplateGet = await installRoute();
+  assert.equal((await realTemplateGet(origin + stylesheet)).contentType, 'text/css');
+  assert.equal(await realTemplateGet(origin + diagram), 'blockedbyclient');
+
+  const templateRead = t.mock.method(fs, 'readFileSync', (file, options) =>
+    file === template && options === 'utf8' ? `<img src="${diagram}?fixture=1">` : read(file, options));
+  const syntheticTemplateGet = await installRoute();
+  templateRead.mock.restore();
+
+  const served = await syntheticTemplateGet(origin + diagram + '?fixture=1');
+  assert.equal(served.status, 200);
+  assert.equal(served.contentType, 'image/svg+xml');
+  assert.deepEqual(served.body, read(diagramPath));
+  assert.equal(await syntheticTemplateGet(origin + stylesheet), 'blockedbyclient');
+  assert.equal(await syntheticTemplateGet(origin + '/assets/chat/unlisted.svg'), 'blockedbyclient');
+  assert.equal(await syntheticTemplateGet('https://foreign.invalid' + diagram), 'blockedbyclient');
 });
 
 test('zero-generation offline mode reports a zero generation limit', async () => {

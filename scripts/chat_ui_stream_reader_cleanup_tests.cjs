@@ -81,6 +81,7 @@ async function probe({ type = 'final', close = false, readError = false,
     isAssistantStreamStopped: () => false,
     isActiveStreamRenderTarget: () => !stale,
     recordChatTransitionDebug: noop,
+    cancelScheduledStreamRender: noop, recordClientStreamMetric: noop,
     activeRunIdentitySnapshot: () => activeRun,
     clearActiveRunIdentity: () => { activeRun = null; },
     acknowledgeExactRun: async () => { ackCount++; return false; },
@@ -172,6 +173,132 @@ test('streaming writes the same progress stage only once', async () => {
   assert.equal(result.progressWrites.length, 3);
   assert.deepEqual(result.progressWrites.map(text => text.split(' / ').at(-1)),
     ['응답 · 대기', '응답 · 스트리밍', '응답 · 최종 수신']);
+});
+
+test('HTTP headers without a complete SSE frame leave first-SSE time unset', async () => {
+  const result = await probe({ type: null, close: true });
+  assert.equal(result.assistant.dataset.streamHttpStatus, '200');
+  assert.match(result.assistant.dataset.streamHeadersMs, /^\d+$/);
+  assert.equal(result.assistant.dataset.streamSseStartMs, undefined);
+});
+
+function renderFrameFixture() {
+  const frames = [];
+  const display = [];
+  const rails = [];
+  const attributes = new Map();
+  let elapsed = 7;
+  let liveBody = null;
+  const bubble = {
+    dataset: { streamStartedAt: '0' },
+    querySelector: () => liveBody,
+    appendChild: node => { liveBody = node; },
+    setAttribute: (name, value) => attributes.set(name, value)
+  };
+  const context = vm.createContext({
+    window: {
+      ChatAnswerRenderer: { renderStreaming: (node, value) => { node.textContent = value; } },
+      AwxChatProgressView: { observeDisplay: (_bubble, kind) => display.push(kind) }
+    },
+    document: { createElement: () => ({ dataset: {} }) },
+    assistantStreamTextBuffers: new WeakMap(), assistantStreamRenderState: new WeakMap(),
+    assistantReasoningStates: new WeakMap(), pendingStreamRenderFrames: new WeakMap(),
+    nowMs: () => elapsed, scrollChatToBottom() {},
+    evidenceMarker: item => item.marker, evidenceAnswerTextIndex: () => Infinity,
+    evidenceUrl: item => item.url, updateOrchestrationSignalBar() {},
+    renderEvidenceRail(items, target, options) {
+      if (Array.isArray(items)) target.__awxEvidenceRailItems = items;
+      rails.push(options);
+    },
+    isAssistantStreamStopped: () => false, clearAssistantPendingPlaceholder() {},
+    state: {}, dom: {}, streamController: null,
+    isActiveStreamRenderTarget: (_bubble, controller) => controller === context.streamController,
+    __awxLastStreamMetrics: { totalStreamMs: 99 },
+    reflectAssistantModelFallback() {}, looksLikeMojibake: () => false,
+    messageAriaLabel: (_speaker, text) => `Assistant: ${text}`,
+    requestAnimationFrame: frame => frames.push(frame)
+  });
+  vm.runInContext([
+    'appendMessageAriaSource', 'markAssistantAnswerReady', 'filterAssistantReasoningChunk',
+    'rememberAssistantStreamText', 'cancelScheduledStreamRender', 'recordClientStreamMetric',
+    'flushScheduledStreamRender', 'scheduleStreamRender', 'renderChatEvent',
+    'streamedAssistantAnswerText', 'refreshEvidenceRailFromAnswerText', 'citedEvidenceMarkersFromText'
+  ].map(name => section(`function ${name}(`, '\nfunction ')).join('\n'), context);
+  return { bubble, context, display, attributes, frames, rails,
+    paint(time) { elapsed = time; frames.shift()(); },
+    text: () => liveBody?.textContent,
+    evidence: items => context.renderChatEvent({ type: 'evidence', evidence: items }, bubble),
+    token: data => context.renderChatEvent({ type: 'token', data }, bubble) };
+}
+
+test('split nested reasoning stays hidden in the live body and ARIA over multiple frames', () => {
+  const h = renderFrameFixture();
+  h.token('First <thi');
+  h.paint(12);
+  h.token('nk>hidden<reasoning>nested</reasoning> still hidden');
+  assert.equal(h.frames.length, 0);
+  h.token('</think>answer');
+  h.paint(20);
+  assert.equal(h.text(), 'First answer');
+  assert.equal(h.attributes.get('aria-label'), 'Assistant: First answer');
+});
+
+test('a real body paint stamps the first visible answer without inheriting another run total', () => {
+  const h = renderFrameFixture();
+  h.token('<think>hidden</think>Visible');
+  assert.equal(h.bubble.dataset.streamFirstAnswerMs, undefined);
+  assert.deepEqual(h.display, []);
+  h.paint(12);
+  assert.equal(h.context.__awxLastStreamMetrics.firstAnswerMs, 12);
+  assert.equal(h.context.__awxLastStreamMetrics.firstTokenRenderedMs, 12);
+  assert.equal(h.context.__awxLastStreamMetrics.totalStreamMs, null);
+  assert.deepEqual(h.display, ['body']);
+});
+
+test('a scheduled paint loses authority when its stream controller is replaced', () => {
+  const h = renderFrameFixture();
+  h.context.streamController = {};
+  h.token('stale answer');
+  h.context.streamController = {};
+  h.paint(12);
+  assert.equal(h.text(), undefined);
+  assert.equal(h.bubble.dataset.ariaText, undefined);
+  assert.deepEqual(h.display, []);
+});
+
+test('evidence before Markdown tokens cites only the painted filtered answer', () => {
+  const h = renderFrameFixture();
+  h.evidence([{ marker: 'W1' }, { marker: 'W2' }]);
+  h.token('**Proof** [W1] <think>hidden [W2]</think>');
+  assert.equal(h.rails.length, 1);
+  h.paint(12);
+  assert.equal(h.rails.at(-1).answerText, '**Proof** [W1] ');
+  assert.deepEqual([...h.rails.at(-1).citedMarkers], ['W1']);
+});
+
+test('evidence after live rendering excludes unwritten frames and rail text', () => {
+  const h = renderFrameFixture();
+  h.token('**First** [W1]');
+  h.paint(12);
+  h.token(' Later [W2]');
+  h.bubble.childNodes = [{ nodeType: 1, nodeName: 'ASIDE', textContent: 'rail [W3]' }];
+  h.evidence([{ marker: 'W1' }, { marker: 'W2' }, { marker: 'W3' }]);
+  assert.equal(h.rails.at(-1).answerText, '**First** [W1]');
+  h.paint(18);
+  assert.equal(h.rails.at(-1).answerText, '**First** [W1] Later [W2]');
+  assert.deepEqual([...h.rails.at(-1).citedMarkers], ['W1', 'W2']);
+});
+
+test('lowercase citation variants remain prose in streamed text and Markdown links', () => {
+  const h = renderFrameFixture();
+  const items = [{ marker: 'W1', url: 'https://example.test/citation' }];
+  for (const [text, expected] of [['[w1]', []], ['[W1]', ['W1']]]) {
+    assert.deepEqual([...h.context.citedEvidenceMarkersFromText(text, items, false, { streaming: true })], expected);
+    h.context.window.ChatAnswerRenderer.lex = () => [
+      { type: 'link', text, href: items[0].url }
+    ];
+    assert.deepEqual([...h.context.citedEvidenceMarkersFromText(`[${text}](${items[0].url})`, items)], expected);
+  }
 });
 
 test('final event cancels an open response and releases its reader lock', async () => {

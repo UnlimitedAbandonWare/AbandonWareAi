@@ -161,11 +161,12 @@ def test_pollution_compacts_to_devin_first_then_escalates_sol62(env):
         "final_metrics": {"total_prompt_tokens": 2600000, "total_cached_tokens": 100000},
     }), encoding="utf-8")
     rid, store = "20261201-010101-poll-abcdef", coord.Store(env.store)
-    coord.cmd_claim_edit(store, SimpleNamespace(worker="w-poll", path=[env.target_rel], pid=None, ttl_sec=600, run_id=rid))
+    prior, rc = coord.cmd_claim_edit(store, SimpleNamespace(worker="w-poll", path=[env.target_rel], pid=None, ttl_sec=600, run_id=rid))
+    assert rc == 0
     manifest.write_text(json.dumps({
         "fleetId": "test-poll", "store": str(env.store),
         "workers": [{"worker": "w-poll", "run_id": rid, "access": "edit", "allowed_paths": [env.target_rel],
-                     "claim": {"worker": "w-poll"}, "replaceCount": 0}],
+                     "claim": prior["claim"], "replaceCount": 0}],
     }), encoding="utf-8")
     delegated = []
     cap_fn = lambda: {"effectiveModelCap": 10, "reason": "configured_ceiling"}

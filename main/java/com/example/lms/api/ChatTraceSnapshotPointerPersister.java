@@ -159,13 +159,14 @@ final class ChatTraceSnapshotPointerPersister {
         String version = witnessOverhead > 0 ? ChatTraceMetaMessageRestorer.DURABLE_ENVELOPE_VERSION_V4
                 : detail ? "v3" : DURABLE_ENVELOPE_VERSION;
         if (publicEvidence != null) appendProjection(projection, "publicEvidence", publicEvidence);
-        // Preserve the existing answer-scoped execution receipt before sizing optional stage rows.
+        // Reserve the selected prompt count with the execution receipt before optional stage rows.
+        String promptCountKey = "diag.prompt.citableEvidenceCount";
         diagnostics.forEach((key, value) -> {
-            if (key.startsWith("diag.executionMode.")) appendProjection(projection, key, value);
+            if (key.startsWith("diag.executionMode.") || promptCountKey.equals(key)) appendProjection(projection, key, value);
         });
         appendPublicPlanStages(projection, publicPlanStages, witnessOverhead);
         diagnostics.forEach((key, value) -> {
-            if (key.startsWith("diag.executionMode.")) return;
+            if (key.startsWith("diag.executionMode.") || promptCountKey.equals(key)) return;
             String field = key + "=" + value + "\n";
             if ((projection.toString() + field).getBytes(StandardCharsets.UTF_8).length
                     - witnessOverhead <= ChatTraceMetaMessageRestorer.MAX_DETAIL_BYTES) projection.append(field);

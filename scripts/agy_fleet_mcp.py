@@ -671,33 +671,64 @@ def agy_fleet_evidence(run_id_or_dir: str, cap_bytes: int = 2400) -> dict[str, A
     return _fleet_evidence(str(run_id_or_dir).strip(), cap_bytes)
 
 
+def _exact_fleet_rows(run_ids):
+    with contextlib.redirect_stdout(io.StringIO()):
+        response = ds.batch_status(run_ids)
+    if not isinstance(response, dict):
+        return {}
+    rows = response.get("runs") or response.get("results")
+    return progress.exact_rows(rows, set(run_ids)) if isinstance(rows, list) else {}
+
+
+# Registration states emitted by devin_sub's exact status reader, including stored legacy records.
+_EXACT_REGISTRATION_STATES = frozenset({
+    "PENDING", "DISPATCHING", "RUNNING", "DELIVERY_UNKNOWN", "INTERRUPTED_REBOOT",
+    "DEFERRED_PRE_REBOOT", "DONE", "NEEDS_CONFIRM", "FAILED", "BLOCKED", "STOPPED",
+    "CANCELLED", "DRY_OK", "DRY_WAIT", "DRY_FAIL",
+})
+
+
+def _fleet_status_fields(row):
+    state = row.get("state")
+    if not isinstance(state, str) or state not in _EXACT_REGISTRATION_STATES:
+        state = "UNKNOWN"
+    finished = state == "DONE" and row.get("terminal", True) is True
+    review = row.get("sol2Verification")
+    return {
+        "state": state,
+        "accepted": finished and row.get("accepted") is True,
+        "independentlyVerified": finished and isinstance(review, dict)
+        and review.get("independentSession") is True and review.get("ok") is True
+        and review.get("verdict") == "PASS",
+    }
+
+
 def _fleet_evidence(raw: str, cap_bytes: int, status_row=None, *, include_details=True) -> dict[str, Any]:
     cap = max(800, min(3072, int(cap_bytes)))
     cand = Path(raw)
     telemetry_dir = run_id = None
     row = {}
-    if status_row is not None or not cand.is_dir():
+    observed = _fleet_status_fields(row)
+    if status_row is not None or progress.RUN_ID.fullmatch(raw) or not cand.is_dir():
         if ds is None:
             return {"ok": False, "error": "devin_sub_unavailable_for_run_id_lookup"}
         if status_row is None:
-            with contextlib.redirect_stdout(io.StringIO()):
-                st = ds.batch_status([raw])
-            rows = st.get("runs") or st.get("results") or []
-            status_row = next((r for r in rows if isinstance(r, dict) and r.get("run_id") == raw), {})
+            status_row = _exact_fleet_rows([raw]).get(raw, {})
         row = status_row
-        if not row or row.get("state") == "UNKNOWN":
-            return {"ok": False, "error": "exact_run_id_unobserved"}
+        observed = _fleet_status_fields(row)
+        # Older status readers returned a result directory without a state.
+        legacy_result = "state" not in row and isinstance(row.get("result_dir"), str)
+        if observed["state"] == "UNKNOWN" and not legacy_result:
+            return {"ok": False, "error": "exact_run_id_unobserved", **observed,
+                    "evidenceAvailable": False}
         run_id = raw
-        res_dir = str(row.get("result_dir") or "").strip()
-        run_dir = str(row.get("devin_run_dir") or "").strip()
+        res_dir = row.get("result_dir")
+        run_dir = row.get("devin_run_dir")
+        res_dir = res_dir.strip() if isinstance(res_dir, str) else ""
+        run_dir = run_dir.strip() if isinstance(run_dir, str) else ""
         rdir = res_dir if (res_dir and Path(res_dir).is_dir()) else (run_dir or res_dir)
         if not rdir or not Path(rdir).is_dir():
-            error = {"ok": False, "error": f"run_dir_unavailable:{raw}", "status": row}
-            if _wire_bytes(error) > cap:
-                error.pop("status")
-            if _wire_bytes(error) > cap:
-                error["error"] = "run_dir_unavailable"
-            return error
+            return {"ok": False, "error": "run_dir_unavailable", **observed, "evidenceAvailable": False}
         cand = Path(rdir)
         if include_details:
             export = rebalancer._locate_via_devin_sub_ledger(raw) if progress.RUN_ID.fullmatch(raw) else None
@@ -721,6 +752,8 @@ def _fleet_evidence(raw: str, cap_bytes: int, status_row=None, *, include_detail
     if trace_info:
         result["trace"] = trace_info
     result["resultAvailable"] = "note" not in result["verification"]
+    if run_id is not None:
+        result.update(observed, evidenceAvailable=observed["state"] != "UNKNOWN" and result["resultAvailable"])
     _fit_fleet_evidence(result, cap)
     if include_details:
         _retain_experience(result, packet, row, cand, cap)
@@ -790,23 +823,19 @@ def _retain_experience(result, packet, status_row, run_dir, cap):
 @_register_tool
 def agy_fleet_evidence_batch(run_ids: list[str], cap_bytes: int = 12000) -> dict[str, Any]:
     """Read compact evidence for up to 20 distinct exact registration IDs."""
-    if not 1 <= len(run_ids) <= 20 or len(set(run_ids)) != len(run_ids) or any(
-        not progress.RUN_ID.fullmatch(run_id) for run_id in run_ids
-    ):
+    if (not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 20 or any(
+        not isinstance(run_id, str) or not progress.RUN_ID.fullmatch(run_id) for run_id in run_ids
+    ) or len(set(run_ids)) != len(run_ids)):
         return {"ok": False, "error": "invalid_exact_run_ids"}
     if ds is None:
         return {"ok": False, "error": "devin_sub_unavailable_for_run_id_lookup"}
     budget = max(800, min(12000, cap_bytes))
-    with contextlib.redirect_stdout(io.StringIO()):
-        status = ds.batch_status(run_ids)
-    rows = {row["run_id"]: row for row in status.get("runs", []) if row.get("run_id") in run_ids}
-    resume_rows = [
-        {"runId": rid, "state": rows.get(rid, {}).get("state", "UNKNOWN"),
-         "accepted": bool(rows.get(rid, {}).get("accepted"))}
-        for rid in run_ids
-    ]
-    resume_hash = hashlib.sha256(json.dumps(resume_rows, sort_keys=True).encode("utf-8")).hexdigest()
-    result = {"ok": all(row["state"] != "UNKNOWN" for row in resume_rows), "resumeHash": resume_hash,
+    rows = _exact_fleet_rows(run_ids)
+    resume_rows = [{"runId": rid, **_fleet_status_fields(rows.get(rid, {}))} for rid in run_ids]
+    identity = sorted(resume_rows, key=lambda row: row["runId"])
+    resume_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+    missing = sum(row["state"] == "UNKNOWN" for row in resume_rows)
+    result = {"ok": missing == 0, "resumeHash": resume_hash, "missing": missing,
               "requested": len(run_ids), "packets": [], "omitted": len(run_ids)}
 
     def over_budget():
@@ -814,7 +843,7 @@ def agy_fleet_evidence_batch(run_ids: list[str], cap_bytes: int = 12000) -> dict
 
     for row in resume_rows:
         evidence = _fleet_evidence(row["runId"], 2200, rows.get(row["runId"], {}), include_details=False)
-        available = bool(evidence["ok"] and evidence.get("resultAvailable"))
+        available = row["state"] != "UNKNOWN" and evidence["ok"] and evidence.get("resultAvailable") is True
         minimal = {**row, "evidenceAvailable": available}
         if available:
             minimal["verification"] = evidence.get("verification", {})

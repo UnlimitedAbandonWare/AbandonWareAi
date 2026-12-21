@@ -16,7 +16,7 @@ description: Use this when the user asks to find the biggest problems or risks i
 2. **Top10**: P0/P1/P2, one line each, with the measured evidence (`file:Lnn`, command output).
 3. **Shortlist 3**, and say what you excluded because it is already running in another session.
 4. **THE ONE** = highest (irreversibility × freshly measured × small patch). One sentence on why.
-5. Write the brief with `demo1-agent-brief-writer` Template A. Put the chosen evidence in `## Evidence` and keep the other Top10 items out of scope ("다른 Top10 동시 패치 금지").
+5. Write the brief using the [Directive Writer](../../../.agents/skills/demo1-agy-directive-writer/SKILL.md). Put the chosen evidence in `## Evidence` and keep the other Top10 items out of scope ("다른 Top10 동시 패치 금지").
 6. Reply: `실측:` line, Top10 table, Shortlist 3, THE ONE, the brief (path plus text), then "원하면 다음으로 <2번> 지시서도 바로 뽑아줄게."
 7. If the user asks for more ("더 문제 있는 것도"), keep numbering (P7…P13), merge the new items into the same SSOT, and say where they went.
 

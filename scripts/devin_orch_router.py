@@ -44,7 +44,7 @@ _HEAVY_PATH_RE = re.compile(
 _DOC_CFG_RE = re.compile(r"(?:\.md$|\.txt$|\.ya?ml$|^docs/|^\.agents/)", re.I)
 
 NON_RETRYABLE_STATUSES = frozenset({"auth_failed", "rate_limited", "401", "403", "429", "quota"})
-UNAVAILABLE_STATUSES = frozenset({"unavailable", "not_configured"})
+UNAVAILABLE_STATUSES = frozenset({"unavailable", "not_configured", "disabled", "cooldown", "blocked"})
 POSITIVE_BOOST_TRIAL_CAP = 10.0
 
 # Baseline tool characteristics: (suitability, est_latency_ms, est_token_overhead, cost_tier, scope)
@@ -163,7 +163,9 @@ def _load_registry_candidates(capability: str, scope: str | None = None, registr
             try:
                 raw = resolver(capability, scope=scope)
                 items = raw.get("candidates", []) if isinstance(raw, dict) else (raw or [])
-                if items:
+                # An empty, scope-filtered result for a registered capability is authoritative.
+                if items or any(capability == spec["id"] or capability in spec["capabilities"]
+                                for spec in getattr(mod, "_SPECS", ())):
                     return ([_normalize_candidate(c) for c in items], True)
             except Exception:
                 pass
@@ -325,12 +327,13 @@ def score_candidate_tool(candidate: dict, task: dict | None = None, history: dic
         return (-1000.0, False, "neon_policy_excluded")
     if status in NON_RETRYABLE_STATUSES:
         return (-1000.0, False, f"non_retryable_{status}")
-    if status in UNAVAILABLE_STATUSES or cand.get("configured") is False:
+    if (status in UNAVAILABLE_STATUSES or cand.get("configured") is False
+            or cand.get("enabled") is False or cand.get("cooldown") is True):
         return (-500.0, False, f"tool_{status}")
     need_scope = str((task or {}).get("access") or "read-only").lower()
     allowed = cand.get("allowed_scope")
-    allowed_str = ",".join(allowed).lower() if isinstance(allowed, list) else str(allowed or "").lower()
-    if need_scope == "edit" and allowed_str and "edit" not in allowed_str and "write" not in allowed_str:
+    from tool_capability_registry import _scope_allows
+    if not _scope_allows(allowed, need_scope):
         return (-400.0, False, "scope_mismatch")
 
     score = float(cand.get("suitability") or 70)
@@ -386,6 +389,10 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
     cap = _infer_capability(task)
     scope = str(task.get("access") or "read-only")
     candidates, registry_backed = _load_registry_candidates(cap, scope=scope, registry=registry)
+    usage = {}
+    if history and ("toolUsage" in history or "toolEvents" in history):
+        from tool_usage_history import usage_index, usage_rank
+        usage = usage_index(history)
     eligible_rows: list[dict] = []
     blocked_rows: list[dict] = []
     for cand in candidates:
@@ -409,11 +416,16 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
         if cand.get("model"):
             row["model"] = cand["model"]
         if eligible:
+            if usage:
+                row["_usageRank"] = usage_rank(usage, cand, cap, task)
             eligible_rows.append(row)
         else:
             row["skipReason"] = reason or cand.get("reason_code") or cand["probe_status"]
             blocked_rows.append(row)
-    eligible_rows.sort(key=lambda r: (-r["score"], r["est_latency_ms"], r["id"]))
+    eligible_rows.sort(key=lambda r: (r["est_latency_ms"], r["id"]))
+    if usage:
+        eligible_rows.sort(key=lambda r: r.pop("_usageRank"), reverse=True)
+    eligible_rows.sort(key=lambda r: -r["score"])
     primary = eligible_rows[0] if eligible_rows else None
     sol_esc = assess_sol_escalation(task, infer_difficulty(task), queue_state=health_snapshot)
     return {

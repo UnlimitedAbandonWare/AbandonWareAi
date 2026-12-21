@@ -67,8 +67,7 @@ _HIDDEN_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # 소유자에게 끝내 달라는 부탁은 owner task dir의 요청 문서가 담당한다.
 LIVE_LEASE_REPORT_TEMPLATE = (
     "live lease: {owner} 예약 중 — {files} (lease 만료 {eta}). "
-    "겹치지 않는 파일만 계속하고, 소유자 작업 채널에 정상 종료 요청 "
-    "1건을 남겼습니다."
+    "겹치지 않는 파일만 계속합니다."
 )
 ORPHAN_LOCK_REPORT_TEMPLATE = (
     "orphan lock: {owner} — {files} 차단 중, lease.json 판독 불가. "
@@ -220,7 +219,7 @@ def session_status_rows(root: Path):
     except scope.ScopeError:
         return None
     summary = scope.parse_json_lines(proc.stdout)
-    if not isinstance(summary, dict):
+    if proc.returncode != 0 or not isinstance(summary, dict):
         return None
     return summary.get("sourceLeases") or []
 
@@ -244,22 +243,31 @@ def owner_index(root: Path):
     return claims, journals, hash_map
 
 
+def claim_matches_lease(claim: dict, row: dict) -> bool:
+    task = claim.get("taskId")
+    return bool(not claim.get("released") and task and row.get("taskIdHash") == sha_text(task)
+                and claim.get("topic") == row.get("topic")
+                and claim.get("leaseName") == row.get("lockDir")
+                and row.get("leaseId") and row.get("fingerprint")
+                and claim.get("fingerprint") == row["fingerprint"]
+                and (not claim.get("leaseId") or claim["leaseId"] == row["leaseId"]))
+
+
 def resolve_owner(row: dict, claims, journals, hash_map):
-    # lease -> ownerTaskId. 근거를 basis에 명시(추측 금지).
-    for claim in claims:
-        if claim.get("leaseName") and claim.get("leaseName") == row.get("lockDir"):
-            return claim.get("taskId"), "claim-leaseName", claim
-    for claim in claims:
-        if claim.get("topic") == row.get("topic") and not claim.get("released"):
-            return claim.get("taskId"), "claim-topic", claim
     task_hash = str(row.get("taskIdHash") or "")
+    for claim in claims:
+        if claim_matches_lease(claim, row):
+            return claim["taskId"], "claim-lease-identity", claim
     if task_hash and task_hash in hash_map:
         return hash_map[task_hash], "task-id-hash", None
+    # Even outside the bounded index, a candidate task name is usable only if its
+    # hash agrees with the lease. This does not establish an active claim.
     topic = str(row.get("topic") or "")
-    if task_hash and topic and sha_text(topic) == task_hash:
-        return topic, "topic", None
-    return None, "unresolved", None
-
+    for task in (topic, *(c.get("taskId") for c in claims if c.get("topic") == topic
+                          or c.get("leaseName") == row.get("lockDir"))):
+        if isinstance(task, str) and task and sha_text(task) == task_hash:
+            return task, "task-id-hash", None
+    return None, "unresolved-bounded-index" if task_hash else "unresolved", None
 
 def _owner_status(root: Path, row: dict, journals: dict) -> str:
     """Resolve a known owner omitted by the bounded journal scan, without widening it."""
@@ -305,17 +313,15 @@ def collect_leases(root: Path, my_task=None):
     session_observed = session_rows is not None
     session_rows = session_rows or []
     by_lease_id = {r.get("leaseId"): r for r in session_rows if r.get("leaseId")}
-    by_topic = {}
-    for r in session_rows:
-        by_topic.setdefault(str(r.get("topic") or ""), []).append(r)
-    my_claims = {c.get("leaseName") for c in scope.task_claims(root, my_task)} if my_task else set()
-
+    try:
+        my_claims = scope.task_claims(root, my_task, strict=True) if my_task else []
+    except scope.ScopeError:
+        my_claims = []
     rows = []
     for lock_dir, row, lease, raw in iter_lock_leases(root):
+        row["fingerprint"] = hashlib.sha256(raw).hexdigest() if raw else None
+        # A status result from an earlier generation cannot authorize this one.
         session = by_lease_id.get(row.get("leaseId") or "")
-        if session is None:
-            candidates = by_topic.get(row["topic"], [])
-            session = candidates[0] if len(candidates) == 1 else None
         if session:
             row["rawStatus"] = session.get("status") or row["rawStatus"]
             row["reason"] = session.get("reason") or row["reason"]
@@ -351,14 +357,19 @@ def collect_leases(root: Path, my_task=None):
                     row["reason"] = "expiry-missing"
         started = parse_time(row.get("startedAtUtc"))
         row["ageSeconds"] = int((now - started).total_seconds()) if started else None
-        row["ownerTaskId"], basis, claim = resolve_owner(row, claims, journals, hash_map)
+        direct = next((claim for claim in my_claims if claim.get("taskId") == my_task
+                       and claim_matches_lease(claim, row)), None)
+        if direct:
+            row["ownerTaskId"], basis = my_task, "direct-claim-lease-identity"
+        else:
+            row["ownerTaskId"], basis, _ = resolve_owner(row, claims, journals, hash_map)
         row["ownerTaskIdBasis"] = basis
         row["ownerJournalStatus"] = _owner_status(root, row, journals)
-        row["releasePending"] = bool(
-            row["ownerTaskId"] and
-            (root / BASE / row["ownerTaskId"] / RELEASE_DOC).is_file())
+        owner = row["ownerTaskId"]
+        row["releasePending"] = bool(owner and row.get("leaseId") and
+                                     release_request_mentions(root, owner, row["leaseId"]))
         row["status"] = classify(row, row["ownerJournalStatus"], row["releasePending"])
-        row["ownLease"] = row["lockDir"] in my_claims
+        row["ownLease"] = bool(row["rawStatus"] == "active" and direct)
         rows.append(row)
     return rows, now, session_observed
 
@@ -615,7 +626,10 @@ def build_user_prompt(blocked_by_owner, lease_rows):
         template = (ORPHAN_LOCK_REPORT_TEMPLATE
                     if kind_by_owner.get(owner) == "orphan"
                     else LIVE_LEASE_REPORT_TEMPLATE)
-        lines.append(template.format(owner=owner, files=files, eta=eta_text))
+        if owner.startswith("topic:") and kind_by_owner.get(owner) != "orphan":
+            lines.append(f"소유자 미확인 ({owner}): {files} 차단 중 (lease 만료 {eta_text}).")
+        else:
+            lines.append(template.format(owner=owner, files=files, eta=eta_text))
     return "\n".join(lines)
 
 
@@ -650,63 +664,136 @@ def bus_event_ref(root: Path, fingerprint: str, doc_rel: str, trace=None):
     return None
 
 
+def release_request_mentions(root: Path, owner: str, lease_id: str) -> bool:
+    doc = root / BASE / owner / RELEASE_DOC
+    if scope._unsafe_ancestor(doc):
+        return False
+    try:
+        prior = doc.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return f"leaseId `{lease_id}`" in prior
+
+
+def release_fingerprint(root: Path, owner: str, files, leases) -> str:
+    generations = sorted((str(row.get("leaseId") or ""), str(row.get("topic") or ""))
+                         for row in leases)
+    identity = [os.path.normcase(str(root.resolve())), owner, sorted(set(files)), generations]
+    return sha_text(json.dumps(identity, ensure_ascii=True))[:16]
+
+
+def scoped_release_hint(owner_task, row):
+    topic, lease_id = str(row.get("topic") or ""), str(row.get("leaseId") or "")
+    if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", owner_task)
+            and row.get("ownerTaskId") == owner_task
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", topic)
+            and re.fullmatch(r"[a-f0-9]{32}", lease_id)):
+        return ("  정상 종료: 확인된 소유 세션에서 "
+                f"`python -B scripts/agent_scope_lease.py done --task {owner_task} "
+                f"--topic {topic} --lease-id {lease_id}`")
+    return ""
+
+
 def release_doc_text(owner_task, files, requester, fingerprint, leases):
     lease_lines = []
+    task_safe = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", owner_task)
     for row in leases:
-        end_hint = ("powershell -NoProfile -ExecutionPolicy Bypass -File "
-                    "__patch_drop__/source_edit_session.ps1 -Action end "
-                    f"-Topic {row.get('topic')} -OwnerId <ownerId> "
-                    "-LeaseFingerprint <lease.json sha256>")
-        lease_lines.append(
-            f"- topic `{row.get('topic')}` leaseId `{row.get('leaseId')}` "
-            f"status `{row.get('status')}` expiresAtUtc `{row.get('expiresAtUtc')}`\n"
-            f"  정상 종료: `python -B scripts/agent_scope_lease.py done --task {owner_task}` "
-            f"또는 `{end_hint}`")
-    return (
-        "# LEASE_RELEASE_REQUEST\n\n"
+        topic, lease_id = str(row.get("topic") or ""), str(row.get("leaseId") or "")
+        line = (f"- topic `{topic}` leaseId `{lease_id}` "
+                f"status `{row.get('status')}` expiresAtUtc `{row.get('expiresAtUtc')}`")
+        hint = scoped_release_hint(owner_task, row)
+        lease_lines.append(f"{line}\n{hint}" if hint else line)
+    heading = "# LEASE_RELEASE_REQUEST\n\n"
+    return heading + (
         f"- schemaVersion: `awx.lease-release-request.v1`\n"
         f"- requestedAtUtc: `{iso(utcnow())}`\n"
         f"- fingerprint: `{fingerprint}`\n"
         f"- requestedBy: `{requester or 'unknown'}`\n"
-        f"- forceRelease: `false` (강제 해제/lock 삭제 금지)\n\n"
-        + OWNER_REQUEST_TEMPLATE.format(owner=owner_task,
-                                        files=", ".join(sorted(files)))
+        "- forceRelease: `false` (강제 해제/lock 삭제 금지)\n\n"
+        + (OWNER_REQUEST_TEMPLATE.format(owner=owner_task, files=", ".join(files)) if task_safe
+           else "소유자 미확인. 이 기록은 보관용이며 수신·반환은 확인되지 않았습니다.")
         + "\n\n## 예약 중인 lease\n\n" + "\n".join(lease_lines) + "\n")
 
 
-def request_release(root: Path, owner_task: str, files, requester=None,
-                    fingerprint=None, leases=None):
-    # 소유자 task dir에 요청 문서 1개만 둔다. 타 task journal에는 쓰지 않는다.
+def upgrade_release_section(section, owner_task, files, leases):
+    expected = {(row.get("topic"), row.get("leaseId")): row for row in leases}
+    if not expected or not all(topic and lease_id for topic, lease_id in expected):
+        return None
+    body = OWNER_REQUEST_TEMPLATE.format(owner=owner_task, files=", ".join(files))
+    header, separator, records = section.partition(f"\n\n{body}\n\n## 예약 중인 lease\n\n")
+    if not separator or "- schemaVersion: `awx.lease-release-request.v1`" not in header.splitlines():
+        return None
+    lease_row = r"^(- topic `([^`\n]+)` leaseId `([^`\n]+)` status [^\n]*)$"
+    keys = {(topic, lease_id)
+            for _, topic, lease_id in re.findall(lease_row, records, re.MULTILINE)}
+    if keys != expected.keys():
+        return None
+    legacy = re.escape(f"  정상 종료: `python -B scripts/agent_scope_lease.py done --task {owner_task}`")
+
+    def replace_hint(match):
+        lease_record, topic, lease_id = match.groups()
+        hint = scoped_release_hint(owner_task, expected[topic, lease_id])
+        return f"{lease_record}\n{hint}" if hint else lease_record
+
+    updated = re.sub(lease_row + r"\n" + legacy + r"[^\n]*$", replace_hint,
+                     records, flags=re.MULTILINE)
+    return header + separator + updated
+
+
+def request_release(root: Path, owner_task: str, files, requester=None, leases=None):
+    from owned_file_lock import OwnerLockBusy, owned_file_lock
+
+    leases = leases or []
+    files = sorted({scope.canon(f) for f in files})
+    fingerprint = release_fingerprint(root, owner_task, files, leases)
+    owner_name_safe = re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", owner_task)
     owner_dir = root / BASE / owner_task
-    unresolved = not owner_dir.is_dir()
+    unresolved = not (owner_name_safe and not scope._unsafe_ancestor(owner_dir)
+                      and owner_dir.is_dir())
     if unresolved:
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "-", str(owner_task)).strip("-") or "unknown"
+        safe = re.sub(r"[^A-Za-z0-9_.-]", "-", owner_task).strip("-") or "unknown"
         doc_path = root / REQUEST_FALLBACK_DIR / (safe + ".md")
     else:
         doc_path = owner_dir / RELEASE_DOC
-    fingerprint = fingerprint or conflict_fingerprint(
-        [(f, owner_task) for f in files])
-    existing_fp = None
+    if scope._unsafe_ancestor(doc_path):
+        raise AutoflowError("request-path-unsafe")
+    doc_path.parent.mkdir(parents=True, exist_ok=True)
+    written = False
     try:
-        prior = doc_path.read_text(encoding="utf-8", errors="replace")
-        found = re.search(r"fingerprint: `([a-f0-9]{8,64})`", prior)
-        existing_fp = found.group(1) if found else None
-    except OSError:
-        pass
-    if existing_fp == fingerprint:
-        written = False  # 동일 지문 요청은 다시 쓰지 않는다(1회 전달)
-    else:
-        text = release_doc_text(owner_task, files, requester, fingerprint,
-                                leases or [])
-        written = atomic_write(doc_path, text)
+        with owned_file_lock(doc_path.with_suffix(".write.lock"), timeout=2):
+            try:
+                prior = doc_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                prior = ""
+            separator = "\n\n---\n\n"
+            sections = prior.split(separator)
+            duplicate = False
+            for index, section in enumerate(sections):
+                if f"- fingerprint: `{fingerprint}`" in section.splitlines():
+                    duplicate = True
+                upgraded = upgrade_release_section(section, owner_task, files, leases)
+                if upgraded is not None:
+                    duplicate = True
+                    sections[index] = upgraded
+            migrated = separator.join(sections)
+            if migrated != prior:
+                atomic_write(doc_path, migrated.rstrip("\n"))
+            if not duplicate:
+                text = release_doc_text(owner_task, files, requester, fingerprint, leases)
+                section = text.partition("\n\n")[2]
+                written = atomic_write(doc_path, prior.rstrip() + separator + section
+                                       if prior else text)
+    except OwnerLockBusy as exc:
+        raise AutoflowError("request-write-busy") from exc
     doc_rel = rel(root, doc_path)
-    bus_trace = {} if written else None
-    ref = bus_event_ref(root, fingerprint, doc_rel, bus_trace) if written else None
+    bus_trace = {} if written and not unresolved else None
+    ref = bus_event_ref(root, fingerprint, doc_rel, bus_trace) if bus_trace is not None else None
     return {"task": owner_task, "path": doc_rel, "written": written,
-            "alreadyPresent": not written, "unresolvedOwnerDir": unresolved,
+            "alreadyPresent": duplicate, "unresolvedOwnerDir": unresolved,
+            "receiptObserved": False, "releaseObserved": False,
+            "requestLocation": "fallback" if unresolved else "owner-directory",
             "busEventRef": ref, "busEventTrace": bus_trace or None,
             "fingerprint": fingerprint}
-
 
 def journal_lease_conflict(root: Path, task_id: str, owners, files, action, refs,
                            reclaimed=None):
@@ -844,7 +931,7 @@ def cmd_plan(root: Path, args) -> int:
     for row in report["overlappingLeases"]:
         owner = row.get("ownerTaskId") or ("topic:" + row["topic"])
         for path in row["overlappingTargets"]:
-            blocked_pairs.append((path, owner))
+            blocked_pairs.append((path, owner + "|" + str(row.get("leaseId") or row["topic"])))
             blocked_by_owner.setdefault(owner, set()).add(path)
         blocked_detail.append({"topic": row["topic"], "leaseId": row["leaseId"],
                                "ownerTaskId": row.get("ownerTaskId"),
@@ -911,12 +998,9 @@ def cmd_plan(root: Path, args) -> int:
         ]
     if args.execute and blocked_pairs:
         refs = []
-        for owner in sorted(blocked_by_owner):
-            owner_leases = [r for r in report["overlappingLeases"]
-                            if (r.get("ownerTaskId") or ("topic:" + r["topic"])) == owner]
-            outcome = request_release(root, owner, sorted(blocked_by_owner[owner]),
-                                      requester=args.task, fingerprint=fingerprint,
-                                      leases=owner_leases)
+        for row in report["overlappingLeases"]:
+            outcome = request_release(root, _lease_owner_key(row), row["overlappingTargets"],
+                                      requester=args.task, leases=[row])
             refs.append(outcome["path"])
             auto_actions.append({"action": "request-release", **outcome})
         if marker:
@@ -977,9 +1061,10 @@ def cmd_ensure(root: Path, args) -> int:
                    else (60 if args.wait else 0))
     wait_budget = max(0, wait_budget)
     poll = max(1, args.poll_seconds)
-    deadline = utcnow() + timedelta(seconds=wait_budget)
     started = time.monotonic()
+    deadline = started + wait_budget
     rounds, reclaimed_all, requests = 0, [], []
+    requested = set()
     while True:
         rounds += 1
         report = scan_report(root, targets, my_task=args.task)
@@ -996,21 +1081,18 @@ def cmd_ensure(root: Path, args) -> int:
                 continue  # 회수 직후 재스캔이 다음 판정 재료다
         if not report["blockedTargets"]:
             break
-        if not requests:
-            for owner in sorted({_lease_owner_key(r)
-                                 for r in report["overlappingLeases"]}):
-                owner_leases = [r for r in report["overlappingLeases"]
-                                if _lease_owner_key(r) == owner]
-                files = sorted({p for r in owner_leases
-                                for p in r["overlappingTargets"]})
-                if args.no_request:
-                    requests.append({"task": owner, "applied": False,
-                                     "reason": "request-disabled"})
-                else:
-                    requests.append({"task": owner, **request_release(
-                        root, owner, files, requester=args.task,
-                        leases=owner_leases)})
-        remaining = (deadline - utcnow()).total_seconds()
+        for row in report["overlappingLeases"]:
+            owner = _lease_owner_key(row)
+            files = row["overlappingTargets"]
+            key = release_fingerprint(root, owner, files, [row])
+            if key in requested:
+                continue
+            requested.add(key)
+            if args.no_request:
+                requests.append({"task": owner, "applied": False, "reason": "request-disabled"})
+            else:
+                requests.append(request_release(root, owner, files, requester=args.task, leases=[row]))
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(poll, remaining))
@@ -1109,27 +1191,24 @@ def cmd_request_release(root: Path, args) -> int:
     if not files:
         raise AutoflowError("files-required")
     owner = str(args.task)
-    owner_dir = root / BASE / owner
-    leases = []
-    if not owner_dir.is_dir():
-        # topic으로 넘어온 경우 claim/journal에서 taskId를 해석한다
-        report = scan_report(root, files)
-        hit = next((r for r in report["overlappingLeases"]
-                    if r["topic"] == owner and r.get("ownerTaskId")), None)
-        if hit:
-            owner = hit["ownerTaskId"]
-            owner_dir = root / BASE / owner
-    else:
-        report = scan_report(root, files)
-    leases = [r for r in report["overlappingLeases"]
-              if (r.get("ownerTaskId") or ("topic:" + r["topic"])) == owner] or \
-             [r for r in report["overlappingLeases"]]
-    outcome = request_release(root, owner, files, requester=args.requester,
-                              leases=leases)
-    marker = marker_path(root, outcome["fingerprint"])
-    marked = marker.is_file()
+    report = scan_report(root, files)
+    overlaps = report["overlappingLeases"]
+    leases = [r for r in overlaps if _lease_owner_key(r) == owner]
+    if not leases:
+        if (root / BASE / owner).is_dir():
+            raise AutoflowError("matching-owner-lease-not-observed")
+        leases = [r for r in overlaps if r["topic"] == owner]
+        if len(leases) != 1:
+            raise AutoflowError("matching-owner-lease-not-observed")
+        owner = _lease_owner_key(leases[0])
+    outcomes = [request_release(root, owner, row["overlappingTargets"], requester=args.requester,
+                                leases=[row]) for row in leases]
+    outcome = outcomes[0]
+    prompt_pairs = [(path, _lease_owner_key(row) + "|" + str(row.get("leaseId") or row["topic"]))
+                    for row in overlaps for path in row["overlappingTargets"]]
+    marked = bool(prompt_pairs and marker_path(root, conflict_fingerprint(prompt_pairs)).is_file())
     print(json.dumps({"schemaVersion": SCHEMA, "action": "request-release",
-                      **outcome, "promptMarked": marked}, ensure_ascii=True))
+                      **outcome, "requests": outcomes, "promptMarked": marked}, ensure_ascii=True))
     return 0
 
 

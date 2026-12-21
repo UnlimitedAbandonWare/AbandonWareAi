@@ -74,6 +74,32 @@ def test_classify_fallback_eligibility_matrix(job, status, health, cap, expected
     assert res["retryDevin"] is False or expected_decision == "ROUTE_TO_DEVIN"
 
 
+@pytest.mark.parametrize("cap", [None, {}, {"effectiveModelCap": False},
+    {"effectiveModelCap": 0, "stateUnconfirmed": True},
+    {"effectiveModelCap": 0, "reason": "state_unconfirmed"},
+])
+def test_unknown_capacity_cannot_start_fallback(cap):
+    result = s62.classify_fallback_eligibility({"stage": "READY"}, devin_capacity=cap)
+    assert (result["decision"], result["eligible"], result["retryDevin"]) == ("AMBIGUOUS_HOLD", False, False)
+
+
+@pytest.mark.parametrize("cap", [0, 3, 10, 20])
+def test_confirmed_capacity_and_fair_share_recovery(cap):
+    job = {"stage": "READY", "blockerReason": "fair_share_wait"}
+    snapshot = {"effectiveModelCap": cap, "stateUnconfirmed": False}
+    waiting = s62.classify_fallback_eligibility(job, devin_capacity=snapshot, native_admission_hold="fair_share_wait")
+    assert (waiting["eligible"], waiting["retryDevin"], waiting["reason"]) == (False, False, "fair_share_wait")
+    recovered = s62.classify_fallback_eligibility(job, devin_capacity=snapshot)
+    assert recovered["decision"] == ("ROUTE_TO_DEVIN" if cap else "EXECUTE_SOL62_FALLBACK")
+
+
+def test_terminal_but_unbound_devin_result_cannot_start_fallback():
+    job = {"stage": "ACTIVE", "run_id": "r-parent", "bindHold": True}
+    status = {"run_id": "r-parent", "state": "FAILED", "terminal": True, "httpStatus": 429}
+    result = s62.classify_fallback_eligibility(job, status, devin_capacity={"effectiveModelCap": 0})
+    assert (result["decision"], result["eligible"]) == ("AMBIGUOUS_HOLD", False)
+
+
 @pytest.mark.parametrize(("review_state", "bound_run", "eligible"), [
     ("NATIVE_ACTIVE", "r-parent", False),
     ("NATIVE_REVIEW_READY", "r-parent", False),
@@ -247,7 +273,8 @@ def test_run_sol62_fallback_prevents_alive_pid_and_overlap_and_releases_lease(tm
 
     # Hold a prior Devin claim on the file; run_sol62_fallback_job must release it, claim sol62-fb-*, then release in finally
     store = coord.Store(tmp_env.store)
-    coord.cmd_claim_edit(store, SimpleNamespace(worker="w-edit", path=[tmp_env.target_rel], pid=None, ttl_sec=600, run_id=worker["run_id"]))
+    claim, rc = coord.cmd_claim_edit(store, SimpleNamespace(worker="w-edit", path=[tmp_env.target_rel], pid=None, ttl_sec=600, run_id=worker["run_id"]))
+    assert rc == 0
     claims_seen_during_exec = []
 
     def fake_exec(prompt, **kwargs):
@@ -275,7 +302,7 @@ def test_run_sol62_fallback_prevents_alive_pid_and_overlap_and_releases_lease(tm
         }
 
     res = s62.run_sol62_fallback_job(
-        {**worker, "claim": {"worker": "w-edit"}},
+        {**worker, "claim": claim["claim"]},
         {"run_id": worker["run_id"], "state": "FAILED", "terminal": True},
         {"reason": "http_429"},
         fleet_id="test-lease-fleet",
@@ -292,7 +319,71 @@ def test_run_sol62_fallback_prevents_alive_pid_and_overlap_and_releases_lease(tm
         assert store.load()["claims"] == []
 
 
+@pytest.mark.parametrize("mismatch", ["generation", "acquisition", "run", "scope", "receipt", "owner"])
+def test_fallback_refuses_unproven_prior_release(tmp_env, mismatch):
+    store = coord.Store(tmp_env.store)
+    paths = [tmp_env.target_rel, "scripts/second.py"] if mismatch == "scope" else [tmp_env.target_rel]
+    run_id = "deployed-prior"
+    prior, rc = coord.cmd_claim_edit(store, SimpleNamespace(worker="w-edit", path=paths,
+        pid=os.getpid() if mismatch == "owner" else None, ttl_sec=600, run_id=run_id))
+    assert rc == 0
+    claim = dict(prior["claim"])
+    job = {"worker": "w-edit", "run_id": run_id if mismatch != "run" else "different-run", "claim": claim}
+    if mismatch == "generation":
+        claim.pop("generation")
+    if mismatch == "acquisition":
+        claim["acquiredAt"] = "1970-01-01T00:00:00+00:00"
+    if mismatch == "scope":
+        claim["paths"] = [tmp_env.target_rel]
+    if mismatch == "receipt":
+        released, rc = coord.cmd_release_edit(store, SimpleNamespace(worker="w-edit", path=paths, pid=None,
+            run_id=run_id, claim_gen=claim["generation"], claim_acquired_at=claim["acquiredAt"]))
+        assert (rc, released["released"]) == (0, paths)
+    assert s62._release_prior_claim(job, store, [tmp_env.target_rel]) is False
+    assert store.load()["claims"] == ([] if mismatch == "receipt" else [prior["claim"]])
+    if mismatch == "receipt":
+        job.update(released=True, releaseReceipt=s62._claim_receipt(claim, run_id))
+        assert s62._release_prior_claim(job, store, paths) is True
+
+
 # 4. Capacity reservation + priority/DAG serialization + independent SOL #2 enforcement
+@pytest.mark.parametrize("bundle", [False, True])
+@pytest.mark.parametrize(("transition", "reason"), [
+    ("register", "fallback_candidate_changed"),
+    ("recover", "devin_capacity_healthy"),
+    ("unconfirmed", "state_unconfirmed"),
+    ("fair_share_wait", "fair_share_wait"),
+])
+def test_takeover_rechecks_candidate_after_acquiring_sol_slot(tmp_env, bundle, transition, reason):
+    job = {"worker": "w-race", "stage": "READY", "access": "read-only"}
+    refreshes = []
+
+    def refresh():
+        refreshes.append(transition)
+        if transition == "register":
+            return {**job, "run_id": "r-late"}, {"run_id": "r-late", "state": "PENDING"}, {"effectiveModelCap": 0}, None
+        if transition == "recover":
+            return job, {}, {"effectiveModelCap": 3}, None
+        if transition == "unconfirmed":
+            return job, {}, {"effectiveModelCap": 0, "stateUnconfirmed": True}, None
+        return job, {}, {"effectiveModelCap": 0}, "fair_share_wait"
+
+    options = {"store_dir": tmp_env.store, "repo_root": tmp_env.repo,
+               "exec_fn": lambda *a, **k: pytest.fail("stale candidate launched"),
+               "verify_fn": lambda *a, **k: pytest.fail("stale candidate reached acceptance")}
+    if bundle:
+        result = s62.run_sol62_bundled_fallback({"members": [{"jobId": "race", "job": job,
+                                                            "item": {"reason": "account_cooldown_wait"}}]},
+                                               refresh_member=lambda member: refresh() if member == "race" else None,
+                                               **options)
+    else:
+        result = s62.run_sol62_fallback_job(job, health={"reason": "account_cooldown_wait"},
+                                          refresh_candidate=refresh, **options)
+    assert refreshes == [transition]
+    assert (result["stage"], result["accepted"], result["reason"]) == ("CLAIM_WAIT", False, reason)
+    assert s62._read_sol_pool_count(tmp_env.store / "sol62-active-pool.json") == 0
+
+
 def test_scheduler_reserves_verifier_and_enforces_independent_sol2(tmp_env):
     deps = {"j-low": {}, "j-root": {}, "j-child": {"j-root": "PASS"}, "j-leaf": {"j-child": "PASS"}}
     candidates = [
@@ -409,6 +500,31 @@ def test_rebalancer_persists_unknown_sol_delivery_without_replay(tmp_env):
     assert not disk["terminal"] and not disk["released"] and not disk["accepted"]
     assert disk["acceptanceStatus"] == "UNKNOWN"
     assert disk["solFallback"]["threadId"] == "original-sol-thread"
+
+
+def test_rebalancer_rechecks_late_native_delivery(tmp_env):
+    manifest = tmp_env.tmp / "manifest.json"
+    run_id = "20261201-010101-test-111111"
+    job = {"worker": "w-429", "run_id": run_id, "access": "read-only"}
+    manifest.write_text(json.dumps({"store": str(tmp_env.store), "workers": [job]}), encoding="utf-8")
+    looked_up = []
+    initial = {"run_id": run_id, "state": "FAILED", "terminal": True, "httpStatus": 429}
+    late = {**initial, "state": "DONE", "returned": True, "accepted": True, "httpStatus": None}
+
+    def status(ids):
+        assert ids == [run_id]
+        looked_up.append(run_id)
+        return {"ok": True, "results": [initial if len(looked_up) == 1 else late]}
+
+    result = reb.rebalance_fleet(
+        manifest, apply=True, sol_fallback=True, repo_root=tmp_env.repo, batch_status_fn=status,
+        pid_alive_fn=lambda _: False, devin_capacity_fn=lambda: {"effectiveModelCap": 0},
+        sol_exec_fn=lambda *a, **k: pytest.fail("late native delivery was overwritten"),
+        sol_verify_fn=lambda *a, **k: pytest.fail("late native delivery was overwritten"),
+    )
+    assert looked_up == [run_id, run_id]
+    assert result["solFallbacks"][0]["reason"] == "already_accepted"
+    assert json.loads(manifest.read_text(encoding="utf-8"))["workers"] == [job]
 
 
 def test_rebalancer_sol_fallback_executes_and_persists(tmp_env):

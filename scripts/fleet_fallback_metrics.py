@@ -6,10 +6,12 @@ import argparse
 from collections import Counter
 import datetime as dt
 import hashlib
+from itertools import combinations
 import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import statistics
 import sys
@@ -35,7 +37,7 @@ _FAILURE_TOKEN_RE = re.compile(
 def parse_timestamp(value: Any) -> float | None:
     """Parse KST strings, ISO timestamps, or epoch seconds to UTC epoch."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value) if value > 1e8 else None
+        return float(value) if value > 1e8 and math.isfinite(value) else None
     raw = str(value or "").strip()
     if not raw:
         return None
@@ -82,6 +84,14 @@ def _exact_latency_summary(durations):
             if durations else None}
 
 
+def _legacy_latency_summary(values, run_ids):
+    summary = _latency_summary(values)
+    cohort = None
+    if run_ids and None not in run_ids and summary["count"] == len(run_ids) == len(set(run_ids)):
+        cohort = hashlib.sha256(json.dumps(sorted(run_ids)).encode()).hexdigest()
+    return {**summary, "timingCohortSha256": cohort}
+
+
 def _rate(num: int, den: int) -> float | None:
     if den <= 0:
         return None
@@ -96,35 +106,187 @@ def _load_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _is_sol_verified_pass(rec: dict[str, Any]) -> bool:
-    if rec.get("accepted") is True and str(rec.get("acceptanceStatus") or "").upper() == "PASS":
-        return True
+_FAILED_VERDICTS = {"FAIL", "FAILED", "REJECTED", "BLOCK"}
+_CONFLICTING_VERDICT = "conflict"
+
+
+def _merge_verdict(first, second):
+    """Keep explicit conflicts sticky across further or missing observations."""
+    if first is None or first == second:
+        return second
+    return first if second is None else _CONFLICTING_VERDICT
+
+
+def _verification_verdict(rec: dict[str, Any]):
+    def review_verdict(review):
+        if type(review) is bool:
+            return review
+        if isinstance(review, dict):
+            verdict = str(review.get("verdict") or "").upper()
+            if review.get("ok") is False or verdict in _FAILED_VERDICTS:
+                return False
+            if review.get("ok") is True and verdict == "PASS" and review.get("independentSession") is not False:
+                return True
+        return None
+
+    accepted = None
+    if str(rec.get("acceptanceStatus") or "").upper() in _FAILED_VERDICTS:
+        accepted = False
     v2 = rec.get("sol2Verification")
-    if isinstance(v2, dict) and v2.get("ok") is True and str(v2.get("verdict") or "").upper() == "PASS":
-        return True
-    verifies = rec.get("verifies") or []
-    return any(
-        isinstance(v, dict)
-        and v.get("state") == "DONE"
-        and v.get("accepted") is True
-        and str(v.get("acceptanceStatus") or "").upper() == "PASS"
-        for v in verifies
+    review = rec.get("independentVerification")
+    verdict = review_verdict(review)
+    if isinstance(v2, dict) and v2:
+        sol_verdict = review_verdict(v2)
+        # The SOL2 receipt owns a pass when present. An explicit review failure still applies.
+        return _merge_verdict(accepted, _merge_verdict(
+            sol_verdict, False if verdict is False else None,
+        ))
+    if review is not None:
+        return _merge_verdict(accepted, verdict)
+    for entry in rec.get("verifies") or []:
+        if not isinstance(entry, dict) or entry.get("state") != "DONE":
+            continue
+        status = str(entry.get("acceptanceStatus") or "").upper()
+        if status in _FAILED_VERDICTS:
+            accepted = _merge_verdict(accepted, False)
+        elif status == "PASS" and entry.get("accepted") is True:
+            accepted = _merge_verdict(accepted, True)
+    return accepted
+
+
+def _merge_attempt(receipts, attempt_id, verdict):
+    receipts[attempt_id] = _merge_verdict(receipts.get(attempt_id), verdict)
+
+
+def _accepted_tasks(tasks, sol_attempts):
+    accepted = 0
+    for task_id, attempts in tasks.items():
+        if not isinstance(attempts, dict):
+            attempts = {task_id: attempts}
+        accepted += any(
+            outcome is True and sol_attempts.get(attempt_id, True) is True
+            for attempt_id, outcome in attempts.items()
+        )
+    return accepted
+
+
+def _execution_interval(record, row):
+    if row.get("nativeStarted") is False and row.get("alternateStarted") is False:
+        if row.get("terminal") is True or row.get("state") in ("PENDING", "DISPATCHING"):
+            return ()
+    binding = record.get("workBinding")
+    if not isinstance(binding, dict) or not binding.get("contextSha256") or not binding.get("scopePreimages"):
+        return None
+    start = parse_timestamp(row.get("startedAt"))
+    end = parse_timestamp(row.get("endedAt"))
+    run = row.get("dispatchRunId")
+    if row.get("nativeStarted") is not True or not isinstance(run, str) or not run or not start or not end or end <= start:
+        return None
+    digest = hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+    return (digest, run, start, end)
+
+
+def _duplicate_executions(records, rows):
+    """Count comparable logical tasks and those with distinct overlapping runs."""
+    groups = {}
+    for rid, rec in records.items():
+        if rec.get("purpose") not in (None, "execute"):
+            continue
+        task = rec.get("workIdentity")
+        key = ("work", task) if isinstance(task, str) and task else ("registration", rid)
+        interval = _execution_interval(rec, rows.get(rid, {})) if key[0] == "work" else None
+        groups.setdefault(key, []).append(interval)
+    judgable = {}
+    duplicates = 0
+    for key, intervals in groups.items():
+        observed = [interval for interval in intervals if interval]
+        if not observed or None in intervals:
+            continue
+        judgable[key] = sorted({interval[0] for interval in observed})
+        duplicates += any(
+            first[0] == second[0] and first[1] != second[1]
+            and max(first[2], second[2]) < min(first[3], second[3])
+            for first, second in combinations(observed, 2)
+        )
+    cohort = [[*key, versions] for key, versions in sorted(judgable.items())]
+    return {"duplicates": duplicates, "judgable": len(cohort), "missing": len(groups) - len(cohort),
+            "cohortSha256": hashlib.sha256(json.dumps(cohort).encode()).hexdigest()}
+
+
+def _registration_evidence(record, status):
+    data = {**record, **{key: value for key, value in status.items() if value is not None}}
+    fallback = data.get("fallback")
+    alternate = bool(data.get("fallbackProvider") or (isinstance(fallback, dict) and fallback.get("provider")))
+    alternate_observed = alternate or data.get("alternateStarted") is True
+    alternate = (alternate_observed if alternate_observed or type(data.get("alternateStarted")) is bool
+                 or "fallbackProvider" in status or "fallbackProvider" in record else None)
+    state = data.get("state")
+    state_observed = isinstance(state, str) and state not in ("", "UNKNOWN")
+    returned = data.get("returned") if type(data.get("returned")) is bool else None
+    started = data.get("nativeStarted") if type(data.get("nativeStarted")) is bool else None
+    reviewed = bool(data.get("sol2Verification") or data.get("verifies")) or (
+        data.get("independentVerification") is not None
     )
+    verdict = _verification_verdict(data) if reviewed else None
+    accepted = verdict is True if verdict is not None else None
+    return {
+        "started": started,
+        "queued": state in ("PENDING", "DISPATCHING") if state_observed else None,
+        "launchFailed": not alternate and state in ("FAILED", "BLOCKED")
+        if started is False and state_observed else None,
+        "returned": returned if not alternate else None,
+        "independentlyAccepted": accepted if not alternate else None,
+        "alternate": alternate,
+        "alternateReturned": returned if alternate else None,
+        "alternateAccepted": accepted if alternate else None,
+    }
+
+
+def _merge_registration_evidence(ledger, progress):
+    """Join compatible observations, retaining unknown for contradictory flags."""
+    if ledger.get("statusAmbiguous"):
+        return _registration_evidence({}, {})
+    merged = {}
+    for field in ledger.keys() | progress.keys():
+        first, second = ledger.get(field), progress.get(field)
+        merged[field] = first if second is None else second if first in (None, second) else None
+    alternate = merged["alternate"]
+    conflicting_provider = alternate is None and all(row.get("alternate") is not None for row in (ledger, progress))
+    if alternate is True or conflicting_provider:
+        merged["returned"] = merged["independentlyAccepted"] = None
+    if conflicting_provider:
+        merged["alternateReturned"] = merged["alternateAccepted"] = None
+    if merged["started"] is not False or alternate is True:
+        merged["launchFailed"] = None
+    for acceptance, delivery in (("independentlyAccepted", "returned"), ("alternateAccepted", "alternateReturned")):
+        if merged[acceptance] is True and merged[delivery] is not True:
+            merged[acceptance] = None
+    return merged
+
+
+def _exact_status_observations(records, rows):
+    unique, ambiguous = {}, set()
+    for row in rows or ():
+        run_id = row.get("run_id") if isinstance(row, dict) else None
+        if not isinstance(run_id, str) or run_id not in records:
+            continue
+        if run_id in unique or run_id in ambiguous:
+            ambiguous.add(run_id)
+            unique.pop(run_id, None)
+        else:
+            unique[run_id] = row
+    return unique, ambiguous
 
 
 def summarize_exact_status(records, rows, now):
     """One observation per registration. Unknown timing and outcomes stay uncovered."""
-    by_id, seen, ambiguous = {}, set(), set()
-    for row in rows:
-        run_id = row.get("run_id")
-        if not isinstance(run_id, str) or run_id not in records:
-            continue
-        if run_id in seen:
-            ambiguous.add(run_id)
-            by_id.pop(run_id, None)
-        elif row.get("state") and row["state"] != "UNKNOWN":
-            by_id[run_id] = row
-        seen.add(run_id)
+    unique, ambiguous = _exact_status_observations(records, rows)
+    return _summarize_exact_observations(records, unique, ambiguous, now)
+
+
+def _summarize_exact_observations(records, unique, ambiguous, now):
+    by_id = {rid: row for rid, row in unique.items()
+             if isinstance(row.get("state"), str) and row["state"] not in ("", "UNKNOWN")}
     lanes: dict[str, Counter] = {}
     difficulty: dict[str, Counter] = {}
     waits = {}
@@ -138,7 +300,7 @@ def summarize_exact_status(records, rows, now):
         if row is None:
             continue
         lane = row.get("fallbackProvider") or "devin"
-        if lane not in {"devin", "sol", "junie", "grok", "mcp_cli"}:
+        if lane not in ("devin", "sol", "junie", "grok", "mcp_cli"):
             lane = "other"
         level = rec.get("difficulty")
         if level not in {"low", "medium", "high"}:
@@ -179,6 +341,9 @@ def summarize_exact_status(records, rows, now):
         "returnedPerStartedPct": _rate(returned, started),
         "acceptedPerRegistrationPct": _rate(accepted, len(records)),
         "acceptedPerReturnedPct": _rate(accepted, returned),
+        "returnedPerRegistrationPct": _rate(returned, len(records)) if by_id else None,
+        "nativeStartUnobserved": len(records) - native_start["reported"],
+        "duplicateExecutions": _duplicate_executions(records, by_id),
         "byProvider": lanes, "byProviderAndDifficulty": difficulty,
         "queueToStartSec": _exact_latency_summary(waits),
         "intakeToEndSecForAccepted": _exact_latency_summary(accepted_ends),
@@ -225,27 +390,32 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300, st
         from scripts.orch.dyn import resilience_governor as _gov
     except ImportError:
         _gov = None
-    sol_attempts = 0
-    sol_verified = 0
     accepted = 0
+    sol_accepted = set()
     native_launched = 0
     native_failed = 0
+    native_pre_start_failed = 0
+    native_post_start_failed = 0
     failover_latencies: list[float] = []
     completion_durations: list[float] = []
+    failover_run_ids = []
+    completion_run_ids = []
     rework_count = 0
-    exact_records = dict.fromkeys(run_ids, {}) if status_reader else {}
+    exact_records = dict.fromkeys(run_ids, {})
+    registration = {}
+    sol_receipts = {}
 
     for sf in files:
         rec = _load_json(sf)
         if not rec or rec.get("dryRun"):
             continue
-        if status_reader and rec.get("id") == sf.parent.name:
+        if rec.get("id") == sf.parent.name and rec.get("purpose") in (None, "execute"):
             exact_records[rec["id"]] = rec
+            registration[rec["id"]] = _registration_evidence(rec, {})
         st = str(rec.get("state") or "UNKNOWN").upper()
         reason = str(rec.get("reason") or "")
         states[st] += 1
-        if st == "DONE" and rec.get("accepted") is True and rec.get("acceptanceStatus") == "PASS":
-            accepted += 1
+        is_accepted = st == "DONE" and rec.get("accepted") is True and rec.get("acceptanceStatus") == "PASS"
         if st not in ("DONE", "RUNNING") and reason:
             causes[f"{st}:{reason}"] += 1
         elif st in ("FAILED", "BLOCKED", "DELIVERY_UNKNOWN", "EXITED_UNVERIFIED"):
@@ -256,11 +426,13 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300, st
                 failure_classes[fc] += 1
 
         fb = rec.get("fallback") if isinstance(rec.get("fallback"), dict) else None
+        timing_id = f"ledger:{sf.parent.name}" if rec.get("id") == sf.parent.name else None
         created_ts = parse_timestamp(rec.get("createdAt"))
         started_ts = parse_timestamp(rec.get("startedAt"))
         ended_ts = parse_timestamp(rec.get("endedAt"))
         if started_ts and ended_ts and ended_ts >= started_ts:
             completion_durations.append(ended_ts - started_ts)
+            completion_run_ids.append(timing_id)
 
         if fb:
             prov = str(fb.get("provider") or "unknown")
@@ -268,28 +440,52 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300, st
             claimed_ts = parse_timestamp(fb.get("claimedAt"))
             if created_ts and claimed_ts and claimed_ts >= created_ts:
                 failover_latencies.append(claimed_ts - created_ts)
+                failover_run_ids.append(timing_id)
             if prov == "sol":
-                sol_attempts += 1
-                if _is_sol_verified_pass(rec):
-                    sol_verified += 1
+                attempt_id = rec.get("id") or f"ledger:{sf.parent.name}"
+                _merge_attempt(sol_receipts, attempt_id, _verification_verdict(rec))
+                if is_accepted:
+                    sol_accepted.add(attempt_id)
         else:
-            if started_ts or rec.get("pid") or rec.get("runDir"):
+            native_start = rec.get("nativeStarted")
+            # Old ledger rows only recorded a start timestamp. A PID or run directory
+            # may belong to the wrapper, and explicit evidence takes precedence.
+            if native_start is True or (type(native_start) is not bool and started_ts is not None):
                 native_launched += 1
-                if st in ("FAILED", "BLOCKED", "EXITED_UNVERIFIED") or reason in ("rate_limit_no_replay",):
+                if st in ("FAILED", "BLOCKED", "EXITED_UNVERIFIED") or reason == "rate_limit_no_replay":
                     native_failed += 1
-            elif st in ("BLOCKED", "DELIVERY_UNKNOWN", "FAILED") or reason in (
-                "free_recovery_wait", "free_capacity_wait", "account_cooldown_wait",
-                "model_cooldown_wait", "sub_registration_owner_exited", "native_dedupe_unconfirmed",
+                    native_post_start_failed += 1
+            elif st not in ("PENDING", "DISPATCHING", "QUEUED") and (
+                st in ("BLOCKED", "DELIVERY_UNKNOWN", "FAILED") or reason in (
+                    "free_recovery_wait", "free_capacity_wait", "account_cooldown_wait",
+                    "model_cooldown_wait", "sub_registration_owner_exited", "native_dedupe_unconfirmed",
+                )
             ):
                 native_failed += 1
+                if native_start is False and st != "DELIVERY_UNKNOWN":
+                    native_pre_start_failed += 1
 
+        if is_accepted and (not fb or prov != "sol"):
+            accepted += 1
         if rec.get("replaces") or rec.get("fallbackHistory"):
             rework_count += 1
 
+    accepted += sum(sol_receipts[rid] not in (False, _CONFLICTING_VERDICT) for rid in sol_accepted)
     total = sum(states.values())
-    native_den = native_launched + native_failed if (native_launched + native_failed) else total
-    exact = (summarize_exact_status(exact_records, status_reader(list(exact_records)),
-                                    dt.datetime.now(dt.timezone.utc).timestamp()) if status_reader else None)
+    native_den = native_launched + native_failed - native_post_start_failed
+    exact = None
+    if status_reader:
+        status_rows = status_reader(list(exact_records))
+        unique, ambiguous = _exact_status_observations(exact_records, status_rows)
+        exact = _summarize_exact_observations(
+            exact_records, unique, ambiguous, dt.datetime.now(dt.timezone.utc).timestamp(),
+        )
+        for rid, rec in exact_records.items():
+            if rid in ambiguous:
+                registration[rid] = {"statusAmbiguous": True}
+                continue
+            row = unique.get(rid, {})
+            registration[rid] = _registration_evidence(rec, row if row.get("state") != "UNKNOWN" else {})
     return {
         "total": total,
         "states": dict(states),
@@ -299,13 +495,20 @@ def analyze_sub_runs(sub_runs_dir: Path = DEFAULT_SUB_RUNS, limit: int = 300, st
         "fallbackProviders": dict(fb_providers),
         "nativeLaunched": native_launched,
         "nativeFailedOrBlocked": native_failed,
+        "nativePreStartFailedOrBlocked": native_pre_start_failed,
+        "nativePostStartFailed": native_post_start_failed,
         "nativeDenominator": native_den,
-        "solAttempts": sol_attempts,
-        "solVerifiedPass": sol_verified,
+        "solAttempts": len(sol_receipts),
+        "solVerifiedPass": sum(value is True for value in sol_receipts.values()),
+        "solAttemptEvidence": sol_receipts,
+        "registrationEvidence": registration,
+        "duplicateExecutions": _duplicate_executions(exact_records, exact_records),
         "reworkCount": rework_count,
         **({"exactStatus": exact} if exact is not None else {}),
         "failoverLatenciesSec": failover_latencies,
         "completionDurationsSec": completion_durations,
+        "failoverLatencyRunIds": failover_run_ids,
+        "completionDurationRunIds": completion_run_ids,
     }
 
 
@@ -319,86 +522,107 @@ def analyze_fleet_manifests(fleet_dir: Path = DEFAULT_FLEET_DIR, limit: int = 25
 
     stages: Counter[str] = Counter()
     blockers: Counter[str] = Counter()
-    sol_attempts = 0
-    sol_verified = 0
-    accepted = 0
     total_jobs = 0
     duplicate_risk = 0
+    affected_jobs = set()
+    eligible_edits = set()
+    registration = {}
+    sol_receipts = {}
+    final_jobs = {}
     rework = 0
     recovered_holds = 0
     failover_latencies: list[float] = []
     completion_durations: list[float] = []
+    failover_run_ids = []
+    completion_run_ids = []
 
     for mf in files:
         doc = _load_json(mf)
         if not doc:
             continue
         jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-        seen_paths: dict[str, list[str]] = {}
+        seen_paths: dict[str, set[str]] = {}
         for jname, job in jobs.items():
             if not isinstance(job, dict):
                 continue
             total_jobs += 1
             stg = str(job.get("stage") or "UNKNOWN").upper()
             stages[stg] += 1
+            rid = job.get("run_id")
+            prior = job.get("priorAttempt")
+            original_id = prior.get("run_id") if isinstance(prior, dict) else None
+            job_key = original_id or rid or f"manifest:{mf.name}:{jname}"
+            if isinstance(original_id, str) and original_id:
+                registration.setdefault(original_id, _registration_evidence({}, {}))
+            if isinstance(rid, str) and rid:
+                native = job.get("nativeDevin")
+                if not isinstance(native, dict) or native.get("run_id") != rid:
+                    native = {}
+                registration.setdefault(rid, _registration_evidence({}, native))
             br = str(job.get("blockerReason") or job.get("reason") or "")
             if br:
                 if stg == "PASS":
                     recovered_holds += 1
                 else:
                     blockers[f"{stg}:{br[:60]}"] += 1
-            if stg == "PASS":
-                accepted += 1
+            is_sol = job.get("executor") == "sol62_fallback" or isinstance(job.get("solFallback"), dict)
+            attempt_id = rid or job_key
+            stage_verdict = {"PASS": True, "FAIL": False}.get(stg)
+            _merge_attempt(final_jobs.setdefault(job_key, {}), attempt_id, stage_verdict)
             if job.get("priorAttempt") or job.get("replacementHistory") or int(job.get("replaceCount") or 0) > 0:
                 rework += 1
-            if job.get("executor") == "sol62_fallback" or isinstance(job.get("solFallback"), dict):
-                sol_attempts += 1
+            if is_sol:
+                verdict = _verification_verdict(job)
+                if stg != "PASS" and verdict is True:
+                    verdict = None
+                _merge_attempt(sol_receipts, attempt_id, _merge_verdict(
+                    verdict, False if stage_verdict is False else None,
+                ))
                 sf = job.get("solFallback") if isinstance(job.get("solFallback"), dict) else {}
-                v2 = job.get("sol2Verification") if isinstance(job.get("sol2Verification"), dict) else {}
-                v2_ok = bool(v2.get("ok") is True and str(v2.get("verdict") or "").upper() == "PASS")
-                v2_explicit_fail = bool(v2) and not v2_ok
-                indep_raw = job.get("independentVerification")
-                indep_explicit_fail = (indep_raw is False) or (
-                    isinstance(indep_raw, dict)
-                    and (indep_raw.get("ok") is False or str(indep_raw.get("verdict") or "").upper() in ("FAIL", "FAILED", "REJECTED", "BLOCK"))
-                )
-                acc_st = str(job.get("acceptanceStatus") or "").strip().upper()
-                acc_st_fail = acc_st in ("FAIL", "FAILED", "REJECTED", "BLOCK")
-                indep_ok = (indep_raw is True) or (
-                    isinstance(indep_raw, dict)
-                    and indep_raw.get("ok") is True
-                    and str(indep_raw.get("verdict") or "PASS").upper() in ("PASS", "PASSED", "ACCEPTED", "VERIFIED")
-                )
-                acc_ok = (job.get("accepted") is True) and (acc_st in ("PASS", "PASSED", "ACCEPTED", "VERIFIED") or (not acc_st and indep_raw is not False and not v2_explicit_fail))
-                if stg == "PASS" and not (v2_explicit_fail or indep_explicit_fail or acc_st_fail) and (v2_ok or indep_ok or acc_ok):
-                    sol_verified += 1
+                timing_id = f"fleet:{rid}" if isinstance(rid, str) and rid else None
                 lat = sf.get("failoverLatencySec")
                 if isinstance(lat, (int, float)) and lat >= 0:
                     failover_latencies.append(float(lat))
+                    failover_run_ids.append(timing_id)
                 dur = sf.get("totalDurationSec") or sf.get("durationSec")
                 if isinstance(dur, (int, float)) and dur >= 0:
                     completion_durations.append(float(dur))
+                    completion_run_ids.append(timing_id)
             if job.get("access") == "edit" and stg in ("ACTIVE", "SUBMITTING", "UNOBSERVED"):
-                for p in job.get("allowed_paths") or []:
-                    key = str(p).replace("\\", "/").lower()
-                    seen_paths.setdefault(key, []).append(jname)
+                paths = job.get("allowed_paths")
+                if isinstance(paths, list):
+                    for path in paths:
+                        if not isinstance(path, str) or not path.strip():
+                            continue
+                        key = posixpath.normpath(path.strip().replace("\\", "/")).casefold()
+                        if key != ".":
+                            seen_paths.setdefault(key, set()).add(job_key)
+                            eligible_edits.add(job_key)
         for owners in seen_paths.values():
             if len(owners) > 1:
                 duplicate_risk += len(owners) - 1
+                affected_jobs.update(owners)
 
     return {
         "manifests": len(files),
         "jobs": total_jobs,
         "stages": dict(stages),
         "blockers": dict(blockers.most_common(20)),
-        "accepted": accepted,
-        "solAttempts": sol_attempts,
-        "solVerifiedPass": sol_verified,
+        "accepted": _accepted_tasks(final_jobs, sol_receipts),
+        "solAttempts": len(sol_receipts),
+        "solVerifiedPass": sum(value is True for value in sol_receipts.values()),
+        "solAttemptEvidence": sol_receipts,
+        "registrationEvidence": registration,
+        "finalTaskEvidence": final_jobs,
         "duplicateRiskCount": duplicate_risk,
+        "pathOverlapAffectedJobs": len(affected_jobs),
+        "pathOverlapEligibleJobs": len(eligible_edits),
         "reworkCount": rework,
         "recoveredHoldCount": recovered_holds,
         "failoverLatenciesSec": failover_latencies,
         "completionDurationsSec": completion_durations,
+        "failoverLatencyRunIds": failover_run_ids,
+        "completionDurationRunIds": completion_run_ids,
     }
 
 
@@ -494,28 +718,101 @@ def analyze_traces(trace_dir: Path = DEFAULT_TRACE_DIR, limit: int = 25) -> dict
     }
 
 
+def _registration_kpis(registration):
+    registered = len(registration)
+    started = sum(row["started"] is True for row in registration.values())
+    queued = sum(row["queued"] is True for row in registration.values())
+    failed = sum(row["launchFailed"] is True for row in registration.values())
+    start_observed = sum(row["started"] is not None for row in registration.values())
+    returned = sum(row["returned"] is True for row in registration.values())
+    return_observed = sum(row["returned"] is not None for row in registration.values())
+    accepted = sum(row["independentlyAccepted"] is True for row in registration.values())
+    acceptance_observed = sum(row["independentlyAccepted"] is not None for row in registration.values())
+    return {
+        "devinLaunchSuccessRatePct": _rate(started, registered) if start_observed else None,
+        "devinLaunchFailureRatePct": _rate(failed, registered) if start_observed else None,
+        "devinReplyPerRegistrationPct": _rate(returned, registered) if return_observed else None,
+        "devinAcceptancePerRegistrationPct": _rate(accepted, registered) if acceptance_observed else None,
+        "devinAcceptancePerReplyPct": _rate(accepted, returned) if acceptance_observed else None,
+        "devinRegistrationCounts": {
+            "registered": registered, "queued": queued, "started": started,
+            "startUnobserved": registered - start_observed, "returned": returned,
+            "returnUnobserved": registered - return_observed, "independentlyAccepted": accepted,
+            "acceptanceUnobserved": registered - acceptance_observed,
+            "cohortSha256": hashlib.sha256("\n".join(sorted(registration)).encode()).hexdigest(),
+        },
+        "alternateDeliveryCounts": {
+            "registered": sum(row["alternate"] is True for row in registration.values()),
+            "returned": sum(row["alternateReturned"] is True for row in registration.values()),
+            "independentlyAccepted": sum(row["alternateAccepted"] is True for row in registration.values()),
+        },
+    }
+
+
+def _sol_attempt_counts(sub_summary, fleet_summary):
+    attempts = {}
+    counts = Counter()
+    for summary in (sub_summary, fleet_summary):
+        receipts = summary.get("solAttemptEvidence")
+        if receipts is None:
+            counts["attempts"] += int(summary.get("solAttempts") or 0)
+            counts["verifiedPass"] += int(summary.get("solVerifiedPass") or 0)
+        else:
+            for key, verdict in receipts.items():
+                _merge_attempt(attempts, key, verdict)
+    counts["attempts"] += len(attempts)
+    counts["verifiedPass"] += sum(value is True for value in attempts.values())
+    return dict(counts), attempts
+
+
+def _execution_kpis(sub_summary, fleet_summary):
+    exact = sub_summary.get("exactStatus") or {}
+    compared = exact.get("duplicateExecutions") or sub_summary.get("duplicateExecutions") or {
+        "duplicates": 0, "judgable": 0, "missing": 0,
+    }
+    progress_only = set(fleet_summary.get("registrationEvidence", {})) - set(sub_summary.get("registrationEvidence", {}))
+    counts = {**compared, "missing": compared["missing"] + len(progress_only)}
+    affected = fleet_summary.get("pathOverlapAffectedJobs", 0)
+    eligible = fleet_summary.get("pathOverlapEligibleJobs", 0)
+    return {
+        "duplicateExecCounts": counts,
+        "duplicateExecRatePct": _rate(counts["duplicates"], counts["judgable"]),
+        "pathOverlapCounts": {"affected": affected, "eligible": eligible},
+        "pathOverlapImpactRatePct": _rate(affected, eligible),
+    }
+
+
 def compute_kpis(
     sub_summary: dict[str, Any],
     fleet_summary: dict[str, Any],
     trace_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute the 6 canonical KPIs from sub-run and fleet-progress summaries."""
-    devin_den = int(sub_summary.get("nativeDenominator") or 0)
-    devin_ok = int(sub_summary.get("nativeLaunched") or 0)
-    devin_fail = int(sub_summary.get("nativeFailedOrBlocked") or 0)
-    # Use clean ratio over total sub-runs when launched/failed overlap
+    ledger = sub_summary.get("registrationEvidence", {})
+    progress = fleet_summary.get("registrationEvidence", {})
+    registration = {rid: _merge_registration_evidence(ledger.get(rid, {}), progress.get(rid, {}))
+                    for rid in ledger.keys() | progress.keys()}
     total_sub = int(sub_summary.get("total") or 0)
     done_sub = int((sub_summary.get("states") or {}).get("DONE") or 0)
 
-    sol_attempts = int(sub_summary.get("solAttempts") or 0) + int(fleet_summary.get("solAttempts") or 0)
-    sol_verified = int(sub_summary.get("solVerifiedPass") or 0) + int(fleet_summary.get("solVerifiedPass") or 0)
+    sol_counts, sol_attempts = _sol_attempt_counts(sub_summary, fleet_summary)
+    for rid, verdict in sol_attempts.items():
+        if rid in registration and verdict in (False, _CONFLICTING_VERDICT):
+            registration[rid]["alternateAccepted"] = False if verdict is False else None
 
     fleet_jobs = int(fleet_summary.get("jobs") or 0)
     total_jobs = fleet_jobs or total_sub
     acceptance_source = fleet_summary if fleet_jobs else sub_summary
     accepted_jobs = int(acceptance_source.get("accepted") or 0)
-    dup_count = int(fleet_summary.get("duplicateRiskCount") or 0)
-    dup_den = fleet_jobs or total_sub
+    if final_jobs := fleet_summary.get("finalTaskEvidence"):
+        remaining = {rid: row for rid, row in registration.items()
+                     if rid not in progress}
+        total_jobs = len(final_jobs) + len(remaining)
+        accepted_jobs = _accepted_tasks(final_jobs, sol_attempts) + sum(
+            (row["independentlyAccepted"] is True or row["alternateAccepted"] is True)
+            and sol_attempts.get(rid) not in (False, _CONFLICTING_VERDICT)
+            for rid, row in remaining.items()
+        )
     sub_rework = int(sub_summary.get("reworkCount") or 0)
     fleet_rework = int(fleet_summary.get("reworkCount") or 0)
     sub_rework_pct = _rate(sub_rework, total_sub)
@@ -523,18 +820,20 @@ def compute_kpis(
     combined_rework_den = total_sub + fleet_jobs
     primary_rework_pct = _rate(sub_rework + fleet_rework, combined_rework_den)
 
-    latencies = list(fleet_summary.get("failoverLatenciesSec") or []) or list(sub_summary.get("failoverLatenciesSec") or [])
+    failover = fleet_summary if fleet_summary.get("failoverLatenciesSec") else sub_summary
     completions = list(fleet_summary.get("completionDurationsSec") or []) + list(sub_summary.get("completionDurationsSec") or [])
+    completion_ids = list(fleet_summary.get("completionDurationRunIds") or []) + list(sub_summary.get("completionDurationRunIds") or [])
 
     return {
-        "devinLaunchSuccessRatePct": _rate(devin_ok, devin_den),
-        "devinLaunchFailureRatePct": _rate(devin_fail, devin_den),
+        **_registration_kpis(registration),
         "devinRunCompletionRatePct": _rate(done_sub, total_sub),
-        "sol62FallbackSuccessRatePct": _rate(sol_verified, sol_attempts),
-        "sol62FallbackCounts": {"attempts": sol_attempts, "verifiedPass": sol_verified},
-        "failoverLatencySec": _latency_summary(latencies),
-        "totalCompletionSec": _latency_summary(completions),
-        "duplicateExecRatePct": _rate(dup_count, dup_den),
+        "sol62FallbackSuccessRatePct": _rate(sol_counts["verifiedPass"], sol_counts["attempts"]),
+        "sol62FallbackCounts": sol_counts,
+        "failoverLatencySec": _legacy_latency_summary(
+            failover.get("failoverLatenciesSec") or [], failover.get("failoverLatencyRunIds") or [],
+        ),
+        "totalCompletionSec": _legacy_latency_summary(completions, completion_ids),
+        **_execution_kpis(sub_summary, fleet_summary),
         "reworkRatePct": primary_rework_pct,
         "subRunReworkRatePct": sub_rework_pct,
         "manifestReworkRatePct": manifest_rework_pct,
@@ -562,12 +861,15 @@ def build_report(
     traces = analyze_traces(trace_dir, limit=fleet_limit)
     codex_sess = analyze_codex_sessions(sessions_dir, limit=session_limit)
     kpis = compute_kpis(sub, fleet, traces)
+    detail_keys = {"failoverLatenciesSec", "completionDurationsSec",
+                   "failoverLatencyRunIds", "completionDurationRunIds",
+                   "solAttemptEvidence", "registrationEvidence", "finalTaskEvidence"}
     return {
         "schema": "awx.fleet-fallback-metrics.v1",
         "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kpis": kpis,
-        "subRuns": {k: v for k, v in sub.items() if k not in ("failoverLatenciesSec", "completionDurationsSec")},
-        "fleetManifests": {k: v for k, v in fleet.items() if k not in ("failoverLatenciesSec", "completionDurationsSec")},
+        "subRuns": {k: v for k, v in sub.items() if k not in detail_keys},
+        "fleetManifests": {k: v for k, v in fleet.items() if k not in detail_keys},
         "codexSessions": codex_sess,
     }
 
@@ -583,21 +885,50 @@ def compare_metrics(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         return {"before": bv, "after": av, "delta": diff}
 
     def lat_delta(key: str, field: str = "medianSec") -> dict[str, Any]:
-        bv = (bk.get(key) or {}).get(field)
-        av = (ak.get(key) or {}).get(field)
-        diff = round(av - bv, 3) if isinstance(bv, (int, float)) and isinstance(av, (int, float)) else None
+        prior, current = bk.get(key) or {}, ak.get(key) or {}
+        bv, av = prior.get(field), current.get(field)
+        cohort = prior.get("timingCohortSha256")
+        # Older aggregate-only callers provided no timing identities.
+        legacy_aggregates = all("timingCohortSha256" not in data for data in (prior, current))
+        same_cohort = bool(cohort and cohort == current.get("timingCohortSha256"))
+        diff = None
+        if ((legacy_aggregates or same_cohort)
+                and isinstance(bv, (int, float)) and isinstance(av, (int, float))):
+            diff = round(av - bv, 3)
         return {"before": bv, "after": av, "delta": diff}
+
+    dup = delta("duplicateExecRatePct")
+    prior_execution = bk.get("duplicateExecCounts") or {}
+    next_execution = ak.get("duplicateExecCounts") or {}
+    if (not prior_execution.get("cohortSha256")
+        or prior_execution.get("cohortSha256") != next_execution.get("cohortSha256")):
+        dup["delta"] = None
+    for label, counts in (("before", prior_execution), ("after", next_execution)):
+        if not counts:
+            dup[label] = None
+    prior_registration = bk.get("devinRegistrationCounts") or {}
+    next_registration = ak.get("devinRegistrationCounts") or {}
+
+    def registration_delta(key, coverage):
+        values = delta(key)
+        if (not prior_registration.get("cohortSha256")
+            or prior_registration.get("cohortSha256") != next_registration.get("cohortSha256")
+            or prior_registration.get(coverage) != 0 or next_registration.get(coverage) != 0):
+            values["delta"] = None
+        return values
 
     comparison = {
         "schema": "awx.fleet-fallback-comparison.v1",
         "generatedAtUtc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "kpis": {
-            "devinLaunchSuccessRatePct": delta("devinLaunchSuccessRatePct"),
-            "devinLaunchFailureRatePct": delta("devinLaunchFailureRatePct"),
+            "devinLaunchSuccessRatePct": registration_delta("devinLaunchSuccessRatePct", "startUnobserved"),
+            "devinLaunchFailureRatePct": registration_delta("devinLaunchFailureRatePct", "startUnobserved"),
+            "devinReplyPerRegistrationPct": registration_delta("devinReplyPerRegistrationPct", "returnUnobserved"),
+            "devinAcceptancePerRegistrationPct": registration_delta("devinAcceptancePerRegistrationPct", "acceptanceUnobserved"),
             "sol62FallbackSuccessRatePct": delta("sol62FallbackSuccessRatePct"),
             "failoverLatencyMedianSec": lat_delta("failoverLatencySec", "medianSec"),
             "totalCompletionMedianSec": lat_delta("totalCompletionSec", "medianSec"),
-            "duplicateExecRatePct": delta("duplicateExecRatePct"),
+            "duplicateExecRatePct": dup,
             "reworkRatePct": delta("reworkRatePct"),
             "finalAcceptanceRatePct": delta("finalAcceptanceRatePct"),
         },
@@ -803,9 +1134,28 @@ def compare_native(packet: dict[str, Any]) -> dict[str, Any]:
                        for key, values in deltas.items()}}
 
 
+def _format_pct(value):
+    return "unobserved" if value is None else f"{value}%"
+
+
+def _execution_metric_rows(kpis, fleet):
+    duplication = kpis.get("duplicateExecCounts")
+    overlap = kpis.get("pathOverlapCounts") or {}
+    registration = kpis.get("devinRegistrationCounts") or {}
+    execution_rate = _format_pct(kpis.get("duplicateExecRatePct") if duplication else None)
+    duplication = duplication or {}
+    return [
+        f"| Devin Native Start Rate | `{_format_pct(kpis.get('devinLaunchSuccessRatePct') if registration else None)}` | started={registration.get('started', 0)} / registered={registration.get('registered', 0)}, unobserved={registration.get('startUnobserved', 0)} |",
+        f"| Devin Reply / Independent Acceptance per Registration | `{_format_pct(kpis.get('devinReplyPerRegistrationPct'))}` / `{_format_pct(kpis.get('devinAcceptancePerRegistrationPct'))}` | returned={registration.get('returned', 0)}, unobserved={registration.get('returnUnobserved', 0)}, accepted={registration.get('independentlyAccepted', 0)} |",
+        f"| Editing Path Overlap Impact | `{_format_pct(kpis.get('pathOverlapImpactRatePct'))}` | affected={overlap.get('affected', 0)} / eligible={overlap.get('eligible', 0)}, additional path occupancies={fleet.get('duplicateRiskCount', 0)} |",
+        f"| Duplicate Execution Rate | `{execution_rate}` | duplicates={duplication.get('duplicates', 0)} / judgable={duplication.get('judgable', 0)}, missing={duplication.get('missing', 0)} |",
+    ]
+
+
 def render_baseline_md(report: dict[str, Any]) -> str:
     k = report["kpis"]
     sub = report["subRuns"]
+    states = sub.get("states") or {}
     fl = report["fleetManifests"]
     cs = report["codexSessions"]
     lines = [
@@ -815,14 +1165,19 @@ def render_baseline_md(report: dict[str, Any]) -> str:
         "## 6 Core KPIs (Baseline)",
         "| Metric | Value | Detail |",
         "|---|---:|---|",
-        f"| Devin Launch Success / Failure | `{k['devinLaunchSuccessRatePct']}%` / `{k['devinLaunchFailureRatePct']}%` | launched={sub.get('nativeLaunched')}, failedOrBlocked={sub.get('nativeFailedOrBlocked')} / {sub.get('nativeDenominator')} |",
-        f"| SOL 6.2 Fallback Success Rate | `{k['sol62FallbackSuccessRatePct']}%` | verifiedPass={k['sol62FallbackCounts']['verifiedPass']} / attempts={k['sol62FallbackCounts']['attempts']} |",
+        *_execution_metric_rows(k, fl),
+        f"| SOL 6.2 Fallback Success Rate | `{_format_pct(k.get('sol62FallbackSuccessRatePct'))}` | verifiedPass={k['sol62FallbackCounts']['verifiedPass']} / attempts={k['sol62FallbackCounts']['attempts']} |",
         f"| Failover Latency (median / p95) | `{k['failoverLatencySec']['medianSec']}s` / `{k['failoverLatencySec']['p95Sec']}s` | n={k['failoverLatencySec']['count']} |",
         f"| Total Completion Time (median / p95) | `{k['totalCompletionSec']['medianSec']}s` / `{k['totalCompletionSec']['p95Sec']}s` | n={k['totalCompletionSec']['count']} |",
-        f"| Duplicate Exec / Rework Rate | `{k['duplicateExecRatePct']}%` / `{k['reworkRatePct']}%` | dupRisk={fl.get('duplicateRiskCount')}, rework={sub.get('reworkCount', 0) + fl.get('reworkCount', 0)} (sub={k.get('subRunReworkRatePct')}%, manifest={k.get('manifestReworkRatePct')}%) |",
-        f"| Final Acceptance Rate | `{k['finalAcceptanceRatePct']}%` | accepted={k['acceptanceCounts']['accepted']} / {k['acceptanceCounts']['total']} |",
+        f"| Rework Rate | `{_format_pct(k.get('reworkRatePct'))}` | rework={sub.get('reworkCount', 0) + fl.get('reworkCount', 0)} (sub={_format_pct(k.get('subRunReworkRatePct'))}, manifest={_format_pct(k.get('manifestReworkRatePct'))}) |",
+        f"| Final Acceptance Rate | `{_format_pct(k.get('finalAcceptanceRatePct'))}` | accepted={k['acceptanceCounts']['accepted']} / {k['acceptanceCounts']['total']} |",
         "",
         "## Failure Breakdown (devin-sub)",
+        f"- Registrations={sub.get('total', 0)}, pending={states.get('PENDING', 0)}, "
+        f"blocked={states.get('BLOCKED', 0)}, failed={states.get('FAILED', 0)}",
+        f"- Legacy native attempt denominator={sub.get('nativeDenominator', 0)}, "
+        f"pre-start failures or blocks={sub.get('nativePreStartFailedOrBlocked', 0)}, "
+        f"post-start failures={sub.get('nativePostStartFailed', 0)}",
     ]
     for cause, cnt in list((sub.get("failureCauses") or {}).items())[:15]:
         lines.append(f"- `{cause}`: {cnt}")

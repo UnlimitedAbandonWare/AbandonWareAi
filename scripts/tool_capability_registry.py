@@ -28,6 +28,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -692,6 +693,7 @@ def _live_probe(spec: dict, deps: dict, configured: bool):
 # --- public API --------------------------------------------------------------
 
 _PROBE_CACHE: dict = {}
+_FAILURE_STATUSES = ("unavailable", "auth_failed", "rate_limited")
 
 
 def clear_cache() -> None:
@@ -701,19 +703,80 @@ def clear_cache() -> None:
 def _cache_ttl_for(spec: dict, status: str, ttl_seconds: int) -> int:
     """TTL plus a failure-only cooldown floor for expensive/unhealthy probes."""
     ttl = max(1, int(ttl_seconds))
-    if status in ("unavailable", "auth_failed", "rate_limited"):
+    if status in _FAILURE_STATUSES:
         ttl = max(ttl, int(spec.get("failure_cooldown_seconds") or 0))
     return ttl
 
 
-def _record(spec: dict, deps: dict, live: bool, ttl_seconds: int):
+def _path_version(path: Path):
+    """Identify a file version using metadata only."""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return (path, None)
+    return (path.resolve(), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _probe_cache_key(spec: dict, deps: dict):
+    probe = spec["probe"]
+    kind = probe["kind"]
+    root = Path(deps["root"]).resolve()
+    home = Path(deps["home"]).resolve()
+    env = deps["environ"]
+    paths = [_expand(path, deps) for path in probe.get("extra_files", ())]
+    flags = []
+    executable = probe.get("binary")
+    if kind == "computer_use":
+        executable = "codex"
+    if executable:
+        hit = deps["which"](executable)
+        if hit is not None:
+            paths.append(Path(hit))
+    if kind in ("mcp_named", "codex_sol_mcp", "glm_agent_mcp"):
+        paths.append(home / ".codex" / "config.toml")
+    if kind == "codex_sol_mcp":
+        paths.extend(_codex_sol_bridge_paths(deps))
+        flags.append("CODEX_SOL_DISABLE")
+    if kind == "glm_agent_mcp":
+        flags.extend((GLM_KEY_ENV, *GLM_READINESS_FLAGS))
+    if kind == "env_presence":
+        flags.append(probe["env"])
+    if kind == "file_present":
+        paths.append(root / probe["relpath"])
+    if kind == "allowlist_browser":
+        paths.append(home / ".gemini" / "antigravity" / "browserAllowlist.txt")
+    if kind == "gh_auth":
+        if any(name in env for name in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
+                                       "GITHUB_ENTERPRISE_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME")):
+            return None
+        paths.append(home / ".config" / "gh" / "hosts.yml")
+    if kind == "playwright":
+        # Its runtime can change inside a nested platform-dependent browser cache.
+        return None
+    session = deps.get("session_generation", 0)
+    if type(session) is not int:
+        return None
+    key = (spec["id"], os.getpid(), root, home, Path.cwd(), deps["platform"],
+           tuple(spec["allowed_scope"]), json.dumps(probe, sort_keys=True),
+           deps["runner"] if executable or kind == "codex_sol_mcp" else None,
+           deps["fetch"] if kind in ("http_health", "ollama_local") else None,
+           tuple(_path_version(path) for path in paths), tuple(name in env for name in flags), session)
+    hash(key)
+    return key
+
+
+def _record(spec: dict, deps: dict, live: bool, ttl_seconds: int, refresh: bool = False):
     """Build (or fetch from TTL cache) the public dict for one spec."""
     now = float(deps["clock"]())
-    key = spec["id"]
-    if live:
+    try:
+        key = _probe_cache_key(spec, deps) if live else None
+    except (OSError, RuntimeError, TypeError, ValueError):
+        key = None
+    if key is not None:
         cached = _PROBE_CACHE.get(key)
-        if cached and now < cached["_exp"]:
-            return dict(cached["row"])
+        if cached and cached["_at"] <= now < cached["_exp"]:
+            if not refresh or now < cached["_refresh_after"]:
+                return deepcopy(cached["row"])
     configured, cfg_reason, cfg_evidence = _configured(spec, deps)
     allowed_scope = list(spec["allowed_scope"])
     if live:
@@ -737,8 +800,14 @@ def _record(spec: dict, deps: dict, live: bool, ttl_seconds: int):
         "est_latency_ms": spec["est_latency_ms"],
         "est_token_overhead": spec["est_token_overhead"],
     }
-    if live:
-        _PROBE_CACHE[key] = {"_exp": now + cache_ttl, "row": dict(row)}
+    if key is not None:
+        cooldown = 0
+        if status in ("auth_failed", "rate_limited"):
+            cooldown = cache_ttl
+        elif status == "unavailable":
+            cooldown = int(spec.get("failure_cooldown_seconds") or 0)
+        _PROBE_CACHE[key] = {"_at": now, "_exp": now + cache_ttl,
+                             "_refresh_after": now + cooldown, "row": deepcopy(row)}
     return row
 
 
@@ -748,12 +817,11 @@ def probe_all(live: bool = True, ttl_seconds: int = DEFAULT_TTL_SECONDS,
 
     ``live=False`` runs static config checks only (probe_status stays
     ``not_probed``); ``live=True`` executes the bounded live probes and caches
-    results for ``ttl_seconds`` unless ``refresh`` is set.
+    results for ``ttl_seconds``. Refresh rechecks all candidates in the current
+    environment once their failure cooldown allows it.
     """
     deps = {**_default_deps(), **(deps or {})}
-    if refresh:
-        clear_cache()
-    return [_record(spec, deps, live, ttl_seconds) for spec in _SPECS]
+    return [_record(spec, deps, live, ttl_seconds, refresh) for spec in _SPECS]
 
 
 def _scope_allows(allowed, requested) -> bool:
@@ -785,10 +853,8 @@ def resolve(capability: str, scope: str | None = None, *,
             refresh: bool = False, deps: dict | None = None) -> list:
     """Return per-candidate dicts serving ``capability`` (or tool id) under ``scope`` cleanly."""
     merged_deps = {**_default_deps(), **(deps or {})}
-    if refresh:
-        clear_cache()
     matching = [s for s in _SPECS if capability == s["id"] or capability in s["capabilities"]]
-    rows = [_record(spec, merged_deps, live, ttl_seconds) for spec in matching]
+    rows = [_record(spec, merged_deps, live, ttl_seconds, refresh) for spec in matching]
     return [r for r in rows if _scope_allows(r["allowed_scope"], scope)]
 
 

@@ -102,12 +102,27 @@ public final class FinalAnswerPostProcessor {
                 memoryDenyReason);
     }
 
+    /** A section may extend the exact approved URL only when the public URL policy accepts it. */
+    public static boolean matchesWebCitationDestination(String source, String destination) {
+        return source != null && destination != null && (source.equals(destination)
+                || (destination.startsWith(source + "#")
+                && source.equals(RagEvidenceAttributionService.sanitizePublicUrl(destination))));
+    }
+
+    /** Finds unambiguous web bindings in the answer body using the final citation rules. */
+    public static Set<String> citedWebMarkers(String content, String query, List<RagEvidenceMetadata> evidence) {
+        if (content == null || content.isBlank() || evidence == null || evidence.isEmpty()) return Set.of();
+        Set<String> citedMarkers = new HashSet<>();
+        new CitationBindings(evidence).check(content, query, citedMarkers);
+        return Set.copyOf(citedMarkers);
+    }
+
     private record CitationCheck(String content, boolean hasProseCitation) {}
 
     private static final class CitationBindings {
         private static final String MARKER = "W[1-9][0-9]{0,3}";
         private static final Pattern MARKER_WORD = Pattern.compile("(?<![\\p{L}\\p{N}_])" + MARKER + "(?![\\p{L}\\p{N}_])");
-        private static final Pattern BRACKET = Pattern.compile("(?<![!])\\[((?:[^\\[\\]\\r\\n]|\\[" + MARKER + "])*+)]");
+        private static final Pattern BRACKET = Pattern.compile("(!?)\\[((?:[^\\[\\]\\r\\n]|\\[" + MARKER + "])*+)]");
         private static final Pattern REFERENCE = Pattern.compile("\\[([^\\[\\]\\r\\n]*)]");
         private static final Pattern REFERENCE_DEFINITION =
                 Pattern.compile("(?im)^[ \\t]{0,3}(?:> ?)*\\[W[1-9][0-9]{0,3}]:[^\\r\\n]*(?:\\R[ \\t]+[^\\r\\n]*)?");
@@ -119,12 +134,11 @@ public final class FinalAnswerPostProcessor {
         private static final Pattern LITERAL_CUE = Pattern.compile(
                 "(?i)(?:\\b(?:literal|syntax|example|verbatim)\\b|문법|예시|리터럴)[^.!?。！？\\r\\n]{0,24}$");
         private static final Pattern PROTECTED = Pattern.compile(
-                "(?ms)^ {0,3}(`{3,}|~{3,})[^\\r\\n]*(?:\\R|\\z).*?(?:^ {0,3}\\1[`~]*[ \\t]*(?=\\R|\\z)|\\z)"
-                + "|^(?: {4}|\\t)[^\\r\\n]*"
-                + "|(?i:<(pre|code)\\b[^>]*>.*?</\\2\\s*>)|<!--.*?(?:-->|\\z)"
-                + "|(?<!`)(`+)(?!`).*?(?<!`)\\3(?!`)"
-                + "|(?<!\\\\)\\\\\\[(?!W[1-9][0-9]{0,3}]).*?\\\\]|(?<!\\\\)\\\\\\(.*?\\\\\\)"
-                + "|(?<![\\\\$])(\\$\\$|\\$)(?![\\s$]).*?(?<![\\s$])\\4(?!\\$)"
+                "(?s)(?i:<(pre|code)\\b[^>]*>.*?</\\1\\s*>)|<!--.*?(?:-->|\\z)"
+                + "|(?<!`)(`+)(?!`).*?(?<!`)\\2(?!`)"
+                + "|(?<!\\\\)\\\\\\[(?!W[1-9][0-9]{0,3}])[^\\r\\n]*?\\\\]|(?<!\\\\)\\\\\\(.*?\\\\\\)"
+                + "|(?<![\\\\$])\\$\\$(?![\\s$])[^$\\r\\n]+?(?<![\\s$])\\$\\$(?!\\$)"
+                + "|" + RagEvidenceAttributionService.INLINE_DOLLAR_MATH
                 + "|\\\\\\[" + MARKER + "]");
         private static final Pattern DESTINATION_ESCAPE = Pattern.compile("\\\\(\\p{Punct})");
 
@@ -133,10 +147,11 @@ public final class FinalAnswerPostProcessor {
         private CitationBindings(List<RagEvidenceMetadata> evidence) {
             var markerCounts = new HashMap<String, Integer>();
             for (RagEvidenceMetadata row : evidence) {
-                if (row.marker() != null) markerCounts.merge(row.marker(), 1, Integer::sum);
+                if (row != null && row.marker() != null) markerCounts.merge(row.marker(), 1, Integer::sum);
             }
             Set<String> locators = new HashSet<>();
             for (RagEvidenceMetadata row : evidence) {
+                if (row == null) continue;
                 String marker = row.marker();
                 if (!"WEB".equals(row.kind()) || row.attachment() != null || marker == null
                         || !MARKER_WORD.matcher(marker).matches() || markerCounts.get(marker) != 1) continue;
@@ -147,23 +162,43 @@ public final class FinalAnswerPostProcessor {
         }
 
         private CitationCheck check(String content, String query) {
+            return check(content, query, new HashSet<>());
+        }
+
+        private CitationCheck check(String content, String query, Set<String> citedMarkers) {
             Set<String> literalMarkers = new HashSet<>();
             if (query != null) {
                 var literals = LITERAL_REQUEST.matcher(query);
                 while (literals.find()) literalMarkers.add(literals.group(1) != null ? literals.group(1) : literals.group(2));
             }
-            var protectedSpans = PROTECTED.matcher(content);
+            var blocks = RagEvidenceAttributionService.markdownCodeSpans(content);
+            var inline = PROTECTED.matcher(content);
             StringBuilder result = new StringBuilder(content.length());
             boolean cited = false;
             boolean appendix = false;
-            Set<String> citedMarkers = new HashSet<>();
             int from = 0;
-            while (protectedSpans.find()) {
-                var prose = checkProse(content.substring(from, protectedSpans.start()), literalMarkers, appendix, cited, citedMarkers);
-                result.append(prose.content()).append(protectedSpans.group());
+            boolean hasInline = inline.find();
+            for (int i = 0; hasInline || i < blocks.size();) {
+                int start;
+                int end;
+                boolean codeBlock = i < blocks.size() && (!hasInline || blocks.get(i).start() <= inline.start());
+                if (codeBlock) {
+                    var block = blocks.get(i++);
+                    start = block.start();
+                    end = block.end();
+                } else {
+                    start = inline.start();
+                    end = inline.end();
+                    hasInline = inline.find();
+                }
+                if (end <= from) continue;
+                int boundary = Math.max(from, start);
+                var prose = checkProse(content.substring(from, boundary), literalMarkers, appendix, cited, citedMarkers);
+                result.append(prose.content()).append(content, boundary, end);
                 cited |= prose.hasProseCitation();
                 appendix |= SOURCE_APPENDIX.matcher(prose.content()).find();
-                from = protectedSpans.end();
+                from = end;
+                if (codeBlock && hasInline && inline.start() < from) hasInline = inline.find(from);
             }
             var prose = checkProse(content.substring(from), literalMarkers, appendix, cited, citedMarkers);
             return new CitationCheck(result.append(prose.content()).toString(), cited || prose.hasProseCitation());
@@ -228,20 +263,25 @@ public final class FinalAnswerPostProcessor {
             boolean cited = false;
             while (brackets.find(end)) {
                 int start = brackets.start();
-                String label = brackets.group(1);
-                String marker = explicitMarker(label);
+                String label = brackets.group(2);
                 int suffix = brackets.end();
                 var link = parseLink(text, suffix);
                 var reference = REFERENCE.matcher(text).region(suffix, text.length());
+                result.append(text, end, start);
+                if (!brackets.group(1).isEmpty()) {
+                    end = link != null ? link.end() : reference.lookingAt() ? reference.end() : suffix;
+                    result.append(text, start, end);
+                    continue;
+                }
+                String marker = explicitMarker(label);
                 boolean direct = MARKER_WORD.matcher(label).matches();
                 boolean explicit = marker != null || MARKER_WORD.matcher(label).find();
                 String boundMarker = explicit ? marker : appendixMarker;
                 RagEvidenceMetadata bound = sources.get(boundMarker);
                 String source = bound == null ? null : bound.source();
-                result.append(text, end, start);
                 end = suffix;
                 if (link != null && (explicit || appendixMarker != null)) {
-                    if (source != null && source.equals(link.destination())) {
+                    if (matchesWebCitationDestination(source, link.destination())) {
                         result.append(text, start, link.end());
                         cited = true;
                         if (citedMarkers != null && boundMarker != null) citedMarkers.add(boundMarker);

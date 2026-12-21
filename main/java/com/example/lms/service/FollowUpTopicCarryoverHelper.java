@@ -100,9 +100,15 @@ public final class FollowUpTopicCarryoverHelper {
     private static final Pattern PRIOR_EXPLANATION = Pattern.compile(
             "^(?:아까|방금|앞서|이전에?|전에)\\s*(?:설명한|말한|알려준)\\s*(?:내용|부분|것)(?:을|에\\s*대해)?\\s*");
     private static final Pattern ADDITIONAL_SOURCES = Pattern.compile(
-            "(?:^|(?<=\\s))(?:추가(?:적인)?\\s*(?:근거(?:와\\s*(?:관련\\s*)?자료)?|자료|출처|정보)(?:를|을)?"
-                    + "|(?:관련\\s*)?(?:자료|출처|정보|근거)(?:를|을)?\\s*(?:추가로|더))\\s*"
-                    + "(?:찾아|검색해|알려|보여)\\s*(?:줘요?|주\\s*세요|줄래요?)[.!?？！]*$");
+            "(?:(?:^|(?<=\\s))(?:추가(?:적인)?\\s*(?:근거(?:와\\s*(?:관련\\s*)?자료)?|자료|출처|정보)(?:를|을)?"
+                    + "|(?:관련\\s*)?(?:자료|출처|정보|근거)(?:를|을)?\\s*(?:추가로|더))"
+                    + "|^(?:(?:이번(?:에는|엔|에)?|그럼|그러면)\\s*)?공식\\s*(?:문서|자료|출처|원문)"
+                    + "(?:\\s*근거)?(?:도|를|을)?)\\s*(?:찾아|검색해|알려|보여)\\s*"
+                    + "(?:줘요?|주\\s*세요|줄래요?)[.!?。？！]*$");
+    private static final Pattern ANSWER_CONDENSATION = Pattern.compile(
+            "^(?:(?:방금|직전|아까|이전)\\s*(?:(?:한|쓴)\\s*)?(?:답변|내용|설명)(?:을|를|만)?\\s*)?"
+                    + "(?:한|두|세|네|다섯|\\d{1,2})\\s*(?:문장|줄)(?:으로|로|만|\\s*이내로)\\s*"
+                    + "(?:줄여|요약해|압축해|정리해)\\s*(?:줘요?|주\\s*세요)[.!?。？！]*$");
     private static final Pattern SUBJECTLESS_DETAIL = Pattern.compile(
             "(?iu)^(?:(?:(?:그럼|그러면|더|좀|조금|계속|이어서)\\s*)?(?:(?:좀\\s*더|더|좀)\\s*)?"
                     + "(?:(?:자세히|(?<misspelling>저세히)|상세히|구체적으로)\\s*)?"
@@ -333,12 +339,18 @@ public final class FollowUpTopicCarryoverHelper {
         return match.matches() && match.group("lookup") == null;
     }
 
+    /** Whole-message request to shorten the answer without supplying a new subject. */
+    public static boolean isAnswerCondensation(String query) {
+        return query != null && ANSWER_CONDENSATION.matcher(query.strip()).matches();
+    }
+
     // An explicit lookup keeps the same subject but needs a fresh search.
     private static boolean isSubjectlessDetail(String query) {
         if (query == null) return false;
         String text = query.strip();
         // Topic continuity alone must not authorize reuse of a previous answer's evidence.
-        return ADDITIONAL_SOURCES.matcher(text).matches()
+        return isAnswerCondensation(text)
+                || ADDITIONAL_SOURCES.matcher(text).matches()
                 || SUBJECTLESS_DETAIL.matcher(PRIOR_EXPLANATION.matcher(text).replaceFirst("")).matches();
     }
 

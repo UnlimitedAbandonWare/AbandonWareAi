@@ -36,6 +36,8 @@ class FleetProgressTests(unittest.TestCase):
         self.complete("runtime")
         rid = run_id("runtime")
         self.receipts[rid]["verifies"] = [{"state": "DONE", "accepted": True}]
+        digest = "a" * 64
+        self.receipts[rid]["result_json"]["changedFiles"] = [{"path": target, "sha256": digest}]
         campaign = {"campaignId": "fixture", "executionOwner": "codex", "status": "STOPPED"}
         args = fleet.build_parser().parse_args([
             "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
@@ -43,11 +45,8 @@ class FleetProgressTests(unittest.TestCase):
         ])
         with patch.object(progress.campaign_command, "campaign_store_for_wave", return_value=MagicMock()), \
                 patch.object(progress.campaign_command, "bound_wave_state", return_value=campaign), \
-                patch("devin_fleet_parallel_ext.runtime_completion_request", return_value=([target], [])), \
-                patch.object(fleet, "run_process", side_effect=[
-                    {"status": "enqueued", "ticket": {"id": "verify-fixture"}},
-                    {"status": "released"},
-                ]) as coordinator:
+                patch("vibe_chat_autorefresh.scoped_postimages", return_value={target.lower(): digest}), \
+                patch.object(fleet, "run_process", side_effect=self.local_coordinator) as coordinator:
             self.queried.clear()
             stopped = progress.tick(self.manifest, args, fleet)
             coordinator.assert_not_called()
@@ -58,10 +57,13 @@ class FleetProgressTests(unittest.TestCase):
 
             campaign["status"] = "RUNNING"
             resumed = progress.tick(self.manifest, args, fleet)["jobs"]["runtime"]
-            self.assertEqual([call.args[0][3] for call in coordinator.call_args_list],
-                             ["enqueue-verify", "release-edit"])
+            self.assertEqual([call.args[0][3] for call in coordinator.call_args_list], ["enqueue-verify"])
+            central = progress.coord.Store(args.store).load()
+            self.assertEqual(central["claims"], [])
+            ticket, = central["verifyQueue"]
             self.assertEqual((resumed["stage"], resumed["run_id"], resumed["verifyTicketId"]),
-                             ("PASS", rid, "verify-fixture"))
+                             ("PASS", rid, ticket["id"]))
+            self.assertEqual(resumed["releaseReceipt"], ticket["releaseReceipt"])
 
     def test_stopped_campaign_defers_context_replacement_and_preserves_original_id(self):
         self.bind()
@@ -117,6 +119,70 @@ class FleetProgressTests(unittest.TestCase):
         self.assertEqual(after["jobs"]["fresh"]["stage"], "PASS")
         self.assertEqual(after["jobs"]["existing"]["run_id"], rid)
         self.assertEqual(self.dispatched, [])
+
+    def test_capacity_snapshot_distinguishes_unconfirmed_and_confirmed_zero(self):
+        self.write_plan(task("fresh"))
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--auto-sol-fallback",
+        ])
+        for reason, unconfirmed in (("state_unconfirmed", True), ("model_cooldown_wait", False)):
+            with self.subTest(reason=reason):
+                args._devin_capacity_fn = lambda: {"effectiveModelCap": 0, "reason": reason,
+                                                   "stateUnconfirmed": unconfirmed}
+                with patch.object(progress, "apply_sol62_fallback_tick", return_value=False) as fallback:
+                    state = progress.tick(self.manifest, args, fleet)
+                self.assertEqual(state["devinRecoveryState"]["reason"], reason)
+                self.assertIs(state["devinRecoveryState"]["stateUnconfirmed"], unconfirmed)
+                self.assertIs(fallback.call_args.args[7]["stateUnconfirmed"], unconfirmed)
+        self.assertEqual(self.dispatched, [])
+
+    def test_fair_share_wait_preserves_ready_without_takeover(self):
+        import devin_fleet_supervisor_helper as helper
+        import sol62_fallback_executor as sol
+
+        self.write_plan(task("fresh"))
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--auto-sol-fallback",
+        ])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 12, "reason": "configured_ceiling"}
+        args._skip_fair_share = True
+        args._host_resources_fn = lambda: {}
+        with patch.object(helper, "compute_dynamic_devin_budget", return_value={
+            "effectiveSlots": 0, "reason": "fair_share_wait",
+        }), patch.object(sol, "classify_fallback_eligibility") as classify:
+            state = progress.tick(self.manifest, args, fleet)
+        classify.assert_not_called()
+        self.assertEqual(state["nativeAdmissionHold"], "fair_share_wait")
+        self.assertEqual(state["jobs"]["fresh"]["stage"], "READY")
+        self.assertEqual(self.dispatched, [])
+
+    def test_fallback_recheck_preserves_new_native_registration(self):
+        import sol62_fallback_executor as sol
+
+        self.write_plan(task("fresh"))
+        args = fleet.build_parser().parse_args([
+            "advance", "--plan", str(self.plan), "--manifest", str(self.manifest),
+            "--store", str(self.root / "coord"), "--auto-sol-fallback",
+        ])
+        args._devin_capacity_fn = lambda: {"effectiveModelCap": 0, "reason": "model_cooldown_wait"}
+        args._cpu_percent_fn = lambda: 20.0
+        args._active_codex_fn = lambda: 0
+        args._free_ram_fn = lambda: 24.0
+
+        def foreign_registration(*_args, refresh_candidate, **_kwargs):
+            doc = json.loads(self.manifest.read_text(encoding="utf-8"))
+            doc["jobs"]["fresh"].update(stage="ACTIVE", executor="devin", run_id=run_id("fresh"))
+            progress.save(self.manifest, doc)
+            self.assertIsNone(refresh_candidate())
+            return {"stage": "PASS"}
+
+        with patch.object(sol, "run_sol62_fallback_job", side_effect=foreign_registration) as fallback:
+            state = progress.tick(self.manifest, args, fleet)
+        fallback.assert_called_once()
+        self.assertEqual(state["jobs"]["fresh"]["stage"], "ACTIVE")
+        self.assertEqual(state["jobs"]["fresh"]["run_id"], run_id("fresh"))
 
     def test_verified_finding_materializes_one_scoped_followup_across_restart(self):
         self.write_plan(task("first"), task("successor", on_finding={"from": "first", "code": "missing-proof"}))
@@ -244,10 +310,40 @@ class FleetProgressTests(unittest.TestCase):
     def write_plan(self, *tasks):
         self.plan.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
 
-    def delegate(self, spec, args):
+    def local_coordinator(self, argv, timeout=180):
+        parsed = progress.coord.build_parser().parse_args(argv[3:])
+        body, code = parsed.func(progress.coord.Store(parsed.store), parsed)
+        return {**body, "exit": code}
+
+    def claim(self, spec, args):
+        argv = fleet.coord_argv("claim-edit", args.store, spec["worker"], spec["allowed_paths"], [
+            "--task-id", args.registration_task_id, "--registration-attempt-id", args.registration_attempt_id,
+        ])
+        claimed = self.local_coordinator(argv)
+        self.assertEqual(claimed["status"], "claimed")
+        self.assertTrue(args.on_edit_claim(claimed["claim"]))
+        return claimed["claim"]
+
+    def legacy_edit_claim(self, worker, rid, store_path, target):
+        argv = fleet.coord_argv("claim-edit", store_path, worker, [target], ["--run-id", rid])
+        for generation in range(1, 4):
+            result = self.local_coordinator(argv)
+            self.assertEqual(result["status"], "claimed")
+            self.assertEqual(result["claim"]["generation"], generation)
+        return result["claim"]
+
+    def delegate(self, spec, args, rid=None):
         self.assertFalse(args.force)
         self.dispatched.append(spec["title"])
-        return {"run_id": run_id(spec["title"]), "state": "PENDING"}
+        result = {"run_id": rid or run_id(spec["title"]), "state": "PENDING"}
+        if spec["access"] == "edit":
+            claim = self.claim(spec, args)
+            result.update(claim=claim, claimStatus="claimed")
+            progress.coord.apply_delegated_run_bind(
+                result, args.store, spec["worker"], spec["allowed_paths"], claim,
+                registration_attempt_id=args.registration_attempt_id,
+            )
+        return result
 
     def bridge(self, argv, _bridge, timeout=180):
         ids = [argv[i + 1] for i, value in enumerate(argv[:-1]) if value == "--run-id"]
@@ -343,12 +439,12 @@ class FleetProgressTests(unittest.TestCase):
         def release(argv, timeout=180):
             self.assertIn("release-edit", argv)
             events.append("release")
-            return {"status": "released"}
+            return self.local_coordinator(argv, timeout)
 
-        def replace(spec, _args):
+        def replace(spec, args):
             events.append("delegate")
             submitted.append(spec)
-            return {"run_id": run_id("replacement"), "state": "PENDING"}
+            return self.delegate(spec, args, run_id("replacement"))
 
         with patch.object(fleet, "run_process", side_effect=release), \
                 patch.object(fleet, "_claim_and_delegate", side_effect=replace):
@@ -370,11 +466,11 @@ class FleetProgressTests(unittest.TestCase):
         first = self.terminal_isolated_edit()
         submitted = []
 
-        def replace(spec, _args):
+        def replace(spec, args):
             submitted.append(spec)
-            return {"run_id": run_id("replacement"), "state": "PENDING"}
+            return self.delegate(spec, args, run_id("replacement"))
 
-        with patch.object(fleet, "run_process", return_value={"status": "released"}), \
+        with patch.object(fleet, "run_process", side_effect=self.local_coordinator), \
                 patch.object(fleet, "_claim_and_delegate", side_effect=replace):
             self.advance()
             replacement = run_id("replacement")
@@ -416,7 +512,7 @@ class FleetProgressTests(unittest.TestCase):
     def test_rebalancer_isolated_edit_replacement_preserves_attestation_and_releases_first(self):
         target = "scripts/isolated-e4.py"
         worker = {"worker": "iso", "run_id": "run-old", "access": "edit", "allowed_paths": [target],
-                  "claim": {"worker": "iso", "generation": 3, "runId": "run-old"}}
+                  "claim": self.legacy_edit_claim("iso", "run-old", self.root / "coord", target)}
         plan_worker = {"worker": "iso", "goal": "Fix the isolated file cleanly", "access": "edit",
                        "allowed_paths": [target], "acceptance": ["synthetic check -> PASS"],
                        "priority": 0, "difficulty": "high"}
@@ -434,11 +530,12 @@ class FleetProgressTests(unittest.TestCase):
         self.assertLess(len(spec["context"]), 1200)
 
         events = []
+        release_edit = rebalancer.coord.cmd_release_edit
 
-        def release(_store, args):
+        def release(store, args):
             events.append("release")
             self.assertEqual((args.worker, args.run_id, args.claim_gen), ("iso", "run-old", 3))
-            return {"status": "released"}, 0
+            return release_edit(store, args)
 
         def handoff(_worker, claim_worker, _store, paths, run_id=None):
             events.append("claim")
@@ -483,13 +580,14 @@ class FleetProgressTests(unittest.TestCase):
             "store": str(store), "worktreeIsolation": isolation,
             "workers": [{"worker": "iso", "run_id": "run-old", "state": "EXITED_UNVERIFIED",
                          "access": "edit", "allowed_paths": [target],
-                         "claim": {"worker": "iso", "generation": 3, "runId": "run-old"}}]
+                         "claim": self.legacy_edit_claim("iso", "run-old", store, target)}]
         }), encoding="utf-8")
         events, delegated = [], []
+        release_edit = rebalancer.coord.cmd_release_edit
 
-        def release(_store, args):
+        def release(store, args):
             events.append("release")
-            return {"status": "released"}, 0
+            return release_edit(store, args)
 
         def handoff(_worker, claim_worker, _store, paths, run_id=None):
             events.append("claim")
@@ -535,19 +633,82 @@ class FleetProgressTests(unittest.TestCase):
 
     def test_recover_registrations_recovers_submitting_edit_job(self):
         self.write_plan(task("edit-sub", access="edit", allowed_paths=["scripts/sub-edit.py"]))
-        fleet._claim_and_delegate.side_effect = OSError("interrupted")
+
+        def interrupt(spec, args):
+            self.claim(spec, args)
+            raise OSError("interrupted")
+
+        fleet._claim_and_delegate.side_effect = interrupt
         self.assertEqual(self.advance()[0], 2)
         fleet._claim_and_delegate.side_effect = self.delegate
         self.complete("edit-sub")
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         job = manifest["jobs"]["edit-sub"]
-        job.update(claimGen=1, claimStatus="claimed")
-        progress.save(self.manifest, manifest)
+        self.assertEqual((job["stage"], job["claim"]["generation"]), ("SUBMITTING", 1))
+        self.assertEqual(job["claim"]["registrationAttemptId"], job["registrationAttemptId"])
         with patch.object(progress, "lookup_registrations", return_value={"edit-sub": run_id("edit-sub")}):
-            with patch.object(fleet, "run_process", return_value={"status": "released"}):
+            with patch.object(fleet, "run_process", side_effect=self.local_coordinator):
                 out = self.advance()[1]
         self.assertEqual(out["jobs"]["edit-sub"]["stage"], "PASS")
         self.assertEqual(out["jobs"]["edit-sub"]["run_id"], run_id("edit-sub"))
+
+    def test_binding_hold_polls_id_and_occupies_slot_then_accepts_exactly_once(self):
+        self.write_plan(task("edit", access="edit", allowed_paths=["scripts/new-edit.py"]), task("second"))
+        rid = run_id("edit")
+        coord = progress.coord
+        with patch.object(coord, "cmd_bind_edit_run", side_effect=coord.CoordError("state-lock-busy")), \
+                patch.object(fleet, "run_process", side_effect=self.local_coordinator) as release:
+            self.assertEqual(self.advance("--slots", "1")[0], 0)
+            self.complete("edit")
+            report = self.advance()[1]["jobs"]["edit"]
+            self.assertEqual(self.queried, [("status", [rid])])
+            self.assertEqual((report["run_id"], report["stage"], report["bindHold"], report["released"]),
+                             (rid, "ACTIVE", True, False))
+            self.assertTrue(report["blockerReason"].endswith("state-lock-busy"))
+            self.assertEqual(self.dispatched, ["edit"])
+            release.assert_not_called()
+        with patch.object(fleet, "run_process", side_effect=self.local_coordinator) as release:
+            self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "PASS")
+            self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "PASS")
+            release.assert_called_once()
+        self.assertEqual(self.dispatched, ["edit", "second"])
+
+    def test_terminal_recheck_rejects_unproven_claim(self):
+        self.write_plan(task("edit", access="edit", allowed_paths=["scripts/new-edit.py"]))
+        self.assertEqual(self.advance()[0], 0)
+        self.complete("edit")
+        store = progress.coord.Store(self.root / "coord")
+        with store.mutex():
+            original = store.load()
+        for field, value in (("acquiredAt", "2026-12-18T01:00:00+00:00"),
+                             ("generation", None), ("runId", run_id("foreign"))):
+            with self.subTest(field=field):
+                with store.mutex():
+                    doc = {**original, "claims": [{**original["claims"][0], field: value}]}
+                    store.save(doc)
+                self.queried.clear()
+                with patch.object(fleet, "run_process") as release:
+                    job = self.advance()[1]["jobs"]["edit"]
+                self.assertEqual(job["stage"], "ACTIVE")
+                self.assertTrue(job["bindHold"])
+                self.assertEqual(self.queried, [("status", [run_id("edit")])])
+                release.assert_not_called()
+
+    def test_partial_release_cannot_pass_and_exact_release_persists_receipt(self):
+        paths = ["scripts/new-edit.py", "scripts/new-edit-test.py"]
+        self.write_plan(task("edit", access="edit", allowed_paths=paths))
+        self.assertEqual(self.advance()[0], 0)
+        self.complete("edit")
+        saved = json.loads(self.manifest.read_text(encoding="utf-8"))
+        job = saved["jobs"]["edit"]
+        partial = {"status": "released", "worker": job["worker"], "released": paths[:1], "remaining": paths[1:]}
+        with patch.object(fleet, "run_process", return_value=partial):
+            self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "RELEASE_PENDING")
+        with patch.object(fleet, "run_process", side_effect=self.local_coordinator):
+            self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "PASS")
+        persisted = json.loads(self.manifest.read_text(encoding="utf-8"))["jobs"]["edit"]
+        self.assertEqual(persisted["releaseReceipt"]["paths"], sorted(paths))
+        self.assertEqual(persisted["releaseReceipt"]["run_id"], job["run_id"])
 
     def test_handoff_registration_fences_another_manifest_before_native_launch(self):
         from scripts.orch.dyn.continuity_handoff import ContinuityLedger
@@ -1110,14 +1271,11 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
         self.assertEqual(self.advance()[1]["reason"], "manifest-plan-or-settings-changed")
         self.assertEqual(self.dispatched, ["a"])
 
-    def test_runtime_ticket_requires_independent_acceptance_and_precedes_release(self):
+    def test_runtime_ticket_and_release_require_independent_acceptance(self):
         runtime = "main/resources/static/test-sample.js"
         self.write_plan(task("edit", access="edit", allowed_paths=[runtime], allow_protected=True),
                         task("next", after=["edit"]))
-        grant = {"generation": 1, "acquiredAt": "2026-12-02T12:00:00+00:00"}
-        with patch.object(fleet, "_claim_and_delegate",
-                          return_value={"run_id": run_id("edit"), "state": "PENDING", "claim": grant}):
-            self.assertEqual(self.advance()[0], 0)
+        self.assertEqual(self.advance()[0], 0)
         self.complete("edit")
         digest = "b" * 64
         self.receipts[run_id("edit")]["result_json"].update(
@@ -1130,19 +1288,24 @@ rjson = lambda path: {result!r} if path == 'exact-receipt' else None
             if action == "enqueue-verify":
                 self.assertIn("--run-id", argv)
                 self.assertIn("--expected-postimages", argv)
+                self.assertIn("--release-on-enqueue", argv)
                 self.assertEqual(argv[argv.index("--run-id") + 1], run_id("edit"))
                 self.assertEqual(json.loads(argv[argv.index("--expected-postimages") + 1]), {runtime: digest})
-                return {"status": "enqueued", "ticket": {"id": "ticket-1"}}
-            state = json.loads(self.manifest.read_text(encoding="utf-8"))
-            self.assertEqual(state["jobs"]["edit"]["verifyTicketId"], "ticket-1")
-            return {"status": "released"}
+            return self.local_coordinator(argv, timeout)
 
-        with patch.object(fleet, "run_process", side_effect=coordinator):
+        with (patch("vibe_chat_autorefresh.scoped_postimages", return_value={runtime: digest}),
+              patch.object(fleet, "run_process", side_effect=coordinator)):
             self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "RUNTIME_REVIEW")
             self.assertEqual(operations, [])
             self.receipts[run_id("edit")]["verifies"] = [{"state": "DONE", "accepted": True}]
             self.assertEqual(self.advance()[1]["jobs"]["edit"]["stage"], "PASS")
-        self.assertEqual(operations, ["enqueue-verify", "release-edit"])
+        self.assertEqual(operations, ["enqueue-verify"])
+        central = progress.coord.Store(self.root / "coord").load()
+        self.assertEqual(central["claims"], [])
+        ticket, = central["verifyQueue"]
+        state = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(state["jobs"]["edit"]["verifyTicketId"], ticket["id"])
+        self.assertEqual(state["jobs"]["edit"]["releaseReceipt"], ticket["releaseReceipt"])
 
     def test_fresh_cli_process_resumes_exact_id_with_no_duplicate(self):
         self.write_plan(task("inspect"), task("verify", after=["inspect"]))

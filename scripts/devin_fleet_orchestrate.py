@@ -186,20 +186,28 @@ def _claim_and_delegate(n, args):
     for k in ("model", "priority", "difficulty"):
         if k in n:
             r[k] = n[k]
+    attempt_id = getattr(args, "registration_attempt_id", None)
+    invoke = getattr(args, "observe_call", lambda _name, fn, *a, **kw: fn(*a, **kw))
     if n["access"] == "edit":
         if args.dry_run:
             r["claimStatus"] = "dry-run"
         else:
-            c = run_process(coord_argv(
-                "claim-edit", args.store, n["worker"], n["allowed_paths"],
-                ["--ttl-sec", str(args.ttl_sec)]), timeout=getattr(args, "operation_timeout", 180))
+            claim_args = ["--ttl-sec", str(args.ttl_sec)]
+            if attempt_id:
+                claim_args += ["--task-id", args.registration_task_id, "--registration-attempt-id", attempt_id]
+            c = invoke("editClaimRoundTrip", run_process, coord_argv(
+                "claim-edit", args.store, n["worker"], n["allowed_paths"], claim_args),
+                timeout=getattr(args, "operation_timeout", 180))
             r["claimStatus"] = c.get("status") or "error"
             r["claim"] = c.get("claim")
             if r["claimStatus"] != "claimed":
                 r["reason"] = "claim_%s:%s" % (r["claimStatus"],
                                              c.get("reason") or "")
                 return r
-    res = run_devin_sub(offload._delegate_argv(
+            if attempt_id and not args.on_edit_claim(r["claim"]):
+                r["reason"] = "work_scope_unproven"
+                return r
+    res = invoke("nativeRegistrationCall", run_devin_sub, offload._delegate_argv(
         n, dry_run=args.dry_run, force=args.force), args.devin_sub, timeout=getattr(args, "operation_timeout", 180))
     r.update(delegated=bool(res.get("ok")),
              run_id=res.get("run_id") or res.get("subRunId"),
@@ -207,7 +215,9 @@ def _claim_and_delegate(n, args):
     if isinstance(r.get("claim"), dict) and r["claim"].get("generation") is not None:
         r["claimGen"] = r["claim"].get("generation")
     if n["access"] == "edit" and not args.dry_run and r.get("delegated") and r.get("run_id"):
-        apply_delegated_run_bind(r, args.store, n["worker"], n["allowed_paths"], r.get("claim"))
+        binding_args = {"registration_attempt_id": attempt_id} if attempt_id else {}
+        invoke("centralBindingRoundTrip", apply_delegated_run_bind,
+               r, args.store, n["worker"], n["allowed_paths"], r.get("claim"), **binding_args)
     return r
 def admission_clock(): return time.time()
 def admission_sleep(seconds): return time.sleep(seconds)
@@ -346,18 +356,7 @@ def run_verify_cycle(target="main", store=None, timeout=900, ticket_ids=()):
         observed.extend(tid for tid in pending if tid in applied)
     return {"status": "ran", "exit": r.get("exit"), "reason": r.get("reason"),
             "verifiedTicketIds": observed, "detail": {k: v for k, v in r.items() if k != "exit"}}
-def _release_extra_args(worker):
-    claim = worker.get("claim") if isinstance(worker.get("claim"), dict) else {}
-    run_id = worker.get("run_id")
-    extra = ["--run-id", str(run_id)] if run_id else []
-    gen = claim.get("generation") if claim.get("generation") is not None else worker.get("claimGen")
-    if gen is not None:
-        extra += ["--claim-gen", str(gen)]
-    if claim.get("acquiredAt"):
-        extra += ["--claim-acquired-at", claim["acquiredAt"]]
-    if claim.get("taskId"):
-        extra += ["--task-id", claim["taskId"]]
-    return extra
+_release_extra_args = progress.release_extra_args
 def _release_terminal_workers(doc, by_id, dry_run, devin_sub=None):
     from devin_fleet_legacy_finalize import release_terminal_workers
     return release_terminal_workers(doc, by_id, dry_run, devin_sub, sys.modules[__name__])

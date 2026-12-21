@@ -26,6 +26,41 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class ConversationContextCarryoverTest {
+
+    @Test
+    void answerCondensationStaysLocalButExplicitEvidenceAndCurrentFactsSearch() {
+        var search = new SearchDecisionService();
+        var opener = search.decideForPublicChatSurfaceWithBase("재귀 함수가 뭐야?", SearchMode.AUTO, 3);
+        var condensation = search.decideForPublicChatSurfaceWithBase("한 문장으로 줄여 줘.", SearchMode.AUTO, 3);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, opener.effective().route());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, condensation.baseRoute());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, condensation.effective().route());
+        assertFalse(condensation.effective().shouldSearch());
+        assertEquals("session_context", condensation.effective().reason());
+
+        for (String question : List.of("이번에는 공식 문서 근거도 보여 줘.",
+                "이번엔 공식 문서 근거도 보여 줘.", "자바와 파이썬의 최신 안정 버전을 비교해 줘.")) {
+            var evidence = search.decideForPublicChatSurfaceWithBase(question, SearchMode.AUTO, 3);
+            assertTrue(evidence.effective().shouldSearch(), question);
+            assertEquals(DynamicRagRoute.WEB_SEARCH_RAG, evidence.effective().route(), question);
+            assertFalse(search.decideForPublicChatSurfaceWithBase(question, SearchMode.OFF, 3)
+                    .effective().shouldSearch(), question);
+        }
+
+        var mixed = search.decideForPublicChatSurfaceWithBase(
+                "한 문장으로 줄여 주고 공식 문서도 검색해 줘.", SearchMode.AUTO, 3).effective();
+        assertTrue(mixed.shouldSearch());
+        assertEquals(DynamicRagRoute.HYBRID_AGENTIC_RAG, mixed.route());
+
+        for (String edit : List.of("웹 검색하지 말고 지금 답변만 존댓말로 바꿔 줘.",
+                "웹 검색은 하지 말고 지금 답변만 존댓말로 바꿔 줘.",
+                "아까 설명한 내용에서 핵심만 다시 정리해 줘.")) {
+            var local = search.decideForPublicChatSurfaceWithBase(edit, SearchMode.AUTO, 3).effective();
+            assertEquals(DynamicRagRoute.DIRECT_ANSWER, local.route(), edit);
+            assertFalse(local.shouldSearch(), edit);
+        }
+    }
+
     @Test
     void searchRoutesCanonicalComparisonsAndKeepsSearchPolicyGuards() {
         var search = new SearchDecisionService();

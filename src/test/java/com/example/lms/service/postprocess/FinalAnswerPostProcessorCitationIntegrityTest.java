@@ -34,6 +34,18 @@ class FinalAnswerPostProcessorCitationIntegrityTest {
     }
 
     @Test
+    void documentSectionsBindWithoutAuthorizingRoutesOrChangedQueries() {
+        String anchor = "[W1](" + URL + "#overview)";
+        assertEquals(java.util.Set.of("W1"),
+                FinalAnswerPostProcessor.citedWebMarkers(anchor, null, List.of(SOURCE)));
+        assertTrue(finish("Result " + anchor, List.of(SOURCE), true).content().contains(anchor));
+        for (String suffix : List.of("#/other", "#!page", "#%2Fother", "#%21page", "&extra=1#overview")) {
+            assertTrue(FinalAnswerPostProcessor.citedWebMarkers(
+                    "[W1](" + URL + suffix + ")", null, List.of(SOURCE)).isEmpty(), suffix);
+        }
+    }
+
+    @Test
     void oneExactUrlCanBindTwiceButAnEditedQueryCannotBind() {
         String valid = "[W1](<" + URL + "> \"Source\")";
         String body = "Announcement " + valid + ". Confirmation " + valid + ". "

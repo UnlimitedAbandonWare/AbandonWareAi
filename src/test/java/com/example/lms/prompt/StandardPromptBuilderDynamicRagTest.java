@@ -44,6 +44,9 @@ class StandardPromptBuilderDynamicRagTest {
                 .web(List.of(content("In Orion 4.2, Smart Merge is marked Preview.", url, false)))
                 .evidence(List.of(citation("W1", "WEB", url))).build();
 
+        var result = builder.buildInstructionsWithPolicy(ctx);
+        assertThat(result.currentFeatureRecommendationsApplied()).isTrue();
+        assertThat(result.text()).isEqualTo(builder.buildInstructions(ctx));
         assertThat(builder.buildInstructions(ctx)).contains("### CURRENT FEATURE RECOMMENDATIONS",
                 "standalone factual sentence", "version and release state", "marker before the final punctuation",
                 "ordering as your recommendation", "literal Markdown prefixes `1. `, `2. `",
@@ -54,6 +57,14 @@ class StandardPromptBuilderDynamicRagTest {
                 .doesNotContain("### CURRENT FEATURE RECOMMENDATIONS");
         assertThat(builder.buildInstructions(ctx.toBuilder().minWordCount(0)
                 .verbosityHint("brief").build())).doesNotContain("### CURRENT FEATURE RECOMMENDATIONS");
+        for (var excluded : List.of(ctx.toBuilder().evidence(List.of()).build(),
+                ctx.toBuilder().userQuery("How does Smart Merge work?").build(),
+                ctx.toBuilder().minWordCount(0).verbosityHint("brief").build(),
+                ctx.toBuilder().conversationScope(com.example.lms.service.ChatConversationContext.Scope.G2).build())) {
+            var other = builder.buildInstructionsWithPolicy(excluded);
+            assertThat(other.currentFeatureRecommendationsApplied()).isFalse();
+            assertThat(other.text()).isEqualTo(builder.buildInstructions(excluded));
+        }
     }
 
     @Test

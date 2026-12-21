@@ -17,6 +17,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -79,6 +80,35 @@ class ChatApiPrefetchFollowUpIsolationTest {
         assertEquals("원신 라이덴", controller.resolveTurnPrefetchAnchorSubject(session, "그게 뭐야?", false));
         assertEquals("원신 라이덴", controller.resolveTurnPrefetchAnchorSubject(session, "조화가 좋은 캐릭터는 누구냐?", false));
         assertEquals(true, FollowUpTopicCarryoverHelper.hasExplicitTopicShift("헤비가 뭐야?", "재귀 함수"));
+    }
+
+    @Test
+    void subjectlessOfficialSearchAfterCondensationUsesOnlyItsOwnSessionTopic() {
+        var history = mock(ChatHistoryService.class);
+        when(history.getRecentHistoryWindow(eq(103L), anyInt())).thenReturn(Optional.of(List.of(
+                new ChatHistoryService.RecentHistoryTurn(1L, "user", "재귀 함수가 뭐야?", 0),
+                new ChatHistoryService.RecentHistoryTurn(2L, "assistant", "종료 조건까지 자기 자신을 호출합니다.", 1),
+                new ChatHistoryService.RecentHistoryTurn(3L, "user", "한 문장으로 줄여 줘.", 2),
+                new ChatHistoryService.RecentHistoryTurn(4L, "assistant", "종료 조건까지 반복합니다.", 3))));
+        when(history.getRecentHistoryWindow(eq(104L), anyInt())).thenReturn(Optional.empty());
+
+        var subjectResolver = mock(SubjectResolver.class);
+        when(subjectResolver.resolveMultipleEntities(anyString())).thenReturn(List.of());
+        when(subjectResolver.resolveMultipleEntities("재귀 함수가 뭐야?")).thenReturn(List.of("재귀 함수"));
+        var controller = controller(history, subjectResolver);
+        var recent = List.of("User: 재귀 함수가 뭐야?", "Assistant: 종료 조건까지 자기 자신을 호출합니다.",
+                "User: 한 문장으로 줄여 줘.", "Assistant: 종료 조건까지 반복합니다.");
+
+        for (String official : List.of("이번에는 공식 문서 근거도 보여 줘.", "이번엔 공식 문서 근거도 보여 줘.")) {
+            String anchor = controller.resolveTurnPrefetchAnchorSubject(session(103L), official, false);
+            assertEquals("재귀 함수", anchor, official);
+            assertEquals("재귀 함수", FollowUpTopicCarryoverHelper.resolveEffectiveCarrySubject(
+                    official, null, recent, null), official);
+            String providerQuery = ChatApiController.prefetchProviderSearchQuery(
+                    official, ChatApiController.anchoredPrefetchQuery(official, anchor));
+            assertTrue(providerQuery.contains("재귀 함수"), official);
+            assertNull(controller.resolveTurnPrefetchAnchorSubject(session(104L), official, false), official);
+        }
     }
 
     private static ChatSession session(long id) {

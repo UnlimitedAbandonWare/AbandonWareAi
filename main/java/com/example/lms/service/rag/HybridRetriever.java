@@ -44,15 +44,15 @@ import com.example.lms.trace.SafeRedactor;
 
 import java.util.Map; // [HARDENING]
 // imports
-import com.example.lms.service.rag.rerank.ElementConstraintScorer; //  ???ル㎦?????饔낃동??
+import com.example.lms.service.rag.rerank.ElementConstraintScorer;
 
-import com.example.lms.service.config.HyperparameterService; // ??NEW
+import com.example.lms.service.config.HyperparameterService;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.SameUrlEvidenceReconciler;
 import com.example.lms.infra.resilience.NightmareBreaker;
 import com.example.lms.infra.resilience.NightmareKeys;
-import org.springframework.beans.factory.annotation.Qualifier; // - FIX: ???湲깅룪 ??癲ル슢?꾤땟???????됰쐳??@Qualifier
-import jakarta.annotation.PostConstruct; // + ??좊즵獒뺣돀?? ??ш끽維곩ㅇ???紐껎룂 ??れ삀??뫢??袁⑸즲??援?????ャ뀕??癲ル슣????
+import org.springframework.beans.factory.annotation.Qualifier;
+import jakarta.annotation.PostConstruct;
 
 @Component("vectorRetriever")
 @RequiredArgsConstructor
@@ -68,13 +68,13 @@ public class HybridRetriever implements ContentRetriever {
     private boolean onnxAutoSelectionEnabled;
 
     private static final Logger log = LoggerFactory.getLogger(HybridRetriever.class);
-    // fields (????렺?final ??ш끽維????됰씧????좊즵?? ??ш끽維??
+    // 검색 순위화와 점수 산정에 사용하는 구성 요소.
     private final LightWeightRanker lightWeightRanker;
     // Gate controlling invocation of the expensive cross-encoder reranker.
     private final com.example.lms.service.rag.rerank.RerankGate rerankGate;
     private final AuthorityScorer authorityScorer;
     private static final double GAME_SIM_THRESHOLD = 0.3;
-    // 癲ル슢?????(??ш끽維????Query.metadata?????怨쀪퐨 ??ш끽維??
+    // 검색 쿼리 메타데이터 키.
     private static final String META_ALLOWED_DOMAINS = "allowedDomains"; // List<String>
     private static final String META_MAX_PARALLEL = "maxParallel"; // Integer
     private static final String META_DEDUPE_KEY = "dedupeKey"; // "text" | "url" | "hash"
@@ -82,7 +82,7 @@ public class HybridRetriever implements ContentRetriever {
     @Value("${rag.search.top-k:5}")
     private int topK;
 
-    // 癲ル슪????& ??????
+    // 검색 분기에서 사용하는 핸들러 체인.
     private final RetrievalHandler handlerChain;
     private final ReciprocalRankFuser fuser;
     // Optional weighted RRF fuser. When present and the fusionMode is set
@@ -96,9 +96,9 @@ public class HybridRetriever implements ContentRetriever {
     private final AnswerQualityEvaluator qualityEvaluator;
     private final SelfAskPlanner selfAskPlanner;
     private final RelevanceScoringService relevanceScoringService;
-    private final HyperparameterService hp; // ??NEW: ????깆뱾 ??좊읈?濚욌꼬?댄꺍???棺??짆??
-    private final ElementConstraintScorer elementConstraintScorer; // ??NEW: ???????筌??????饔낃동??
-    private final QueryTransformer queryTransformer; // ??NEW: ???ㅺ컼????れ삀??뫢?癲ル슣??????獄쏅똻??
+    private final HyperparameterService hp; // 질문의 요소 제약을 반영하는 재순위화 점수기.
+    private final ElementConstraintScorer elementConstraintScorer; // 검색용 쿼리를 만드는 변환기.
+    private final QueryTransformer queryTransformer; // 문서 점수 보정 서비스.
     private final AdaptiveScoringService scoring;
     private final KnowledgeBaseService kb;
     // Path formation service used to reinforce high-consistency entity pairs.
@@ -116,14 +116,14 @@ public class HybridRetriever implements ContentRetriever {
     @Autowired(required = false)
     private com.example.lms.service.redis.RedisCooldownService cooldownService;
 
-    // ???NEW: ?????뤆??釉먯뒮筌????れ삀??뫢?????????⑤챶?뺧┼????袁⑤툞)
+    // 재순위화 백엔드가 구성된 경우 주입한다.
     @Autowired(required = false)
-    @Qualifier("noopCrossEncoderReranker") // - FIX: ??3??onnx/noop/embedding) ?野껊챶爾??????れ삀???noop??癲ル슢?뤸뤃??
+    @Qualifier("noopCrossEncoderReranker") // 설정과 실행 조건에 따라 사용할 재순위화 구현.
     private com.example.lms.service.rag.rerank.CrossEncoderReranker crossEncoderReranker;
 
     @Autowired(required = false)
     private Map<String, com.example.lms.service.rag.rerank.CrossEncoderReranker> rerankers = java.util.Collections
-            .emptyMap(); // + ??좊즵獒뺣돀?? ?????ш끽維???袁⑸즲??援?????源낆춭????좊읈???
+            .emptyMap(); // 검색 공급자의 회로 차단기는 선택 항목이다.
 
     @Autowired(required = false)
     private NightmareBreaker nightmareBreaker;
@@ -132,9 +132,9 @@ public class HybridRetriever implements ContentRetriever {
     private DebugEventStore debugEventStore;
 
     @Value("${abandonware.reranker.backend:embedding-model}")
-    private String rerankerBackend; // + ??좊즵獒뺣돀?? ??ш끽維곩ㅇ???紐껎룂??onnx/embedding/noop ???ャ뀕??
+    private String rerankerBackend; // 설정된 재순위화 백엔드 이름.
 
-    // ?域밸Ŧ肉ヨキ?域밸Ŧ留???
+    // 질문 분해, 분석 및 일반 웹 검색에 사용하는 검색기.
     private final SelfAskWebSearchRetriever selfAskRetriever;
     private final AnalyzeWebSearchRetriever analyzeRetriever;
     private final WebSearchRetriever webSearchRetriever;
@@ -146,11 +146,11 @@ public class HybridRetriever implements ContentRetriever {
     @Autowired(required = false)
     private com.example.lms.service.rag.HardNegativeShadowLogger hardNegativeShadowLogger;
 
-    // (????? ?????濡ろ떟??????- ???源끹걬癲???딅텑??釉뚰????怨뚮옖?????????
+    // Tavily 검색기는 해당 빈이 구성된 경우에만 사용한다.
     @Autowired(required = false)
     @org.springframework.beans.factory.annotation.Qualifier("tavilyWebSearchRetriever")
     private ContentRetriever tavilyWebSearchRetriever;
-    // RAG/??ш끽維???
+    // 벡터 검색 서비스와 임베딩 구성 요소.
     private final LangChainRAGService ragService;
     private final EmbeddingModel embeddingModel;
     private final EmbeddingStore<TextSegment> gameEmbeddingStore;
@@ -213,14 +213,14 @@ public class HybridRetriever implements ContentRetriever {
     private final Object retrievalExecutorLock = new Object();
     private volatile java.util.concurrent.ThreadPoolExecutor retrievalExecutor;
 
-    @Value("${hybrid.min-relatedness:0.01}") // ???굿????닳뵣 ??ш낄援?????????
+    @Value("${hybrid.min-relatedness:0.01}") // 결과에 남길 문서의 최소 관련도.
     private double minRelatedness;
     @Value("${hybrid.relatedness-filter.fail-soft:false}")
     private boolean relatednessFilterFailSoft;
-    // ?????? 癲ル슢?꾤땟??? rrf(??れ삀??? | softmax
+    // 점수 결합 모드. 기본값은 RRF다.
     @Value("${retrieval.fusion.mode:rrf}")
     private String fusionMode;
-    // ??softmax ???? ????닳뵣
+    // Softmax 확률 계산에 사용하는 온도.
     @Value("${retrieval.fusion.softmax.temperature:1.0}")
     private double fusionTemperature;
 
@@ -250,9 +250,9 @@ public class HybridRetriever implements ContentRetriever {
     @Value("${ranking.rerank.ce.topK:${rerank.ce.topK:12}}")
     private int rerankCeTopK;
     @Value("${retrieval.rank.use-ml-correction:true}")
-    private boolean useMlCorrection; // ??NEW: ML ?怨뚮옖?????????덈뭷
+    private boolean useMlCorrection; // 순위 점수에 ML 보정을 적용할지 지정한다.
 
-    /** ?濡ろ떟????????????釉먮릍???좊즴甕????ш낄猷?嚥▲렞??*/
+    // 암묵적 근거 일치도를 저장할지 판단하는 임곗값.
     @Value("${retrieval.consistency.threshold:0.8}")
     private double consistencyThreshold;
 
@@ -261,7 +261,7 @@ public class HybridRetriever implements ContentRetriever {
 
     @PostConstruct
     private void selectRerankerByProperty() {
-        // application.yml ??abandonware.reranker.backend ??좊즴??????ㅻ깹???袁⑸즲??援?????筌????ャ뀕??
+        // 등록된 빈 중 설정으로 지정한 재순위화 백엔드를 선택한다.
         try {
             if (rerankerBackend == null || rerankerBackend.isBlank()) {
                 return;
@@ -306,7 +306,7 @@ public class HybridRetriever implements ContentRetriever {
                 com.example.lms.service.rag.rerank.CrossEncoderReranker fallback =
                         rerankers.get("embeddingCrossEncoderReranker");
                 this.crossEncoderReranker = fallback;
-                log.warn("[Hybrid] Reranker beanHash={} beanLength={} not found for backendHash={} backendLength={} ??using {}",
+                log.warn("[Hybrid] 재순위화 빈을 찾지 못했습니다. beanHash={} beanLength={} backendHash={} backendLength={} 사용 구현={}",
                         SafeRedactor.hashValue(key), key == null ? 0 : key.length(),
                         SafeRedactor.hashValue(rerankerBackend), rerankerBackend == null ? 0 : rerankerBackend.length(),
                         fallback.getClass().getSimpleName());
@@ -321,7 +321,7 @@ public class HybridRetriever implements ContentRetriever {
             }
         } catch (Exception e) {
             log.warn("[Hybrid] reranker backend selection failed; preserving injected default errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
-            // ???源놁벁: ???ャ뀕??????됰꽡???????れ삀?????낆뒩??????
+            // 백엔드 선택에 실패하면 기존에 주입된 구현을 유지한다.
         }
     }
 
@@ -678,12 +678,12 @@ public class HybridRetriever implements ContentRetriever {
         }
         final String chosenIndex = chooseIndex(detectedDomain);
 
-        // ???? ?釉뚰???쨨?븐눊猿? ??????ш끽維곲?? ??????????깆（ Intent ??れ삀??뫢??類?뺨??щ빝??濡ろ떟???癲ル슢?꾤땟???????????????????????????????????????
+        // 교육 의도는 감지 도메인과 검색 메타데이터에서 확인한다.
         try {
             boolean isEducationIntent = "EDU".equalsIgnoreCase(detectedDomain)
                     || "EDUCATION".equalsIgnoreCase(detectedDomain);
 
-            // Query metadata?????intent ???⑤베肄???熬곣뱿逾?(???ャ뀖筌?Preprocessor??좊읈? 癲??????됰텑????좊읈???
+            // 전처리 단계가 지정한 쿼리 의도를 읽는다.
             String intentFromMeta = null;
             try {
                 if (md != null) {
@@ -694,7 +694,7 @@ public class HybridRetriever implements ContentRetriever {
                 }
             } catch (Exception ignore) {
                 log.debug("[HybridRetriever] fail-soft stage={}", "intent.metadata");
-                // 癲ル슢??? ????????믩눀?????뺤깓????寃뗏???れ삀?????ш끽維곮?嶺뚮ㅎ?붺빊?????
+                // 메타데이터를 읽지 못해도 도메인 기반 판정은 유지한다.
             }
             if ("education".equalsIgnoreCase(intentFromMeta)
                     || "training".equalsIgnoreCase(intentFromMeta)) {
@@ -702,7 +702,7 @@ public class HybridRetriever implements ContentRetriever {
             }
 
             if (isEducationIntent) {
-                log.debug("[Hybrid] Education intent ??vector-only retrieval (index={})", chosenIndex);
+                log.debug("[Hybrid] 교육 의도에 벡터 검색을 적용합니다. index={}", chosenIndex);
                 ContentRetriever pineRetriever = ragService.asContentRetriever(chosenIndex);
                 List<Content> vectResults = pineRetriever.retrieve(query);
                 List<Content> filteredVectResults = (vectResults == null) ? java.util.Collections.emptyList()
@@ -743,7 +743,7 @@ public class HybridRetriever implements ContentRetriever {
 
         switch (level) {
             case SIMPLE -> {
-                // ??縕??癲ル슣???? WebSearchRetriever ?沃섅굥??, ???⑤챶?뺧┼?Vector??fallback.
+                // 간단한 질문은 웹을 조회하고 필요하면 벡터 검색으로 보완한다.
                 List<Content> webResults = Collections.emptyList();
                 try {
                     webResults = webSearchRetriever.retrieve(query);
@@ -873,10 +873,10 @@ public class HybridRetriever implements ContentRetriever {
             }
         }
 
-        // 癲ル슔?됭짆?륂렭??嶺뚮Ĳ???
+        // 후보에 중복 제거, 관련도 필터, 재순위화 및 결과 상한을 적용한다.
         List<Content> out = finalizeResults(new ArrayList<>(mergedContents), dedupeKey, officialDomains, q, md);
 
-        // ?? ??釉먮릍????⑤벚????濡ろ떟???????? ?袁⑸즵???
+        // 확인한 근거의 일치도 기록은 실패해도 검색 결과를 유지한다.
         try {
             maybeRecordImplicitConsistency(q, out, officialDomains);
         } catch (Exception ignore) {
@@ -888,12 +888,12 @@ public class HybridRetriever implements ContentRetriever {
     }
 
     /**
-     * ?類?뺨??щ빝??濡ろ떟????濡ろ뜏??????????怨쀬굯 癲?????ш낄援?轅곗땡?(fail-soft).
+     * 검증되지 않은 어시스턴트 생성 조각을 제외한다.
+     * 메타데이터가 없으면 기존 조각을 허용한다.
      *
-     * <ul>
-     * <li>癲ル슢??? ???⑤챶?뺧┼????亦?(???類κ뭅???嶺뚮ㅏ援??</li>
-     * <li>ASSISTANT + verified=false ??癲ル슓堉곁땟???/li>
-     * </ul>
+     *
+     *
+     *
      */
     private boolean allowVectorChunk(Content c) {
         if (c == null)
@@ -911,7 +911,7 @@ public class HybridRetriever implements ContentRetriever {
         }
 
         if (md == null || md.isEmpty()) {
-            return true; // ???類κ뭅?????Β?????ㅻ쿋獒????亦?
+            return true; // 메타데이터가 없는 기존 조각은 허용한다.
         }
 
         Object sourceTagRaw = md.get(VectorMetaKeys.META_SOURCE_TAG);
@@ -962,11 +962,11 @@ public class HybridRetriever implements ContentRetriever {
                     && text.toLowerCase(java.util.Locale.ROOT).contains(partner.toLowerCase(java.util.Locale.ROOT));
             if (both) {
                 total++;
-                double w = containsAny(text, SYNERGY_CUES) ? 1.0 : 0.6; // ??筌?瑗몌┼??넊? ??鰲???怨뚮옖????
+                double w = containsAny(text, SYNERGY_CUES) ? 1.0 : 0.6; // 시너지 단서가 있으면 1.0점, 없으면 0.6점으로 시작한다.
                 if (HybridRetrieverSupport.isOfficial(url, officialDomains))
-                    w += 0.1; // ???살쓴????ш끽維곮???怨뚮옖????
+                    w += 0.1; // 공식 도메인이면 0.1점을 더한다.
                 if (w >= 0.9)
-                    hit++; // ??좊즴甕겹끃??癲ル슣??癲ル슣?????怨멸텭????
+                    hit++; // 합산 점수가 0.9 이상인 조각을 일치 건수에 포함한다.
             }
         }
         if (total <= 0)
@@ -1019,11 +1019,11 @@ public class HybridRetriever implements ContentRetriever {
     }
 
     /**
-     * Progressive retrieval:
-     * 1) Local RAG ???Β?띾쭡 ?????源녿뼥 ?野껊챶爾?????釉뚰??㏓뎨????ろ꼤嶺?
-     * 2) 雅?퍔瑗띰㎖????Self-Ask(1~2?????嶺뚮Ĳ???????濡ろ떟????⑥щ뼰 ???얜Ŧ類?
+     * 로컬 RAG 결과와 Self-Ask 검색 후보를 단계적으로 결합한다.
+     *
+     *
      */
-    @Deprecated // ????????濡ろ떟????????濚밸Ŧ遊???濡ろ뜑?灌鍮???影?낅궢??????嶺뚮ㅎ???? ???)
+    @Deprecated
     public List<Content> retrieveProgressive(String question, String sessionKey, int limit) {
         long integrityStarted = System.nanoTime();
         if (question == null || question.isBlank()) {
@@ -1032,7 +1032,7 @@ public class HybridRetriever implements ContentRetriever {
         final int top = Math.max(1, limit);
 
         try {
-            // 1) ?棺??짆?쏆춾?RAG ???Β?띾쭡
+            // 질문의 도메인으로 벡터 인덱스를 선택한다.
             // Detect the domain of the question and select the appropriate pinecone index.
             String domain;
             try {
@@ -1048,8 +1048,8 @@ public class HybridRetriever implements ContentRetriever {
             dev.langchain4j.rag.query.Query qObj = QueryUtils.buildQuery(question, sidForQuery, null);
             Map<String, Object> md0 = toMap(qObj.metadata());
 
-            // ???? pre-fuse candidate cap (retrieveAll/retrieve?? ????곕럡????嚥▲꺃?? ??ш끽維亦???獄쏅똻???????モ뵲)
-            // ??????????????????????
+            // 융합 전 후보 상한을 계산한다.
+
             int prefuseCap = -1;
             int fuseLimit = top;
             try {
@@ -1106,7 +1106,7 @@ public class HybridRetriever implements ContentRetriever {
                 return out.size() > top ? out.subList(0, top) : out;
             }
 
-            // 2) Self-Ask??1~2???????癲ル슣??????獄쏅똻??????ш끽維뺠눧???ш낄援??
+            // Self-Ask가 켜 있고 플래너가 있으면 하위 질문을 구성한다.
             List<String> planned;
             if (!selfAskEnabled || selfAskPlanner == null) {
                 planned = List.of(question);
@@ -1127,7 +1127,7 @@ public class HybridRetriever implements ContentRetriever {
             if (queries.isEmpty())
                 queries = List.of(question);
 
-            // 3) ??ш끽維?????얜????⑥궡異???筌?鍮?癲ル슪?ｇ몭????????
+            // 하위 질문별 검색 후보를 별도 목록에 담는다.
             List<List<Content>> buckets = new ArrayList<>();
             for (String q : queries) {
                 List<Content> acc = new ArrayList<>();
@@ -1138,7 +1138,7 @@ public class HybridRetriever implements ContentRetriever {
                         mdSub.putAll(md0);
                     }
 
-                    // pre-fuse ??影?됀?????lane topK??cap (retriever ?????????ル춪)
+                    // 융합 전 상한을 적용할 때 검색 분기의 개별 topK도 제한한다.
                     if (applyPrefuseCap) {
                         int w = metaInt(mdSub, "webTopK", -1);
                         if (w > fuseLimit)
@@ -1168,7 +1168,7 @@ public class HybridRetriever implements ContentRetriever {
                 buckets.add(acc);
             }
 
-            // ???? ??癲ル슔?됭짆?륂렭??嶺뚮Ĳ????????ㅼ굣筌?top ?袁⑸즵???
+            // 최종 결과 상한과 융합 전 후보 상한을 함께 적용한다.
             // Select the fusion strategy. Softmax fusion is enabled only when
             // the mode is set to 'softmax' and a valid calibration is provided.
             final int fuseK = applyPrefuseCap ? Math.max(1, Math.min(fuseLimit, top)) : top;
@@ -1176,7 +1176,7 @@ public class HybridRetriever implements ContentRetriever {
             // BM25-scale and cosine-scale results merge by rank only.
             List<List<Content>> fusionSources = HybridRetrieverSupport.rankFusionSources(buckets, local);
             List<Content> fused = fuseByMode(fusionSources, fuseK, question);
-            List<Content> combined = new ArrayList<>(local); // 'local'?? ??癲ル슢????????ㅿ폍?????????? ?嶺뚮Ĳ?됭린??筌뚯슦苑????怨쀪퐨????筌뤾퍓???
+            List<Content> combined = new ArrayList<>(local); // 융합 결과를 결합 목록에 추가한다.
             combined.addAll(fused);
 
             List<Content> out = finalizeResults(combined, "text", java.util.Collections.emptyList(), question, md0);
@@ -1235,10 +1235,10 @@ public class HybridRetriever implements ContentRetriever {
             mdMap.putIfAbsent("depth", "LIGHT");
             mdMap.putIfAbsent("webTopK", top);
 
-            // ???? pre-fuse candidate cap (retrieveAll/retrieve?? ????곕럡????嚥▲꺃?? ??ш끽維亦???獄쏅똻???????モ뵲)
-            // ??????????????????????
-            // rerank_ce_top_k / rerank_candidate_k???????CE ????곸죷 ??ш끽維亦?????筌뤾퍔?ｏ┼??넊?癲?
-            // progressive ?濡ろ뜑?灌鍮??????"fuse ???⑤챷????ш끽維亦???獄쏅똻???????좊즵???????モ뵲??嚥????????癲ル슣?????Β?援???濚욌꼬釉먮쳮????????덊렡.
+            // 융합 전 후보 상한을 계산한다.
+
+            // 재순위화 후보 수와 유지할 결과 수의 메타데이터를 읽는다.
+            // 설정에 따라 융합으로 넘길 수를 제한한다.
             int prefuseCap = -1;
             int fuseLimit = top;
             try {
@@ -1280,7 +1280,7 @@ public class HybridRetriever implements ContentRetriever {
             }
             final boolean applyPrefuseCap = prefuseCap > 0;
 
-            // pre-fuse ??影?됀?????lane topK??cap (retriever ?????????ル춪)
+            // 후보 상한이 활성화되면 각 검색 분기의 topK에도 적용한다.
             if (applyPrefuseCap) {
                 try {
                     int w = metaInt(mdMap, "webTopK", -1);
@@ -1349,7 +1349,7 @@ public class HybridRetriever implements ContentRetriever {
                         }
                     }
 
-                    // pre-fuse ??影?됀?????lane topK??cap (retriever ?????????ル춪)
+                    // 하위 쿼리에도 같은 후보 상한을 적용한다.
                     if (applyPrefuseCap) {
                         int w = metaInt(subMd, "webTopK", -1);
                         if (w > fuseLimit)
@@ -1399,7 +1399,7 @@ public class HybridRetriever implements ContentRetriever {
     }
 
     /**
-     * ???湲깅룪 ??얜?????怨뚮옖筌???濡ろ떟???+ RRF ????
+     * 임시 세션으로 여러 쿼리를 실행하고 후보를 결합한다.
      */
     public List<Content> retrieveAll(List<String> queries, int limit) {
         return retrieveAll(queries, limit, "__TRANSIENT__", null);
@@ -1642,12 +1642,12 @@ public class HybridRetriever implements ContentRetriever {
     }
 
     /**
-     * ??釉먯뒜?????쒙쭕????⑤베肄?plate/topK/budget ????癲ル슢??????Β?????ㅻ깹鸚???ш끽維???嚥▲꺂痢?????곷츉?棺??짆?삠궘?
+     * 쿼리별 후보를 수집하고 선택된 융합 방식으로 결합한다.
+     * 세션 키가 없으면 임시 세션을 사용한다.
+     * 검색 메타데이터 힌트와 시간 예산은 각 분기에 전달한다.
      *
-     * <p>
-     * 濚욌꼬?댄꺍?? ??貫????熬곣뫀????싷㎗? __TRANSIENT__?棺??짆?띤맪?Query??癲ル슢???????떵??⑤똾留?plate??좊읈? ???源놁졆 ?濡ろ떟???????앗꾩쒀?濡?뎄???
-     * ?袁⑸즵????? ????낆툗 ???뽮덫?影?놁씀? ?????? ??癲ル슢??袁λ빝??筌먲퐢痢?metaHints??Query metadata????낆뒩????
-     * WebSearch/SelfAsk/Analyze ??影?됀嚥♂쇱씀? ???源놁졆??????援???????щ쿊 ??筌먲퐢??
+     *
+     *
      */
     public List<Content> retrieveAll(List<String> queries, int limit, Object sessionKey,
             java.util.Map<String, Object> metaHints) {
@@ -1666,8 +1666,8 @@ public class HybridRetriever implements ContentRetriever {
         final Object sid = (sessionKey != null ? sessionKey : "__TRANSIENT__");
 
         // pre-fuse candidate cap:
-        // rerank_ce_top_k / rerank_candidate_k???????CE ????곸죷 ??ш끽維亦?????筌뤾퍔?ｏ┼??넊?癲?
-        // fuse ???⑤챷??"??ш끽維亦???獄쏅똻??limit)"????좊즵???????モ뵲??嚥????????癲ル슣?????Β?援???濚욌꼬釉먮쳮????????덊렡.
+        // 재순위화에 사용할 후보 수와 최종 유지 수를 메타데이터에서 읽는다.
+        // 유효한 후보 상한을 적용하되 융합 결과의 기존 상한을 넘기지 않는다.
         int effectiveLimit = Math.max(1, limit);
         int prefuseCap = -1;
         try {
@@ -1690,7 +1690,7 @@ public class HybridRetriever implements ContentRetriever {
                 if (candidateCap <= 0)
                     candidateCap = metaInt(metaHints, "rerankCandidateK", -1);
 
-                // keepN癲?????덉툗 ?濡ろ뜑??? ??れ삀?????⑥??2x keepN 癲ル슢???移???ш끽維亦??癲ル슢?????琉뮻?fuse ??嚥▲꺃??????ル늅筌?
+                // 후보 수를 지정하지 않았으면 유지 수의 두 배까지 후보를 허용한다.
                 if (candidateCap <= 0 && keepN > 0) {
                     candidateCap = Math.max(keepN * 2, keepN);
                 }
@@ -1744,7 +1744,7 @@ public class HybridRetriever implements ContentRetriever {
                         if (metaHints != null && !metaHints.isEmpty())
                             md.putAll(metaHints);
 
-                        // pre-fuse ??影?됀?????lane topK??cap (retriever ?????????ル춪)
+                        // 후보 상한을 각 검색 분기의 topK에도 적용한다.
                         if (applyPrefuseCap) {
                             int w = metaInt(md, "webTopK", -1);
                             if (w > fuseLimit)
@@ -1845,11 +1845,11 @@ public class HybridRetriever implements ContentRetriever {
                     completedCount++;
                 }
             } else {
-                // ??れ삀??? ????モ뵲 ?怨뚮옖筌??????덈틖 (???살쓴???? ??????ヂ???)
+                // 병렬 검색 분기를 제출한다.
                 //
-                // UAW: ?怨뚮옖筌????獄쏅똻???딅텑??????MDC/GuardContext/TraceStore ??ш낄援?怨ル쨬??쎛 ??熬곣뱿逾쏉┼?
-                // handlerChain??"pass癲? ?袁⑸즵????嚥▲꺂???좊읈? ?濡ろ뜏????뽰씀? 0???⑥????嚥?竊??嚥▲꺂痢????읐???⑤８痢??좊읈? ????덊렡.
-                // ContextPropagation???⑥??task????좊즴?????釉먯뒜?????쒙쭕????爾?????덉쉐???????筌먲퐢??
+                // 요청 스레드의 MDC, GuardContext, TraceStore 등 실행 문맥을 이어받는다.
+                // 핸들러 체인은 전달받은 문맥과 쿼리 메타데이터로 분기를 실행한다.
+                // ContextPropagation으로 작업을 감싸고 실행 뒤 문맥을 정리한다.
                 java.util.concurrent.ThreadPoolExecutor pool = retrievalExecutor();
                 executorForTrace = pool;
                 java.util.concurrent.BlockingQueue<Integer> completionOrder =
@@ -1880,7 +1880,7 @@ public class HybridRetriever implements ContentRetriever {
                                         if (metaHints != null && !metaHints.isEmpty())
                                             md.putAll(metaHints);
 
-                                        // pre-fuse ??影?됀?????lane topK??cap (retriever ?????????ル춪)
+                                        // 병렬 분기에도 동일한 topK 상한을 적용한다.
                                         if (applyPrefuseCap) {
                                             int w = metaInt(md, "webTopK", -1);
                                             if (w > fuseLimit)
@@ -2023,7 +2023,7 @@ public class HybridRetriever implements ContentRetriever {
                 }
             }
 
-            // RRF or Softmax ???? ?????ㅼ굣筌?limit ?袁⑸즵???
+            // 남은 시간으로 융합할 수 있는 경우에 선택된 결합 모드를 실행한다.
             final FusionMode fusionSelection = selectFusionMode();
             java.util.List<Content> fused = java.util.List.of();
             String completedFusionMethod = null;
@@ -2185,7 +2185,7 @@ public class HybridRetriever implements ContentRetriever {
             throw cancelled;
         } catch (Exception e) {
             log.debug("[HybridRetriever] fail-soft stage={}", "retrieveAll.outer");
-            log.error("[Hybrid] retrieveAll ????됰꽡 errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
+            log.error("[Hybrid] 복수 쿼리 검색 실패 errorHash={} errorLength={}", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length());
             String reason = deadlineHit.get()
                     ? timeoutReason(requestDeadlineDominates)
                     : "provider_hard_failure";
@@ -2194,7 +2194,7 @@ public class HybridRetriever implements ContentRetriever {
                     providerFailures.get() + (deadlineHit.get() ? 0 : 1));
             return emptyEvidence("hybrid_all", reason, integrityStarted);
         }
-    } // retrieveAll ??
+    }
 
     private static List<Content> emptyEvidence(String source, String reason, long started) {
         TraceStore.put("retrieval.integrity.source", source);
@@ -2208,14 +2208,14 @@ public class HybridRetriever implements ContentRetriever {
         return List.of();
     }
 
-    // ??????????????????????????????????????????????????????????????????????????????????????????
-    // ???ㅺ컼????れ삀??뫢??濡ろ떟??? CognitiveState/PromptContext???袁⑸즵??????얜?????嶺뚮Ĳ??????怨뚮옖筌???濡ろ떟???
-    // ??????????????????????????????????????????????????????????????????????????????????????????
+    // 프롬프트 문맥을 바탕으로 검색 쿼리를 구성한다.
+    // 현재 질문, 직전 응답, 주제를 쿼리 변환에 사용한다.
+
     public List<Content> retrieveStateDriven(PromptContext ctx, int limit) {
         String userQ = Optional.ofNullable(ctx.userQuery()).orElse("");
         String lastA = ctx.lastAssistantAnswer();
         String subject = ctx.subject();
-        // QueryTransformer???嶺뚮Ĳ???API ??筌믨퀡裕?
+        // 쿼리 변환 결과를 확인하고 유효한 입력으로 검색한다.
         List<String> queries;
         String qtxReason = null;
         try {
@@ -2248,10 +2248,10 @@ public class HybridRetriever implements ContentRetriever {
         return retrieveAll(queries, Math.max(1, limit));
     }
 
-    // ?????????????????????????????????????????????????????????? ???????????????????????????????????????????????????????????????
+
 
     /**
-     * (????? ?熬곣뫀毓쇌벧?????モ???- ??ш끽維????????
+     * 질문과 문서의 임베딩으로 코사인 유사도를 계산한다.
      */
     private double cosineSimilarity(String q, String doc) {
         try {
@@ -2276,10 +2276,10 @@ public class HybridRetriever implements ContentRetriever {
     }
 
     /**
-     * 癲ル슔?됭짆?륂렭??嶺뚮Ĳ???
-     * - dedupeKey ??れ삀?? 濚욌꼬?댄꺇????癰귙끋源?
-     * - ???살쓴????ш끽維곮???怨뚮옖????+0.20)
-     * - ???????????뉖윾?縕???嶺뚮㉡?ｈ????topK ?袁⑸즵???
+     * 정규화한 URL과 본문 버전으로 검색 후보를 병합한다.
+     * 같은 버전은 우선순위가 더 높은 후보로 교체한다. 충돌이 표시된 그룹에는 슬롯 상한 안에서 다른 버전도 추가한다.
+     * 갱신되거나 채택된 버전은 조건에 따라 기존 슬롯을 교체하며 신규 슬롯은 상한 안에서 추가한다.
+     *
      */
     static void mergeVersionAware(List<Content> slots, Collection<Content> incoming, int cap) {
         if (incoming == null || incoming.isEmpty()) {
@@ -2398,11 +2398,11 @@ public class HybridRetriever implements ContentRetriever {
 
         Map<String, Object> metaMap = (meta != null) ? meta : Map.of();
 
-        // 1) 濚욌꼬?댄꺇????癰귙끋源?+ ?????굿????ш낄援??
+        // 관련도 필터와 중복 제거를 거쳐 순위를 정한다.
         Map<String, Content> uniq = new LinkedHashMap<>();
         boolean urlDedupe = "url".equals(dedupeKey);
         List<Content> urlCandidates = new ArrayList<>();
-        List<Content> dropped = new ArrayList<>(); // ????곕럢?????뽮덫???怨뚮옖????
+        List<Content> dropped = new ArrayList<>(); // URL 기준 중복 제거를 사용할 때 후보를 별도 목록에 모은다.
         for (Content c : raw) {
             if (c == null)
                 continue;
@@ -2436,7 +2436,7 @@ public class HybridRetriever implements ContentRetriever {
         List<Content> candidates = new ArrayList<>(uniq.values());
         mergeVersionAware(candidates, urlCandidates, Integer.MAX_VALUE);
         if (candidates.isEmpty() && !dropped.isEmpty() && relatednessFilterFailSoft) {
-            log.warn("[Hybrid] 癲ル슢?꾤땟????濡ろ떟????濡ろ뜏????뽰씀? minRelatedness({}) 雅?퍔瑗띰㎖?뱁맪???⑥????ш낄援?轅곗땡??녠텤嶺? Safety Net ?袁⑸즵獒뺣끆???筌뚯슦肉????ㅼ굣筌?{}???怨뚮옖甕걔?? queryHash12={} queryLength={}",
+            log.warn("[Hybrid] 관련도 기준 {}을 통과한 결과가 없어 제외된 후보를 최대 {}개 복구합니다. queryHash12={} queryLength={}",
                     minRelatedness, Math.min(topK, dropped.size()),
                     SafeRedactor.hash12(queryText), queryText == null ? 0 : queryText.length());
             if (urlDedupe) {
@@ -2459,7 +2459,7 @@ public class HybridRetriever implements ContentRetriever {
                         Math.max(topK * 2, 20))
                 : candidates;
 
-        // ???????筌?????れ삀??뫢??怨뚮옖?????⑤베毓????嚥▲꺃?ｉ툣??筌???? ??ш끽維??域밸Ŧ??????????ル늅筌?
+        // 요소 제약 점수기가 있으면 1차 후보의 점수를 다시 계산한다.
         if (elementConstraintScorer != null) {
             try {
                 firstPass = elementConstraintScorer.rescore(
@@ -2467,11 +2467,11 @@ public class HybridRetriever implements ContentRetriever {
                         firstPass);
             } catch (Exception ignore) {
                 log.debug("[HybridRetriever] fail-soft stage={}", "elementConstraint.rescore");
-                /* ???源놁벁 ???뺤깓??*/ }
+                 }
         }
 
-        // 2-B) ???(????? ?????뤆??釉먯뒮筌??????? 癲ル슣??袁ｋ즵??貫?????? ???モ????嶺? ?????
-        // - ??좊즵獒뺣돀?? ??ш끽維亦????源껎롦뤃짰??????ш끽維???????늄????좊읈??濚왿몾?????饔낃동???濡ろ뜐???嶺뚮ㅎ?????ш끽維쀨굢??筌뚯슦肉?????덈틖 ??????濡ろ뜏????筌뤾퍓???
+        // 교차 인코더의 적용 여부와 후보 수를 요청 설정에서 확인한다.
+
         // - Drift removal: plan/meta can disable CE entirely (enableCrossEncoder=false)
         // - Drift removal: plan/meta can override backend (rerank_backend) and top-k
         // (rerank_top_k)
@@ -2661,7 +2661,7 @@ public class HybridRetriever implements ContentRetriever {
             }
         }
 
-        // 3) ?嶺? ????몄????鶯?+ ?嶺뚮㉡?ｈ??
+        // 문서와 최종 점수를 함께 보관한다.
         class Scored {
             final Content content;
             final double score;
@@ -2673,13 +2673,13 @@ public class HybridRetriever implements ContentRetriever {
         }
         List<Scored> scored = new ArrayList<>();
         int rank = 0;
-        // ??NEW: ????깆뱾 ??雅???좊읈?濚욌꼬?댄꺍???怨뚮옖????
+        // 관련도, 기존 순위, 출처 권위에 적용할 가중치.
         final double wRel = hp.getDouble("retrieval.rank.w.rel", 0.60);
         final double wBase = hp.getDouble("retrieval.rank.w.base", 0.30);
         final double wAuth = hp.getDouble("retrieval.rank.w.auth", 0.10);
         final double bonusOfficial = hp.getDouble("retrieval.rank.bonus.official", 0.20);
 
-        // ??NEW: ML ?怨뚮옖?????節뚮쳮??
+        // ML 점수 보정에 사용할 하이퍼파라미터.
         final double alpha = hp.getDouble("ml.correction.alpha", 0.0);
         final double beta = hp.getDouble("ml.correction.beta", 0.0);
         final double gamma = hp.getDouble("ml.correction.gamma", 0.0);
@@ -2709,12 +2709,12 @@ public class HybridRetriever implements ContentRetriever {
                 HybridRetrieverTraceSuppressions.trace("relatedness.scoreFusion", ignore);
             }
 
-            // ??NEW: 癲ル슔?됭짆?륂렭??????= wRel*???굿????닳뵣 + wBase*??れ삀??????+ wAuth*Authority (+???살쓴???ш끽維곮???怨뚮옖????
+            // 관련도와 기존 순위 및 권위를 결합해 기본 점수를 산출한다.
             double score0 = (wRel * rel) + (wBase * base) + (wAuth * authority);
             if (HybridRetrieverSupport.isOfficial(url, officialDomains)) {
                 score0 += bonusOfficial;
             }
-            // ??NEW: ML ????븍빝???怨뚮옖???????? - ??좊즴????怨뚮옖?????tail ??筌?苑?
+            // 보정이 활성화된 경우 결합 점수에 ML 보정을 적용한다.
             double finalScore = useMlCorrection
                     ? MLCalibrationUtil.finalCorrection(score0, alpha, beta, gamma, d0, mu, lambda, true)
                     : score0;
@@ -2761,7 +2761,7 @@ public class HybridRetriever implements ContentRetriever {
     private List<Content> fuseByMode(
             List<List<Content>> fusionSources, int fuseK, String queryText) {
         return switch (selectFusionMode()) {
-            case SOFTMAX -> fuseWithSoftmax(fusionSources, fuseK, queryText);
+            case SOFTMAX -> fuseWithSoftmax(fusionSources, fuseK, queryText, false);
             case WEIGHTED_RRF -> weightedFuser.fuse(fusionSources, fuseK);
             case RRF -> fuser.fuse(fusionSources, fuseK);
         };
@@ -2779,16 +2779,17 @@ public class HybridRetriever implements ContentRetriever {
             String queryText,
             java.util.function.Consumer<RrfScoreBreakdown> breakdownConsumer) {
         return switch (mode) {
-            case SOFTMAX -> fuseWithSoftmax(fusionInput, fuseK, queryText);
+            case SOFTMAX -> fuseWithSoftmax(fusionInput, fuseK, queryText, true);
             case WEIGHTED_RRF -> weightedFuser.fuseQueryBranches(fusionInput, fuseK, breakdownConsumer);
             case RRF -> fuser.fuseWithSourceProvenance(fusionInput, fuseK, breakdownConsumer);
         };
     }
 
-    // ?????????????????????????????????????????????????????????? NEW: Softmax ????(???쒒??嶺뚮Ĳ?됭린管異????)
-    // ??????????????????????????????????????????????????????????
-    /** ?????類???앹쒜???濡ろ뜏???醫듽걫???嚥▲굥猷??癲ル슢?꾤땟怨뀀눀??????logit)??癲ル슢?????琉뮻?softmax???嶺?????????????ㅼ굣筌?N????關履??? */
-    private List<Content> fuseWithSoftmax(List<List<Content>> buckets, int limit, String queryText) {
+
+
+    /** 분기 순위와 관련도, 권위로 로짓을 계산하여 softmax로 후보를 정렬한다. */
+    private List<Content> fuseWithSoftmax(
+            List<List<Content>> buckets, int limit, String queryText, boolean preserveSourceProvenance) {
 
         // Softmax fusion weights (externalised via HyperparameterService)
         double wRelated = 0.6;
@@ -2805,8 +2806,8 @@ public class HybridRetriever implements ContentRetriever {
             // fallback to defaults on any error
         }
 
-        Map<String, Content> keeper = new LinkedHashMap<>();
-        Map<String, Double> logit = new LinkedHashMap<>();
+        Map<ReciprocalRankFuser.DocumentKey, Content> keeper = new LinkedHashMap<>();
+        Map<ReciprocalRankFuser.DocumentKey, Double> logit = new LinkedHashMap<>();
 
         int bIdx = 0;
         for (List<Content> bucket : buckets) {
@@ -2816,7 +2817,9 @@ public class HybridRetriever implements ContentRetriever {
             for (Content c : bucket) {
                 rank++;
                 String text = Optional.ofNullable(c.textSegment()).map(TextSegment::text).orElse(c.toString());
-                String key = Integer.toHexString(text.hashCode()); // ??좊즲???dedupe
+                ReciprocalRankFuser.DocumentKey key = preserveSourceProvenance
+                        ? ReciprocalRankFuser.sourcePassageKey(c)
+                        : new ReciprocalRankFuser.DocumentKey("", Integer.toHexString(text.hashCode()));
                 String url = HybridRetrieverSupport.extractUrl(text);
                 double authority = (authorityScorer != null) ? authorityScorer.weightFor(url) : 0.5;
                 double related = 0.0;
@@ -2826,20 +2829,20 @@ public class HybridRetriever implements ContentRetriever {
                     log.debug("[HybridRetriever] fail-soft stage={}", "relatedness.bucketFusion");
                     HybridRetrieverTraceSuppressions.trace("relatedness.bucketFusion", ignore);
                 }
-                double base = 1.0 / (rank + 0.0); // ???ㅼ굣筌???????좊읈?濚?
-                double bucketW = 1.0 / (bIdx + 1.0); // ??嚥▲굧留??類???앹쒜???熬곣뫚?????
+                double base = 1.0 / (rank + 0.0); // 분기 안에서 앞선 문서의 순위 점수를 높게 둔다.
+                double bucketW = 1.0 / (bIdx + 1.0); // 앞선 검색 분기에 더 큰 순위 가중치를 준다.
                 double l = (wRelated * related) + (wAuthority * authority) + (wRank * base * bucketW);
 
                 keeper.putIfAbsent(key, c);
-                logit.merge(key, l, Math::max); // ??좊즵?? ???뽮덫?????좊읈????亦? logit癲????
+                logit.merge(key, l, Math::max); // 같은 후보의 로짓 중 최댓값을 사용한다.
             }
             bIdx++;
         }
         if (logit.isEmpty())
             return List.of();
 
-        // softmax ?嶺???????쒓랜萸????源놁젳?????? ???嶺뚮㉡????亦? ??筌믨퀡????嶺뚮㉡?ｈ??
-        String[] keys = logit.keySet().toArray(new String[0]);
+        // 키 순서를 유지해 로짓, 확률, 문서를 연결한다.
+        var keys = new ArrayList<>(logit.keySet());
         // Extract logits as a primitive array. These values will be calibrated
         // before applying softmax. Calibration helps ensure the logits occupy
         // a comparable range across different queries, improving the softmax
@@ -2860,7 +2863,7 @@ public class HybridRetriever implements ContentRetriever {
         // Compute softmax probabilities with the calibrated scores.
         double[] p = SoftmaxUtil.softmax(scores, fusionTemperature);
 
-        // ?嶺뚮㉡?????????뉖윾?縕?????ㅼ굣筌?limit
+        // 확률 내림차순으로 정렬한 뒤 상한까지 반환한다.
         java.util.List<Integer> idx = new java.util.ArrayList<>();
         for (int i = 0; i < p.length; i++)
             idx.add(i);
@@ -2868,7 +2871,7 @@ public class HybridRetriever implements ContentRetriever {
 
         java.util.List<Content> out = new java.util.ArrayList<>();
         for (int i = 0; i < Math.min(limit, idx.size()); i++) {
-            out.add(keeper.get(keys[idx.get(i)]));
+            out.add(keeper.get(keys.get(idx.get(i))));
         }
         return out;
     }

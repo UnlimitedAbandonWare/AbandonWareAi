@@ -205,13 +205,13 @@ class ScopedBlockerTests(unittest.TestCase):
                 pass
 
     def ps(self, code):
-        # [WHY 2026-10-26] wave25: dropped the per-call Import-Module
-        # (measured ~19ms x ~130 calls ~= 2.5s). Each call already runs
-        # in a FRESH nested runspace, so -Force re-import never had an
-        # already-loaded module to force; inbox cmdlets (ConvertTo-Json
-        # & co.) autoload in the nested runspace even with PSModulePath
-        # popped — verified by staged suite run.
-        bootstrap = "$ErrorActionPreference='Stop'; "
+        # Windows PowerShell can load the Utility cmdlets without the script
+        # functions that provide Get-FileHash. Match the production edit child.
+        bootstrap = (
+            "$ErrorActionPreference='Stop'; "
+            "Import-Module (Join-Path $PSHOME "
+            "'Modules/Microsoft.PowerShell.Utility/Microsoft.PowerShell.Utility.psd1') -Force; "
+        )
         # Arrange the fixture's process inventory. Unrelated desktop Git readers
         # otherwise race this test; Git paths, locks and lease I/O remain real.
         bootstrap += "function Get-CimInstance { @() }; "

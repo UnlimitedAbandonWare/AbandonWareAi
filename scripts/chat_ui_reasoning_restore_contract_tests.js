@@ -214,6 +214,10 @@ function hydrationHarness() {
     sessionSelectionBusy: () => false, sessionListRowMetadata: () => ({}), setSessionSelectionNotice() {},
     withChatCorrelationHeaders: value => value, resetExecutionModeToDefault() {},
     syncSelectedSessionRow() {}, syncSessionSelectionCapability() {}, dispatchBrainStateSignal() {},
+    historyMutationPending: false, sendMessageInFlight: false, pendingStopBeforeToken: null,
+    sendFailureNotice: "", clearUnconfirmedSubmissionFence() {}, syncControlStatus() {},
+    pendingAttachments: [], renderAttachChips() {}, activeStreamAssistant: null,
+    syncComposerDraftState() {}, setCoreStatus() {}, setComposerBusy() {},
   });
   vm.runInContext([
     ...source.split('\n').filter(line => /^let restoredSessionHydrat(?:ed|ionGeneration|ionPending|ionBlocked) = /.test(line)),
@@ -221,7 +225,7 @@ function hydrationHarness() {
     source.slice(source.indexOf('const CHAT_SCROLL_BOTTOM_TOLERANCE_PX'), source.indexOf('function messageAriaLabel')),
     ...['restoredMessageRenderState', 'appendRestoredTranscriptMessage', 'hydrateRestoredSessionTranscript', 'isRestoredSessionReplayBlocked',
       'appendMessage', 'normalizeMessageTurnId', 'strictBackendSessionId',
-      'selectSessionCandidate', 'latestEvidenceRail', 'mountEvidenceRail'].map(activeFunction),
+      'selectSessionCandidate', 'startNewChatSession', 'latestEvidenceRail', 'mountEvidenceRail'].map(activeFunction),
   ].join('\n'), context);
   return { context, messages, calls: () => calls, hydrate: () => context.hydrateRestoredSessionTranscript(),
     viewport, operations, shortcut, restoredTraces, focuses: () => focuses,
@@ -608,6 +612,24 @@ test('two rapid selections and a pending reload leave only the newest history sc
   assert.deepEqual(h.operations.slice(-2), [['write', 200, 240], ['latest', 200]]);
   assert.equal(h.operations.length, 2);
 });
+
+for (const saved of [null, { sessionId: 43, scrollTop: 240 }]) {
+  test(`after new chat, history makes its own scroll decision, saved=${Boolean(saved)}`, async () => {
+    const h = hydrationHarness();
+    h.context.response = async url => longHistory(Number(url.split('/').at(-1)));
+    assert.equal(await h.context.selectSessionCandidate(42), true);
+    h.viewport.scrollTop = 400;
+    h.run('noteChatUserScrollIntent()');
+    assert.equal(h.run('chatScrollFollowPinned'), false);
+    assert.equal(h.context.startNewChatSession(), true);
+    h.saveScroll(saved);
+    h.operations.length = 0;
+    assert.equal(await h.context.selectSessionCandidate(43), true);
+    const expectedScroll = saved?.scrollTop ?? 7880;
+    assert.equal(h.viewport.scrollTop, expectedScroll);
+    assert.deepEqual(h.operations, [['write', 200, expectedScroll], ['latest', 200]]);
+  });
+}
 
 test('individual recovered assistant and stream frames retain ordinary scrolling', () => {
   const h = hydrationHarness();

@@ -286,19 +286,22 @@ def test_same_plan_runs_independent_read_only_sol_checks_together(env, delivery)
         assert len(entered) == 2
 
 
-def test_04_abrupt_devin_session_interruption_recovery(env):
+def test_04_abrupt_devin_session_interruption_recovery(env, monkeypatch):
     target_rel = "scripts/m1.py"
     (env.repo / target_rel).write_text("VAL = 999  # partial Devin edit\n", encoding="utf-8")
     rid = "20261202-010101-dead-abcdef"
     store = coord.Store(env.store)
-    coord.cmd_claim_edit(store, SimpleNamespace(worker="w-int", path=[target_rel], pid=999999, ttl_sec=600, run_id=rid))
+    probe_pid = coord.pid_state
+    monkeypatch.setattr(coord, "pid_state", lambda pid: ("exited", None) if pid == 999999 else probe_pid(pid))
+    prior, rc = coord.cmd_claim_edit(store, SimpleNamespace(worker="w-int", path=[target_rel], pid=999999, ttl_sec=600, run_id=rid))
+    assert rc == 0
     manifest = env.tmp / "int.fleet-progress.json"
     plan = env.tmp / "int.plan.json"
     plan.write_text(json.dumps({"tasks": [{"worker": "w-int", "goal": "Finish scripts/m1.py", "access": "edit", "allowed_paths": [target_rel], "acceptance": ["pytest -> exit 0"]}]}), encoding="utf-8")
     ns = "fc-" + hashlib.sha256(os.path.normcase(str(manifest.resolve())).encode()).hexdigest()[:16]
     manifest.write_text(json.dumps({
         "schema": progress.SCHEMA, "planSha256": hashlib.sha256(plan.read_bytes()).hexdigest(), "slots": 5, "store": str(env.store),
-        "workers": [{"worker": "w-int", "run_id": rid, "access": "edit", "allowed_paths": [target_rel], "claim": {"worker": "w-int"}, "replaceCount": 1}],
+        "workers": [{"worker": "w-int", "run_id": rid, "access": "edit", "allowed_paths": [target_rel], "claim": prior["claim"], "replaceCount": 1}],
     }), encoding="utf-8")
     diag = gov.classify_failure({"state": "RUNNING", "started": True, "reason": "exited_unverified"}, pid_alive=False)
     assert diag["failureClass"] == "SESSION_INTERRUPTED" and diag["requireDeadPidAndLeaseRelease"] is True
@@ -496,7 +499,7 @@ def test_09_duplicate_launch_and_source_conflict_prevention(env):
     assert sum(wins) == 1
 
 
-def test_10_orchestrator_restart_recovery_mid_fleet(env):
+def _seed_restart_case(env, monkeypatch, rid4):
     plan = env.tmp / "restart.plan.json"
     manifest = env.tmp / "restart.fleet-progress.json"
     tasks = [
@@ -509,7 +512,12 @@ def test_10_orchestrator_restart_recovery_mid_fleet(env):
     plan.write_text(json.dumps({"tasks": tasks}), encoding="utf-8")
     ns = "fc-" + hashlib.sha256(os.path.normcase(str(manifest.resolve())).encode()).hexdigest()[:16]
     store = coord.Store(env.store)
-    coord.cmd_claim_edit(store, SimpleNamespace(worker=f"sol62-fb-{ns}-t2", path=["scripts/m4.py"], pid=999998, ttl_sec=600, run_id="sol62-t2"))
+    sol_owner = f"sol62-fb-{ns}-t2"
+    monkeypatch.setattr(coord, "fleet_run_lookup", lambda: lambda claim: None)
+    monkeypatch.setattr(coord, "pid_state", lambda pid: ("exited", None) if pid == 999998 else ("unknown", None))
+    reserved, rc = coord.cmd_claim_edit(store, SimpleNamespace(
+        worker=sol_owner, path=["scripts/m4.py"], pid=999998, ttl_sec=600, run_id="sol62-t2"))
+    assert rc == 0 and reserved["status"] == "claimed"
     (env.repo / "scripts" / "m4.py").write_text("VAL = 444  # crash mid-edit\n", encoding="utf-8")
     manifest.write_text(json.dumps({
         "schema": progress.SCHEMA, "planSha256": hashlib.sha256(plan.read_bytes()).hexdigest(), "slots": 5, "store": str(env.store), "hybridResilience": True,
@@ -518,23 +526,126 @@ def test_10_orchestrator_restart_recovery_mid_fleet(env):
             "t1": {"worker": f"{ns}-t1", "access": "read-only", "allowed_paths": [], "stage": "PASS", "run_id": "brief-111111111111111111111111", "started": True, "released": True},
             "t2": {"worker": f"{ns}-t2", "access": "edit", "allowed_paths": ["scripts/m4.py"], "stage": "ACTIVE", "executor": "sol62_fallback", "solFallbackPid": 999998, "run_id": None, "started": True, "released": False},
             "t3": {"worker": f"{ns}-t3", "access": "read-only", "allowed_paths": [], "stage": "ACTIVE", "executor": "sol62_fallback", "solFallbackPid": os.getpid(), "run_id": None, "started": True, "released": False},
-            "t4": {"worker": f"{ns}-t4", "access": "read-only", "allowed_paths": [], "stage": "ACTIVE", "run_id": "brief-444444444444444444444444", "started": True, "released": False},
+                "t4": {"worker": f"{ns}-t4", "access": "read-only", "allowed_paths": [], "stage": "ACTIVE", "run_id": rid4, "started": True, "released": False},
             "t5": {"worker": f"{ns}-t5", "access": "read-only", "allowed_paths": [], "stage": "READY", "run_id": None, "started": False, "released": False},
         },
     }), encoding="utf-8")
-    delegated = []
-    fleet = _make_fleet(env.repo, env.store, status_rows=[{"run_id": "brief-444444444444444444444444", "state": "RUNNING", "started": True, "terminal": False}], delegate_fn=lambda s, a: delegated.append(s["worker"]) or {"ok": True, "run_id": f"brief-{len(delegated)+5:024d}", "state": "PENDING"})
-    args = _progress_args(plan, manifest, enable_bundling=False, no_bundling=True, _pid_alive_fn=lambda p: p == os.getpid(), _devin_capacity_fn=lambda: {"effectiveModelCap": 0, "reason": "account_cooldown_wait"}, _sol_exec_fn=_ok_sol_exec("rst"), _sol_verify_fn=_ok_sol_verify("rst"))
-    st = progress.tick(manifest, args, fleet)
+    return plan, manifest, ns, reserved["claim"]
+
+
+def _record_delayed_sol_acceptance(env, monkeypatch, manifest, restored, claim):
+    release, rc = coord.cmd_release_edit(coord.Store(env.store), SimpleNamespace(
+        worker=claim["worker"], path=claim["paths"], run_id=claim["runId"], claim_gen=claim["generation"],
+        claim_acquired_at=claim["acquiredAt"], require_owner_stopped=True,
+    ))
+    assert rc == 0 and release["released"] == claim["paths"] and release["remaining"] == []
+    base = "a" * 40
+    monkeypatch.setattr(s62, "REPO_ROOT", env.repo)
+    monkeypatch.setattr(s62, "_current_head", lambda _: base)
+    job = restored["jobs"]["t2"]
+    checks = [{"check": "c2", "result": "PASS", "evidence": "fixture postimage independently checked"}]
+    verification = {"ok": True, "verdict": "PASS", "independentSession": True, "threadId": "fixture-verifier-t2",
+                    "checks": checks, "livePostimages": s62._scoped_hashes(job["allowed_paths"], env.repo)}
+    job.update(acceptance=["c2"], resultSha256=progress.result_digest({"status": "DONE", "acceptance": checks}))
+    assert progress.coverage.record(job, {
+        "stage": "PASS", "accepted": True, "verification": verification,
+        "handoff": {"originalRunId": "", "worker": job["worker"], "baseCommit": base, "acceptance": ["c2"]},
+    })
+    job.update(stage="PASS", state="DONE", accepted=True, acceptanceStatus="PASS", released=True,
+               sol2Verification=verification)
+    job.pop("solFallbackPid")
+    job.pop("blockerReason")
+    progress.save(manifest, restored)
+    return verification
+
+
+def _assert_restart_preserved(jobs, rid4):
+    assert (jobs["t1"]["stage"], jobs["t1"]["run_id"], jobs["t1"]["released"]) == (
+        "PASS", "brief-111111111111111111111111", True)
+    assert (jobs["t3"]["stage"], jobs["t3"]["executor"], jobs["t3"]["solFallbackPid"], jobs["t3"]["run_id"]) == (
+        "ACTIVE", "sol62_fallback", os.getpid(), None)
+    assert (jobs["t4"]["stage"], jobs["t4"]["run_id"], jobs["t4"]["started"]) == ("ACTIVE", rid4, True)
+
+
+def _assert_restart_dependency_hold(state, rid4):
+    jobs = state["jobs"]
+    _assert_restart_preserved(jobs, rid4)
+    assert jobs["t2"]["stage"] == "SOL_DELIVERY_HOLD"
+    assert jobs["t2"]["blockerReason"] == "sol_delivery_unreconciled" and jobs["t2"]["run_id"] is None
+    assert jobs["t2"].get("accepted") is not True
+    assert jobs["t5"]["stage"] == "DEPENDENCY_HOLD" and jobs["t5"]["dependencyHolds"] == ["t2"]
+    assert jobs["t5"]["run_id"] is None and jobs["t5"]["started"] is False
+
+
+def _observe_restart_registration(tick, rows, rid5):
+    observation = {"run_id": rid5, "state": "PENDING", "started": False, "nativeStarted": False, "terminal": False}
+    rows.append(observation)
+    queued = tick()["jobs"]["t5"]
+    assert (queued["stage"], queued["state"], queued["run_id"], queued["started"]) == ("ACTIVE", "PENDING", rid5, False)
+    assert queued["nativeDevin"]["run_id"] == rid5 and queued["nativeDevin"]["nativeStarted"] is False
+    observation.update(state="RUNNING", started=True, nativeStarted=True)
+
+
+def test_10_orchestrator_restart_recovery_mid_fleet(env, monkeypatch):
+    rid4, rid5 = "brief-444444444444444444444444", "brief-555555555555555555555555"
+    plan, manifest, ns, claim = _seed_restart_case(env, monkeypatch, rid4)
+    rows = [{"run_id": rid4, "state": "RUNNING", "started": True, "terminal": False}]
+    delegated, sol_executed, sol_verified = [], [], []
+    capacity = {"effectiveModelCap": 0, "reason": "account_cooldown_wait"}
+    breaker_clock = 1_000.0
+    monkeypatch.setattr(gov, "time", SimpleNamespace(time=lambda: breaker_clock))
+
+    def delegate(spec, _args):
+        delegated.append(spec["worker"])
+        on_disk = json.loads(manifest.read_text(encoding="utf-8"))["jobs"]
+        assert on_disk["t2"]["stage"] == "PASS" and on_disk["t2"]["accepted"] is True
+        assert on_disk["t5"]["stage"] == "SUBMITTING" and on_disk["t5"]["run_id"] is None
+        return {"ok": True, "delegated": True, "run_id": rid5, "state": "PENDING"}
+
+    fleet = _make_fleet(env.repo, env.store, status_rows=rows, delegate_fn=delegate)
+    args = _progress_args(
+        plan, manifest, enable_bundling=False, no_bundling=True, _skip_fair_share=True,
+        _pid_alive_fn=lambda p: p == os.getpid(), _devin_capacity_fn=lambda: dict(capacity),
+        _sol_exec_fn=lambda prompt, **kw: sol_executed.append(prompt) or _ok_sol_exec("rst")(prompt, **kw),
+        _sol_verify_fn=lambda prompt, **kw: sol_verified.append(prompt) or _ok_sol_verify("rst")(prompt, **kw),
+    )
+    def tick():
+        return progress.tick(manifest, args, fleet)
+
+    st = tick()
     rec = st["lastRestartReconcile"]
     assert rec["preservedCompleted"] == ["t1"] and rec["preservedLiveSol"] == ["t3"] and rec["preservedInFlightDevin"] == ["t4"]
     assert rec["unreconciledSol"] == ["t2"]
-    assert st["jobs"]["t2"]["stage"] == "SOL_DELIVERY_HOLD"
-    st2 = progress.tick(manifest, args, fleet)
-    assert st2["jobs"]["t1"]["stage"] == "PASS" and st2["jobs"]["t5"]["stage"] == "READY"
-    assert st2["jobs"]["t2"]["stage"] == "SOL_DELIVERY_HOLD"
-    assert st2["jobs"]["t3"]["stage"] == "ACTIVE" and st2["jobs"]["t4"]["stage"] == "ACTIVE" and st2["jobs"]["t4"]["run_id"] == "brief-444444444444444444444444"
-    assert delegated == []
+    assert st["devinRecoveryState"]["effectiveModelCap"] == 0
+    _assert_restart_dependency_hold(st, rid4)
+    _assert_restart_dependency_hold(tick(), rid4)
+    breaker = gov.DevinCircuitBreaker(env.store)
+    breaker_clock = breaker.load()["openUntilEpoch"] + 1
+    capacity.update(effectiveModelCap=5, reason="fixture_recovered")
+    # A peer's successful probe supplies the shared breaker recovery receipt.
+    assert breaker.mark_probe_dispatched("fixture-peer")
+    assert breaker.record_success(worker="fixture-peer")["state"] == "CLOSED"
+    restored = tick()
+    assert restored["devinRecoveryState"]["recovered"] is True and restored["circuitBreaker"]["admitCap"] > 1
+    _assert_restart_dependency_hold(restored, rid4)
+    assert delegated == sol_executed == sol_verified == []
+
+    # A delayed, independently verified receipt for the original SOL attempt arrives in the fixture.
+    verification = _record_delayed_sol_acceptance(env, monkeypatch, manifest, restored, claim)
+    submitted = tick()["jobs"]
+    _assert_restart_preserved(submitted, rid4)
+    t5 = submitted["t5"]
+    assert submitted["t2"]["stage"] == "PASS" and submitted["t2"]["sol2Verification"] == verification
+    assert (t5["stage"], t5["state"], t5["run_id"], t5["started"]) == ("ACTIVE", "PENDING", rid5, False)
+    assert "dependencyHolds" not in t5 and delegated == [f"{ns}-t5"]
+    _observe_restart_registration(tick, rows, rid5)
+    for _ in range(2):
+        jobs = tick()["jobs"]
+        _assert_restart_preserved(jobs, rid4)
+        t5 = jobs["t5"]
+        assert (t5["stage"], t5["state"], t5["run_id"], t5["started"]) == ("ACTIVE", "RUNNING", rid5, True)
+        assert t5["nativeDevin"]["run_id"] == rid5 and t5["nativeDevin"]["nativeStarted"] is True
+        assert delegated == [f"{ns}-t5"] and sol_executed == sol_verified == []
 
 
 def test_11_network_and_local_timeout_backoff_jitter_and_budget_limits(env):
@@ -551,7 +662,8 @@ def test_11_network_and_local_timeout_backoff_jitter_and_budget_limits(env):
         st = cb.record_failure(net, worker=f"w{i}", now_epoch=1000.0 + i, rng=random.Random(i))
     assert st["state"] == "OPEN"
 
-    for rel in ("scripts/orch/dyn/resilience_governor.py", "scripts/orch/dyn/continuity_handoff.py", "scripts/orch/dyn/hybrid_router.py"):
+    for rel in ("scripts/orch/dyn/resilience_governor.py", "scripts/orch/dyn/continuity_handoff.py",
+                "scripts/orch/dyn/hybrid_router.py", "scripts/orch/dyn/continuity_packet.py"):
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert len(src.splitlines()) <= 500, rel
         for node in ast.walk(ast.parse(src)):

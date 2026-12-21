@@ -1,5 +1,5 @@
 # MERGE_HOOK:PROJ_AGENT::FIM15
-# Projection overlay ??non-destructive defaults for local-only intelligent augmentation
+# 로컬 프로젝션 보강을 위한 설정 덮어쓰기
 # This file is imported via spring.config.import from application.yml
 llm:
   provider: local
@@ -43,14 +43,14 @@ naver:
     enable-domain-filter: false
 
 # MERGE_HOOK:PROJ_AGENT::config_projection
-# Jammini Projection Mode ?ㅼ젙 - 媛?쒕젅???꾪솕
+# Jammini 프로젝션의 인용 기준과 최종 점수 보정
 gate:
   citation:
-    min: 1   # 湲곕낯 3 ???꾪솕 (?쒖꽑2)
+    min: 1   # 프로젝션의 최소 인용 수
   finalSigmoid:
-    k: 6.0   # 湲곕낯 12 ???꾪솕 (?쒖꽑4)
+    k: 6.0   # 최종 시그모이드 보정 계수
 
-# 泥⑤? 泥섎━ ?쒕룄
+# 첨부 파일의 인라인 처리와 아카이브 상한
 attachments:
   inline:
     legacy-prepend-enabled: false
@@ -63,18 +63,18 @@ attachments:
     maxEntryNameChars: 180
     maxSummaryChars: 20000
 
-# ??꾩븘???ㅼ젙 (?쒖꽑4 ?붿껌)
+# 질의 변환과 임베딩의 시간 예산
 query:
   transform:
     timeout-ms: 3000
 embed:
   timeout-ms: 5000
 
-# 硫붾え由??뺤콉
+# 메모리 강화 정책
 memory:
   reinforce:
-    mode: EXPLORE  # CONSERVATIVE ??EXPLORE ?꾪솕
+    mode: EXPLORE  # 프로젝션에서 탐색 모드를 사용한다.
     score:
-      low-quality-threshold: 0.15  # 0.3 ??0.15 ?꾪솕
+      low-quality-threshold: 0.15  # 낮은 품질을 판정할 점수 기준
 
-# ?꾨줈???쒖꽦?? spring.profiles.active=proj-override
+# application.yml의 기본 가져오기 목록에 이 파일이 포함된다. APP_CONFIG_IMPORT로 목록을 덮어쓸 수 있다.

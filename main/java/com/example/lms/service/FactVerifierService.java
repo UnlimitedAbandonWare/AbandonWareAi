@@ -2259,7 +2259,7 @@ public class FactVerifierService {
 
     // The generic prompt path resets these fields before it returns its plain system/user text.
     private static final List<String> ANSWER_RENDER_FACTS = List.of(
-            "prompt.searchEvidenceRenderedCount", "promptBuilder.evidenceEmpty",
+            "prompt.searchEvidenceRenderedCount", "prompt.citableEvidenceRenderedCount", "promptBuilder.evidenceEmpty",
             "prompt.sessionMemory.assignmentRecognized", "prompt.sessionMemory.assignmentHashes",
             "prompt.sessionMemory.precedenceRendered");
 

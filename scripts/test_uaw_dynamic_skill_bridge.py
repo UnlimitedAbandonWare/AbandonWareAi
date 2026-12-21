@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -45,6 +45,15 @@ def _write_rollout(dirpath: Path, day_offset: int, mtime: float,
     p.write_bytes("\n".join(lines).encode("utf-8") + b"\n")
     os.utime(p, (mtime, mtime))
     return p
+
+
+def _tool_pair(skill, output, call_id="call-1", **result_fields):
+    return [json.dumps({"type": "response_item", "payload": payload}) for payload in (
+        {"type": "function_call", "name": skill,
+         "arguments": "{}", "call_id": call_id},
+        {"type": "function_call_output", "output": output,
+         "call_id": call_id, **result_fields},
+    )]
 
 
 class _TmpSessions(unittest.TestCase):
@@ -125,10 +134,8 @@ class TestCircuitBreaker(_TmpSessions):
                        ['{"type":"response_item"} demo1-bad-skill start'])
         # 세션2,3: bad 스킬 등장 + apply_patch 실패/invalid hunk/lease 충돌
         for i, off in enumerate((200, 100)):
-            _write_rollout(self.sessions, 0, now - off, [
-                'demo1-bad-skill Failed to find expected lines',
-                'apply_patch invalid hunk source-lease-drift refused-as-tool',
-                'demo1-bad-skill again'])
+            _write_rollout(self.sessions, 0, now - off, _tool_pair(
+                'demo1-bad-skill', 'invalid hunk source-lease-drift', status='failed'))
         # 세션4(최신): good 스킬만, 클린
         _write_rollout(self.sessions, 0, now - 10,
                        ['{"type":"response_item"} demo1-good-skill clean run'])
@@ -148,6 +155,61 @@ class TestCircuitBreaker(_TmpSessions):
         # 연속 실패 카운트 확인
         self.assertGreaterEqual(
             r["scores"]["demo1-bad-skill"]["uses"], 1)
+        self.assertEqual(r['scores']['demo1-bad-skill']['consecutiveFailures'], 2)
+        obs = uaw.observe_sessions(skill_names=['demo1-bad-skill', 'demo1-good-skill'])
+        linked = [s['linkedOutcomes'] for s in obs['sessions'] if s['linkedOutcomes']]
+        self.assertEqual(len(linked), 2)
+        self.assertTrue(all(e['demo1-bad-skill']['friction'] > 0 for e in linked))
+
+    def test_mention_only_keeps_diagnostics_without_skill_penalty(self):
+        now = time.time()
+        for offset in (30, 10):
+            _write_rollout(self.sessions, 0, now - offset, ['demo1-bad-skill needle invalid hunk'])
+        out = uaw.rank_skills(['demo1-bad-skill'], refresh=True)
+        self.assertEqual(out['rawSignatures']['applypatch_invalid_hunk'], 2)
+        self.assertEqual(out['scores']['demo1-bad-skill']['uses'], 2)
+        self.assertEqual(out['scores']['demo1-bad-skill']['frictionEwma'], 0)
+        self.assertEqual(out['scores']['demo1-bad-skill']['consecutiveFailures'], 0)
+
+    def test_success_between_failures_resets_streak(self):
+        now = time.time()
+        name = 'demo1-bad-skill'
+        _write_rollout(self.sessions, 0, now - 20, _tool_pair(name, 'invalid hunk'))
+        _write_rollout(self.sessions, 0, now - 10, [
+            *_tool_pair(name, 'invalid hunk', 'early'),
+            *_tool_pair(name, 'ok', 'success', exit_code=0),
+            *_tool_pair(name, 'invalid hunk', 'later'),
+        ])
+        out = uaw.rank_skills([name], refresh=True)
+        self.assertEqual(out['scores'][name]['consecutiveFailures'], 1)
+        self.assertFalse(out['scores'][name]['circuitOpen'])
+
+    def test_rank_distinguishes_mention_result_failure_and_unpaired_call(self):
+        linked, unpaired = 'demo1-linked', 'demo1-unpaired'
+        _write_rollout(self.sessions, 0, time.time(), [
+            *_tool_pair(linked, f'invalid hunk {linked}'),
+            _tool_pair(unpaired, 'unused', call_id='missing')[0],
+        ])
+        out = uaw.rank_skills([linked, unpaired], refresh=True)
+        for name, expected in ((linked, [2, 1, 1, 0]), (unpaired, [1, 0, 0, 1])):
+            row = out['scores'][name]
+            self.assertEqual([row[key] for key in ('mentions', 'linkedResults', 'linkedFailures',
+                                                  'unpairedCalls')], expected)
+
+    def test_mention_needle_and_ambiguous_results_never_penalize(self):
+        now = time.time()
+        for offset in (30, 10):
+            _write_rollout(self.sessions, 0, now - offset, [
+                'demo1-bad-skill needle invalid hunk',
+                *_tool_pair('demo1-bad-skill', 'invalid hunk', 'ambiguous', status='failed'),
+                *_tool_pair('demo1-other', 'lease-conflict', 'ambiguous', status='failed'),
+                *_tool_pair('demo1-bad-skill', 'needle invalid hunk', 'success', exit_code=0),
+            ])
+        out = uaw.rank_skills(['demo1-bad-skill', 'demo1-other'], refresh=True)
+        for row in out['scores'].values():
+            self.assertGreater(row['uses'], 0)
+            self.assertEqual(row['frictionEwma'], 0)
+            self.assertFalse(row['circuitOpen'])
 
     def test_no_sessions_degrades_neutral(self):
         # 빈 세션 dir → 관측 없음, 균등 중립 확률
@@ -157,7 +219,65 @@ class TestCircuitBreaker(_TmpSessions):
         self.assertEqual(r["degraded"], "no-observations")
 
 
+class TestRolloutScan(_TmpSessions):
+    def test_lease_spellings_and_session_token_snapshot(self):
+        events = [json.dumps({'type': 'event_msg', 'payload': {'type': 'token_count',
+                   'info': {'total_token_usage': {'total_tokens': total},
+                            'last_token_usage': {'total_tokens': last}}}})
+                  for total, last in ((100, 100), (160, 60), (True, 8))]
+        _write_rollout(self.sessions, 0, time.time(), [
+            'demo1-skill lease-conflict lease conflict lease[- ]conflict invalid hunk',
+            '{"total_tokens": 999}', *events])
+        obs = uaw.observe_sessions(skill_names=['demo1-skill'])
+        self.assertEqual(obs['sessions'][0]['friction'], 3)
+        self.assertEqual(obs['sessions'][0]['rawSignatures']['lease_conflict'], 2)
+        self.assertEqual(obs['sessions'][0]['tokens'], 160)
+        stats = uaw.aggregate(obs, skill_names=['demo1-skill'])['skills']['demo1-skill']
+        self.assertIsNone(stats.get('tokens'))
+
+    def test_tail_boundary_lf_and_crlf(self):
+        cap = uaw.MAX_ROLLOUT_TAIL_BYTES
+        target = b'demo1-needle'
+        path = _write_rollout(self.sessions, 0, time.time(), [])
+        for ending in (b'\n', b'\r\n'):
+            for delta in (-1, 0, 1):
+                with self.subTest(ending=ending, delta=delta):
+                    prefix = b'x' * 16 + ending
+                    record = target + ending
+                    path.write_bytes(prefix + record + b'x' * (cap - len(record) + delta))
+                    obs = uaw.observe_sessions(skill_names=['demo1-needle'])
+                    self.assertEqual(obs['sessions'][0]['mentions']['demo1-needle'], int(delta <= 0))
+                    self.assertTrue(obs['sessions'][0]['truncated'])
+        path.write_bytes(b'x' * cap + b' ' + target)
+        obs = uaw.observe_sessions(skill_names=['demo1-needle'])
+        self.assertEqual(obs['sessions'][0]['mentions']['demo1-needle'], 0)
+
+
 class TestCache(_TmpSessions):
+    def test_window_source_candidates_and_rules_bind_cache(self):
+        _write_rollout(self.sessions, 2, time.time(), ['demo1-x clean'])
+        ranking = lambda **kw: uaw.rank_skills(['demo1-x'], root=ROOT, **kw)
+        self.assertEqual(ranking(days=7)['scores']['demo1-x']['uses'], 1)
+        self.assertEqual(ranking(days=1)['scores']['demo1-x']['uses'], 0)
+        self.assertEqual(ranking(days=1, refresh=True)['scores']['demo1-x']['uses'], 0)
+        other = self.sessions.parent / 'other'
+        other.mkdir()
+        self.assertEqual(ranking(days=7, sessions_dir=other)['scores']['demo1-x']['uses'], 0)
+        self.assertEqual(ranking(days=7)['scores']['demo1-x']['uses'], 1)
+        self.assertIsNone(uaw.load_fresh_cache(ROOT))
+        self.assertIsNotNone(uaw.load_fresh_cache(ROOT, skill_names=['demo1-x']))
+        self.assertIsNone(uaw.load_fresh_cache(ROOT, skill_names=['demo1-y']))
+        cache = json.loads(self.cache.read_text(encoding='utf-8'))
+        for key, stale in [('referenceDate', (date.today() - timedelta(days=1)).isoformat()),
+                           ('attributionRulesVersion', -1)]:
+            with self.subTest(key=key):
+                wrong = {**cache, 'context': {**cache['context'], key: stale}}
+                self.cache.write_text(json.dumps(wrong), encoding='utf-8')
+                self.assertIsNone(uaw.load_fresh_cache(ROOT, skill_names=['demo1-x']))
+                with mock.patch.object(uaw, 'observe_sessions') as scan:
+                    self.assertEqual(ranking(precomputed=wrong)['scores']['demo1-x']['uses'], 0)
+                scan.assert_not_called()
+
     def test_cache_written_and_reused(self):
         _write_rollout(self.sessions, 0, time.time() - 10,
                        ["demo1-x clean"])
@@ -201,7 +321,8 @@ class TestDotToolPickIntegration(_TmpSessions):
                          "nova-focus|lens-settings|counts")
 
     def test_use_proxy_does_not_override_stronger_match(self):
-        cache = {"generatedEpoch": time.time(), "totalUses": 100,
+        cache = {"schema": uaw.SCHEMA, "context": uaw._observation_context(),
+                 "generatedEpoch": time.time(), "totalUses": 100,
                  "skills": {"web-search": {"uses": 100}}}
         with mock.patch.object(uaw, "_load_cache", return_value=cache):
             out = dtp.pick(ROOT, "db check lmsdb for channel counts. No web search.")
@@ -210,7 +331,8 @@ class TestDotToolPickIntegration(_TmpSessions):
         self.assertEqual(out["executionStatus"], "NOT_RUN")
 
     def test_cached_only_pick_uses_one_snapshot_without_refresh(self):
-        cache = {"generatedEpoch": time.time(), "skills": {}}
+        cache = {"schema": uaw.SCHEMA, "context": uaw._observation_context(),
+                 "generatedEpoch": time.time(), "skills": {}}
         with (mock.patch.object(uaw, "_load_cache", side_effect=[cache, None]) as read,
               mock.patch.object(uaw, "observe_sessions", wraps=uaw.observe_sessions) as scan,
               mock.patch.object(uaw, "_write_cache", wraps=uaw._write_cache) as write):
@@ -295,6 +417,22 @@ class TestSkillNameDiscovery(unittest.TestCase):
         self.assertEqual(disc["namesSource"], "env:UAW_SKILL_ROOTS")
         self.assertEqual(disc["names"],
                          ["demo1-alpha", "demo1-beta", "plugin-skill"])
+
+    def test_discovery_reuses_directory_entries_and_sees_changes(self):
+        root = self.skill_root
+        nested = self._install_skill(root / "bundle", "actual")
+        (root / "SKILL.md").touch()  # The container itself is not a skill.
+        (root / "empty" / "SKILL.md").mkdir(parents=True)
+        os.environ["UAW_SKILL_ROOTS"] = os.pathsep.join([str(root / "absent"), str(root)])
+        with mock.patch.object(os, "stat", wraps=os.stat) as stat:
+            found = uaw._discover_skill_names()
+        self.assertEqual(found["names"], ["actual"])
+        self.assertEqual(found["roots"], [root.as_posix()])
+        self.assertFalse(any(Path(call.args[0]).name == "SKILL.md"
+                             for call in stat.call_args_list))
+        (nested / "SKILL.md").unlink()
+        self._install_skill(root, "added")
+        self.assertEqual(uaw._discover_skill_names()["names"], ["added"])
 
     def test_path_tokens_never_become_skill_names(self):
         root = self.skill_root / "a"

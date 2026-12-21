@@ -19,7 +19,7 @@ public class ReciprocalRankFuser {
             "url", "URL", "uri", "sourceUrl", "source_url", "link", "href", "canonical", "permalink", "source");
     private final int k;
 
-    private record DocumentKey(String sourceUrl, String text) {}
+    public record DocumentKey(String sourceUrl, String text) {}
 
     public ReciprocalRankFuser() {
         this(60);
@@ -93,6 +93,11 @@ public class ReciprocalRankFuser {
         }
         if (capture != null) onScoreBreakdown.accept(capture.finish(scores, selected));
         return out;
+    }
+
+    /** Use the same source and passage identity for provenance-aware fusion. */
+    public static DocumentKey sourcePassageKey(Content content) {
+        return keyOf(content, true);
     }
 
     private static DocumentKey keyOf(Content content, boolean preserveSourceProvenance) {

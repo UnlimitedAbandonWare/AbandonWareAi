@@ -26,6 +26,7 @@ import time
 from contextlib import contextmanager
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 
@@ -217,7 +218,11 @@ def _claim_run_state(entry, run_lookup=None):
 
 
 def _owner_live(entry, now, boot=None, run_lookup=None):
-    if (entry.get("runId") or entry.get("run_id")) and _claim_run_state(entry, run_lookup=run_lookup) not in TERMINAL_RUN_STATES:
+    run_id = entry.get("runId") or entry.get("run_id")
+    if run_id and _claim_run_state(entry, run_lookup=run_lookup) not in TERMINAL_RUN_STATES:
+        return True
+    if not run_id and entry.get("registrationAttemptId"):
+        # A submitted registration can still report its run ID after expiry.
         return True
     probe = _owner_probe(entry)
     if probe["dead"]:
@@ -321,7 +326,7 @@ class Store:
         os.replace(tmp, self.state_path)
 
 
-def reap_stale(doc, now=None, run_lookup=None):
+def reap_stale(doc, now=None, run_lookup=None, *, retain_claim=None):
     """Drop proven-dead owners; TTL expires only ownership-unbound entries."""
     now = now or utc_now()
     boot = windows_last_boot_time(now)
@@ -333,7 +338,8 @@ def reap_stale(doc, now=None, run_lookup=None):
         except (OSError, ValueError, TypeError):
             run_lookup = None
     before = len(doc["claims"])
-    doc["claims"] = [c for c in doc["claims"] if _owner_live(c, now, boot, run_lookup=run_lookup)]
+    doc["claims"] = [c for c in doc["claims"]
+                     if c is retain_claim or _owner_live(c, now, boot, run_lookup=run_lookup)]
     auth_reaped = bool(auth) and not _owner_live(auth, now, boot, run_lookup=run_lookup)
     if auth_reaped:
         doc["portAuth"] = None
@@ -441,22 +447,30 @@ def cmd_claim_edit(store, args):
     task_id = str(getattr(args, "task_id", None) or "").strip()[:80] or None
     if task_id:
         task_id = require_id(task_id, "task")
+    attempt_id = getattr(args, "registration_attempt_id", None)
+    if attempt_id is not None:
+        attempt_id = require_id(attempt_id, "registration-attempt")
+        if not task_id or run_id:
+            raise CoordError("registration-claim-binding-invalid")
     paths = sorted({canon(p) for p in args.path})
     metadata = _claim_metadata(args)
     with store.mutex():
         now = utc_now()
         doc = store.load()
         reaped = reap_stale(doc, now)
+        changed = any(reaped.values())
         auth = doc.get("portAuth")
         if auth and auth.get("fenceWriters") and auth["worker"] != worker:
-            store.save(doc)
+            if changed:
+                store.save(doc)
             return {"status": "conflict", "reason": "deployment-in-progress"}, 7
         hits = [{"path": want, "blockedBy": have, "owner": c["worker"]}
                 for c in doc["claims"] if c["worker"] != worker
                 for have in c["paths"] for want in paths
                 if overlap(want, have)]
         if hits:
-            store.save(doc)
+            if changed:
+                store.save(doc)
             return {"status": "conflict", "reason": "source-target-overlap",
                     "conflicts": hits}, 7
         claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
@@ -465,17 +479,21 @@ def cmd_claim_edit(store, args):
                      "generation": 0}
             doc["claims"].append(claim)
         else:
+            if attempt_id or claim.get("registrationAttemptId"):
+                if changed:
+                    store.save(doc)
+                return {"status": "conflict", "reason": "registration-claim-already-held"}, 7
             prev_run = claim.get("runId")
-            if (run_id and prev_run and prev_run != run_id
-                    and claim.get("pid") and _owner_live(claim, now)):
-                store.save(doc)
+            if run_id and prev_run and prev_run != run_id and claim.get("pid"):
+                if changed:
+                    store.save(doc)
                 return {"status": "conflict", "reason": "run-id-active-conflict",
                         "ownerRunId": prev_run,
                         "generation": int(claim.get("generation") or 1)}, 7
             prev_task = claim.get("taskId")
-            if (task_id and prev_task and prev_task != task_id
-                    and claim.get("pid") and _owner_live(claim, now)):
-                store.save(doc)
+            if task_id and prev_task and prev_task != task_id and claim.get("pid"):
+                if changed:
+                    store.save(doc)
                 return {"status": "conflict", "reason": "task-id-active-conflict",
                         "ownerTaskId": prev_task,
                         "generation": int(claim.get("generation") or 1)}, 7
@@ -492,6 +510,8 @@ def cmd_claim_edit(store, args):
         claim["generation"] = prev_gen + 1
         if run_id:
             claim["runId"] = run_id
+        if attempt_id:
+            claim["registrationAttemptId"] = attempt_id
         claim.update(metadata)
         claim["paths"] = sorted(set(claim["paths"]) | set(paths))
         store.save(doc)
@@ -499,43 +519,71 @@ def cmd_claim_edit(store, args):
     return {"status": "claimed", "claim": claim, "reaped": reaped}, 0
 
 
+def _bind_denial(claim, args, paths):
+    if not claim:
+        return "claim-not-found-or-expired"
+    generation = getattr(args, "claim_gen", None)
+    acquired_at = getattr(args, "claim_acquired_at", None)
+    if type(generation) is not int or generation < 1 or not acquired_at or not paths:
+        return "claim-binding-evidence-missing"
+    if generation != claim.get("generation"):
+        return "claim-generation-mismatch"
+    if acquired_at != claim.get("acquiredAt"):
+        return "claim-acquisition-mismatch"
+    if claim.get("id") != f"ce-{args.worker}":
+        return "claim-id-mismatch"
+    if paths != sorted(claim.get("paths") or []):
+        return "claim-paths-mismatch"
+    if getattr(args, "task_id", None) != claim.get("taskId"):
+        return "claim-task-id-mismatch"
+    attempt_id = claim.get("registrationAttemptId")
+    if getattr(args, "registration_attempt_id", None) != attempt_id:
+        return "claim-registration-attempt-mismatch"
+    preimages = getattr(args, "claim_preimages", None)
+    if attempt_id or preimages is not None:
+        if (not isinstance(preimages, dict) or set(preimages) != set(paths)
+                or any(sha is not None and (not isinstance(sha, str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", sha)) for sha in preimages.values())):
+            return "claim-preimages-unproven"
+        if preimages != claim.get("preimages"):
+            return "claim-preimages-mismatch"
+    return None
+
+
 def cmd_bind_edit_run(store, args):
     """Attach the exact post-delegation runId to a live edit claim without bumping generation."""
     worker = require_id(args.worker, "worker")
-    run_id = str(getattr(args, "run_id", None) or "").strip()[:80]
-    if not run_id or not ID_RE.fullmatch(run_id) or ":" in run_id:
+    run_id = _run_id({"runId": getattr(args, "run_id", None)})
+    if run_id is None:
         raise CoordError("run-id-invalid")
-    expected_gen = getattr(args, "claim_gen", None)
-    expected_acq = getattr(args, "claim_acquired_at", None)
     paths = sorted({canon(p) for p in args.path}) if args.path else None
-    now = utc_now()
     with store.mutex():
         doc = store.load()
-        reaped = reap_stale(doc, now)
         claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
-        if claim is None:
-            if reaped.get("claims"):
+        reason = _bind_denial(claim, args, paths)
+        if not reason and claim.get("runId") == run_id:
+            # Verification of an existing binding can follow remote completion.
+            return {"status": "bound", "claim": claim}, 0
+        reaped = reap_stale(doc)
+        if claim is not None and claim not in doc["claims"]:
+            reason = "claim-not-found-or-expired"
+        if reason:
+            if any(reaped.values()):
                 store.save(doc)
-            return {"status": "denied", "reason": "claim-not-found-or-expired", "worker": worker}, 3
-        if not _owner_live(claim, now):
-            if reaped.get("claims"):
-                store.save(doc)
-            return {"status": "denied", "reason": "claim-expired-or-dead", "worker": worker}, 3
-        cur_gen = int(claim.get("generation") or 1)
-        if expected_gen is not None and int(expected_gen) != cur_gen:
-            return {"status": "denied", "reason": "claim-generation-mismatch",
-                    "worker": worker, "expectedGen": int(expected_gen), "currentGen": cur_gen}, 3
-        if expected_acq and claim.get("acquiredAt") != expected_acq:
-            return {"status": "denied", "reason": "claim-acquisition-mismatch", "worker": worker}, 3
-        if paths is not None and sorted(claim.get("paths") or []) != paths:
-            return {"status": "denied", "reason": "claim-paths-mismatch", "worker": worker}, 3
-        prev_run = claim.get("runId")
+            return {"status": "denied", "reason": reason, "worker": worker}, 3
+        prev_run = claim.get("runId") or claim.get("run_id")
         if prev_run and prev_run != run_id:
+            if any(reaped.values()):
+                store.save(doc)
             return {"status": "conflict", "reason": "claim-run-id-already-bound",
                     "worker": worker, "ownerRunId": prev_run}, 7
-        claim["runId"] = run_id
-        store.save(doc)
-    _notify_vision(store, "bind-edit-run", worker, claim.get("taskId"))
+        changed = claim.get("runId") != run_id
+        if changed:
+            claim["runId"] = run_id
+        if changed or any(reaped.values()):
+            store.save(doc)
+    if changed:
+        _notify_vision(store, "bind-edit-run", worker, claim.get("taskId"))
     return {"status": "bound", "claim": claim}, 0
 
 
@@ -545,7 +593,8 @@ def bind_delegated_edit_run(store_path, worker_name, allowed_paths, claim_obj, r
     return res.get("claim") if res.get("ok") and res.get("status") == "bound" else None
 
 
-def bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, run_id):
+def bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, run_id,
+                                   *, registration_attempt_id=None):
     """Structured post-delegation runId binder distinguishing bare unit-test stubs from missing coordinator state."""
     if not run_id:
         return {"ok": True, "status": "skipped", "claim": claim_obj}
@@ -555,30 +604,46 @@ def bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, clai
         return {"ok": False, "status": "denied", "reason": "claim-store-missing"}
     sdir = Path(str(store_path))
     if not (sdir / "state.json").is_file():
-        if set(claim_obj.keys()) <= {"paths"}:
+        if registration_attempt_id is None and set(claim_obj.keys()) <= {"paths"}:
             return {"ok": True, "status": "skipped_mock_claim", "claim": claim_obj}
         return {"ok": False, "status": "denied", "reason": "claim-store-missing"}
     try:
+        paths = sorted({canon(p) for p in allowed_paths or []})
+        if (claim_obj.get("worker") != worker_name or claim_obj.get("id") != f"ce-{worker_name}"
+                or sorted({canon(p) for p in claim_obj.get("paths") or []}) != paths
+                or claim_obj.get("registrationAttemptId") != registration_attempt_id
+                or claim_obj.get("runId") not in (None, run_id)
+                or not isinstance(claim_obj.get("preimages"), dict)):
+            return {"ok": False, "status": "denied", "reason": "original-claim-binding-unproven"}
         from types import SimpleNamespace as _NS
         bind_args = _NS(
             worker=worker_name,
-            run_id=str(run_id),
+            run_id=run_id,
             claim_gen=claim_obj.get("generation"),
             claim_acquired_at=claim_obj.get("acquiredAt"),
-            path=list(allowed_paths or []),
+            task_id=claim_obj.get("taskId"),
+            registration_attempt_id=registration_attempt_id,
+            claim_preimages=claim_obj["preimages"],
+            path=paths,
         )
         body, code = cmd_bind_edit_run(Store(sdir), bind_args)
-        if code == 0 and isinstance(body, dict):
-            return {"ok": True, "status": "bound", "claim": body.get("claim")}
+        if code == 0 and isinstance(body, dict) and body.get("status") == "bound":
+            bound = body.get("claim")
+            if (isinstance(bound, dict) and bound.get("worker") == worker_name
+                    and bound.get("runId") == run_id and _bind_denial(bound, bind_args, paths) is None):
+                return {"ok": True, "status": "bound", "claim": bound}
         reason = body.get("reason") if isinstance(body, dict) else "bind-error"
         return {"ok": False, "status": "denied", "reason": str(reason or "bind-denied"), "code": code}
     except Exception as exc:
         return {"ok": False, "status": "error", "reason": str(exc)}
 
 
-def apply_delegated_run_bind(result_row, store_path, worker_name, allowed_paths, claim_obj):
+def apply_delegated_run_bind(result_row, store_path, worker_name, allowed_paths, claim_obj,
+                             *, registration_attempt_id=None):
     """Bind run_id onto a live coordinator edit claim or convert row into an explicit RECONCILE_HOLD."""
-    out = bind_delegated_edit_run_outcome(store_path, worker_name, allowed_paths, claim_obj, result_row.get("run_id"))
+    out = bind_delegated_edit_run_outcome(
+        store_path, worker_name, allowed_paths, claim_obj, result_row.get("run_id"),
+        registration_attempt_id=registration_attempt_id)
     if out.get("ok"):
         if out.get("status") == "bound" and isinstance(out.get("claim"), dict):
             result_row["claim"] = out["claim"]
@@ -592,63 +657,76 @@ def apply_delegated_run_bind(result_row, store_path, worker_name, allowed_paths,
     return result_row
 
 
-def cmd_release_edit(store, args):
-    worker = require_id(args.worker, "worker")
+def _release_denial(claim, args, paths):
+    if claim is None:
+        return "claim-not-found-or-expired"
     expected_gen = getattr(args, "claim_gen", None)
     expected_acquired_at = getattr(args, "claim_acquired_at", None)
-    expected_run = str(getattr(args, "run_id", None) or "").strip()[:80] or None
-    expected_task = str(getattr(args, "task_id", None) or "").strip()[:80] or None
+    expected_run = getattr(args, "run_id", None) or None
+    expected_task = getattr(args, "task_id", None) or None
+    expected_attempt = getattr(args, "registration_attempt_id", None)
+    run_id = (claim.get("runId") or claim.get("run_id")) or None
+    attempt_id = claim.get("registrationAttemptId")
+    full_scope = bool(attempt_id or getattr(args, "require_full_scope", False))
+    if expected_gen is not None and (type(expected_gen) is not int or expected_gen != claim.get("generation")):
+        return "claim-generation-mismatch"
+    if (expected_acquired_at is not None or full_scope) and expected_acquired_at != claim.get("acquiredAt"):
+        return "claim-acquisition-mismatch"
+    if full_scope and not expected_acquired_at:
+        return "claim-acquisition-unproven"
+    if (expected_task is not None or full_scope) and expected_task != claim.get("taskId"):
+        return "claim-task-id-mismatch"
+    if expected_attempt != attempt_id:
+        return "claim-registration-attempt-mismatch"
+    if (full_scope or run_id and paths is not None) and paths != sorted(claim["paths"]):
+        return "claim-paths-mismatch"
+    if getattr(args, "require_owner_stopped", False) and claim.get("pid") is not None:
+        probe = _owner_probe(claim)
+        if not probe["dead"]:
+            return "claim-owner-stop-unproven"
     release_pid = int(args.pid) if getattr(args, "pid", None) is not None else None
+    if release_pid is not None:
+        claimed_pid = claim.get("pid")
+        if not claimed_pid or int(claimed_pid) != release_pid:
+            return "claim-owner-pid-mismatch"
+        if _owner_probe(claim)["reused"]:
+            return "claim-owner-pid-reused"
+    if expected_run != run_id:
+        return "claim-run-id-mismatch"
+    if (run_id or full_scope) and expected_gen is None:
+        return "claim-generation-unproven"
+    return None
+
+
+def cmd_release_edit(store, args):
+    worker = require_id(args.worker, "worker")
     paths = sorted({canon(p) for p in args.path}) if args.path else None
     with store.mutex():
         doc = store.load()
-        reap_stale(doc)
         claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
-        if claim is not None:
-            cur_gen = int(claim.get("generation") or 1)
-            cur_run = claim.get("runId")
-            if expected_acquired_at is not None and claim.get("acquiredAt") != expected_acquired_at:
-                return {"status": "denied", "reason": "claim-acquisition-mismatch"}, 3
-            if expected_gen is not None and int(expected_gen) != cur_gen:
+        reason = _release_denial(claim, args, paths)
+        # This command needs an attributable release receipt for the selected
+        # claim. Lazy reaping may remove other owners independently.
+        reaped = reap_stale(doc, retain_claim=claim)
+        if reason:
+            if any(reaped.values()):
                 store.save(doc)
-                return {"status": "denied", "reason": "claim-generation-mismatch",
-                        "worker": worker, "expectedGen": int(expected_gen),
-                        "currentGen": cur_gen}, 3
-            if expected_run and cur_run and expected_run != cur_run:
+            return {"status": "denied", "worker": worker, "reason": reason}, 3
+        released = [p for p in claim["paths"] if paths is None or p in paths]
+        if not released:
+            if any(reaped.values()):
                 store.save(doc)
-                return {"status": "denied", "reason": "claim-run-id-mismatch",
-                        "worker": worker, "expectedRunId": expected_run,
-                        "currentRunId": cur_run}, 3
-            cur_task = claim.get("taskId")
-            if expected_task and cur_task and expected_task != cur_task:
-                store.save(doc)
-                return {"status": "denied", "reason": "claim-task-id-mismatch",
-                        "worker": worker, "expectedTaskId": expected_task,
-                        "currentTaskId": cur_task}, 3
-            if release_pid is not None:
-                claimed_pid = claim.get("pid")
-                if not claimed_pid or int(claimed_pid) != release_pid:
-                    store.save(doc)
-                    return {"status": "denied", "reason": "claim-owner-pid-mismatch",
-                            "worker": worker}, 3
-                if _owner_probe(claim)["reused"]:
-                    store.save(doc)
-                    return {"status": "denied", "reason": "claim-owner-pid-reused",
-                            "worker": worker}, 3
-        released = []
-        if claim is not None:
-            released = claim["paths"] if paths is None else \
-                [p for p in claim["paths"] if p in paths]
-            claim["paths"] = [p for p in claim["paths"]
-                              if paths and p not in paths]
-            for path in released:
-                claim.get("preimages", {}).pop(path, None)
-            if not claim["paths"]:
-                doc["claims"].remove(claim)
+            return {"status": "denied", "worker": worker, "reason": "claim-paths-no-match"}, 3
+        remaining = [p for p in claim["paths"] if p not in released]
+        claim["paths"] = remaining
+        for path in released:
+            claim.get("preimages", {}).pop(path, None)
+        if not remaining:
+            doc["claims"].remove(claim)
         store.save(doc)
-    _notify_vision(store, "release-edit", worker, claim.get("taskId") if claim else None)
+    _notify_vision(store, "release-edit", worker, claim.get("taskId"))
     return {"status": "released", "worker": worker,
-            "released": released}, 0
+            "released": released, "remaining": remaining}, 0
 
 
 def _completion_binding(claim, args):
@@ -661,8 +739,21 @@ def _completion_binding(claim, args):
     if (claim.get("generation") != generation or claim.get("acquiredAt") != acquired_at
             or claim.get("runId") not in (None, run_id) or claim.get("taskId") != task_id):
         return None
-    return {"claimGeneration": generation, "claimAcquiredAt": acquired_at, "runId": run_id,
-            "taskId": task_id}
+    attempt_id = claim.get("registrationAttemptId")
+    if getattr(args, "registration_attempt_id", None) != attempt_id:
+        return None
+    binding = {"claimGeneration": generation, "claimAcquiredAt": acquired_at, "runId": run_id,
+               "taskId": task_id}
+    if attempt_id:
+        try:
+            claim_paths = sorted({canon(path) for path in getattr(args, "claim_path", None) or []})
+        except CoordError:
+            return None
+        if (claim.get("id") != f"ce-{claim['worker']}" or not task_id or claim.get("runId") != run_id
+                or not claim_paths or claim_paths != sorted(claim["paths"])):
+            return None
+        binding.update(registrationAttemptId=attempt_id, claimPaths=claim_paths)
+    return binding
 
 
 def has_completed_edit_binding(ticket):
@@ -680,8 +771,65 @@ def has_completed_edit_binding(ticket):
             and (task_id is None or isinstance(task_id, str) and ID_RE.fullmatch(task_id) is not None))
 
 
+def _prepare_completed_verify(doc, claim, binding, args, ticket):
+    paths = ticket["paths"]
+    if not claim or not paths or any(p not in claim["paths"] for p in paths):
+        return {"status": "denied", "reason": "completion-scope-unproven"}, 3
+    if binding is None:
+        return {"status": "denied", "reason": "completion-claim-unproven"}, 3
+    try:
+        expected = json.loads(getattr(args, "expected_postimages", None) or "{}")
+    except (TypeError, ValueError):
+        expected = None
+    if (not isinstance(expected, dict) or set(expected) != set(paths)
+            or any(sha is not None and (not isinstance(sha, str)
+                   or not re.fullmatch(r"[0-9a-f]{64}", sha)) for sha in expected.values())):
+        return {"status": "denied", "reason": "completion-postimage-unproven"}, 3
+    from vibe_chat_autorefresh import scoped_postimages
+    images = scoped_postimages(SCRIPT_DIR.parent, paths)
+    if images != expected:
+        return {"status": "denied", "reason": "completion-postimage-mismatch"}, 3
+    before = claim.get("preimages", {})
+    if any(path not in before for path in images):
+        return {"status": "denied", "reason": "completion-preimage-unproven"}, 3
+    changed = {path: sha for path, sha in images.items() if sha != before[path]}
+    if not changed:
+        return {"status": "ignored", "reason": "no-runtime-paths"}, 0
+    ticket.update(paths=sorted(changed), postimages=changed, completion=binding)
+    prior = next((t for t in doc["verifyQueue"] if t.get("state") in ("pending", "verified")
+                  and t["worker"] == ticket["worker"] and t.get("completion") == binding
+                  and t.get("postimages") == changed), None)
+    if prior:
+        return {"status": "enqueued", "ticket": prior}, 0
+    return None
+
+
+def _prepare_verify_and_release(doc, claim, binding, args, ticket):
+    if not binding or not binding.get("registrationAttemptId"):
+        return ({"status": "denied", "reason": "completion-release-binding-unproven"}, 3), False
+    reason = _release_denial(claim, args, binding["claimPaths"])
+    if reason:
+        return ({"status": "denied", "reason": reason}, 3), False
+    outcome = _prepare_completed_verify(doc, claim, binding, args, ticket)
+    if outcome is not None and (outcome[1] != 0 or outcome[0]["status"] != "enqueued"):
+        return outcome, False
+    enqueued = ticket if outcome is None else outcome[0]["ticket"]
+    receipt = {"worker": ticket["worker"], "run_id": binding["runId"],
+               "claimGen": binding["claimGeneration"], "acquiredAt": binding["claimAcquiredAt"],
+               "taskId": binding["taskId"], "registrationAttemptId": binding["registrationAttemptId"],
+               "paths": binding["claimPaths"]}
+    if "releaseReceipt" in enqueued and enqueued["releaseReceipt"] != receipt:
+        return ({"status": "denied", "reason": "completion-release-receipt-mismatch"}, 3), False
+    enqueued["releaseReceipt"] = receipt
+    doc["claims"].remove(claim)
+    return outcome, True
+
+
 def cmd_enqueue_verify(store, args):
     worker = require_id(args.worker, "worker")
+    release_on_enqueue = getattr(args, "release_on_enqueue", False)
+    if release_on_enqueue and not args.completed_edit:
+        return {"status": "denied", "reason": "completion-release-requires-completed-edit"}, 3
     paths = sorted({canon(p) for p in args.path}) if args.path else []
     now = utc_now()
     ticket = {"id": f"vq-{int(now.timestamp() * 1000000)}-{os.getpid()}",
@@ -690,43 +838,36 @@ def cmd_enqueue_verify(store, args):
               "enqueuedAt": now.isoformat()}
     with store.mutex():
         doc = store.load()
-        reap_stale(doc, now)
+        outcome = None
+        released = False
         if args.completed_edit:
-            # Only the existing claimant can publish a completed edit. Plain
-            # tickets remain advisory and carry no authority over source bytes.
             claim = next((c for c in doc["claims"] if c["worker"] == worker), None)
-            if not claim or not paths or any(p not in claim["paths"] for p in paths):
-                return {"status": "denied", "reason": "completion-scope-unproven"}, 3
-            binding = _completion_binding(claim, args)
-            if binding is None:
-                return {"status": "denied", "reason": "completion-claim-unproven"}, 3
-            try:
-                expected = json.loads(getattr(args, "expected_postimages", None) or "{}")
-            except (TypeError, ValueError):
-                expected = None
-            if (not isinstance(expected, dict) or set(expected) != set(paths)
-                    or any(sha is not None and (not isinstance(sha, str)
-                           or not re.fullmatch(r"[0-9a-f]{64}", sha)) for sha in expected.values())):
-                return {"status": "denied", "reason": "completion-postimage-unproven"}, 3
-            from vibe_chat_autorefresh import scoped_postimages
-            images = scoped_postimages(SCRIPT_DIR.parent, paths)
-            if images != expected:
-                return {"status": "denied", "reason": "completion-postimage-mismatch"}, 3
-            before = claim.get("preimages", {})
-            if any(path not in before for path in images):
-                return {"status": "denied", "reason": "completion-preimage-unproven"}, 3
-            changed = {path: sha for path, sha in images.items() if sha != before[path]}
-            if not changed:
-                return {"status": "ignored", "reason": "no-runtime-paths"}, 0
-            ticket.update(paths=sorted(changed), postimages=changed, completion=binding)
-            prior = next((t for t in doc["verifyQueue"] if t.get("state") in ("pending", "verified")
-                          and t["worker"] == worker and t.get("completion") == binding
-                          and t.get("postimages") == changed), None)
-            if prior:
-                return {"status": "enqueued", "ticket": prior}, 0
-            claim["runId"] = binding["runId"]
-        doc["verifyQueue"].append(ticket)
-        store.save(doc)
+            binding = _completion_binding(claim, args) if claim else None
+            if release_on_enqueue:
+                outcome, released = _prepare_verify_and_release(doc, claim, binding, args, ticket)
+                reaped = reap_stale(doc, now, retain_claim=claim)
+            elif binding and binding.get("registrationAttemptId"):
+                # An exact completed registration can publish after its TTL.
+                # Preserve that claim only for this operation and valid evidence.
+                outcome = _prepare_completed_verify(doc, claim, binding, args, ticket)
+                retain = claim if outcome is None or outcome[1] == 0 else None
+                reaped = reap_stale(doc, now, retain_claim=retain)
+            else:
+                reaped = reap_stale(doc, now)
+                outcome = _prepare_completed_verify(
+                    doc, claim if claim in doc["claims"] else None, binding, args, ticket)
+            if outcome is None and not released:
+                claim["runId"] = binding["runId"]
+        else:
+            reaped = reap_stale(doc, now)
+        if outcome is None:
+            doc["verifyQueue"].append(ticket)
+        if outcome is None or released or any(reaped.values()):
+            store.save(doc)
+    if released:
+        _notify_vision(store, "release-edit", worker, claim.get("taskId"))
+    if outcome is not None:
+        return outcome
     return {"status": "enqueued", "ticket": ticket}, 0
 
 
@@ -743,7 +884,8 @@ def cmd_acquire_port_auth(store, args):
         reaped = reap_stale(doc, now)
         auth = doc.get("portAuth")
         if auth and auth["worker"] != worker:
-            store.save(doc)
+            if any(reaped.values()):
+                store.save(doc)
             return {"status": "conflict", "reason": "port-auth-held",
                     "holder": auth}, 7
         doc["portAuth"] = _entry(worker, pid, args.ttl_sec, now)
@@ -830,7 +972,7 @@ def cmd_reconcile_verify(store, args):
     now = utc_now()
     with store.mutex():
         doc = store.load()
-        reap_stale(doc, now)
+        reaped = reap_stale(doc, now)
         if args.worker and (doc.get("portAuth") or {}).get("worker") != args.worker:
             return {"status": "denied", "reason": "not-port-auth-holder"}, 3
         old_t = next((t for t in doc["verifyQueue"] if t.get("id") == old_id), None)
@@ -877,6 +1019,8 @@ def cmd_reconcile_verify(store, args):
         if unscoped and rep_id:
             return {"status": "denied", "reason": "advisory-or-unscoped-ticket"}, 3
         if old_paths and any(overlap(op, cp) for op in old_paths for c in doc.get("claims", []) for cp in (c.get("paths") or [])):
+            if any(reaped.values()):
+                store.save(doc)
             return {"status": "conflict", "reason": "active-claim-overlaps-ticket"}, 7
         pstate, ticks = pid_state(int(old_t.get("pid") or 0))
         enq = parse_iso(old_t.get("enqueuedAt"))
@@ -1045,8 +1189,6 @@ def _observed_run_state(row):
 def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
     """Require a unique link for terminal evidence and honor any active match."""
     directory = Path(fleet_dir) if fleet_dir is not None else DEFAULT_FLEET_DIR
-    rows = _fleet_run_rows(directory)
-    sol_rows = _sol62_fallback_rows(directory)
     if runs_root is not None:
         run_roots = [Path(runs_root)]
     else:
@@ -1055,6 +1197,15 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
             tools_root = Path(os.environ.get("AWX_TOOLS_ROOT", str(Path.home() / "grokbot-tools")))
             run_roots.extend((tools_root / "devin-sub" / "runs", SCRIPT_DIR.parent / "data" / "agent-handoff" / "devin-sub"))
 
+    @lru_cache(maxsize=None)
+    def fleet_rows():
+        return _fleet_run_rows(directory)
+
+    @lru_cache(maxsize=None)
+    def sol_fallback_rows():
+        return _sol62_fallback_rows(directory)
+
+    @lru_cache(maxsize=None)
     def observe(run_id):
         if run_state_fn is not None:
             observed = run_state_fn(run_id)
@@ -1079,7 +1230,8 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
                 receipt = _read_run_manifest(path)
                 if receipt and (receipt.get("run_id") or receipt.get("runId") or receipt.get("id") or run_id) == run_id:
                     native_receipts.append(receipt)
-        if run_id.startswith("sol62-") and sol_rows:
+        if run_id.startswith("sol62-"):
+            sol_rows = sol_fallback_rows()
             tail = run_id[len("sol62-"):]
             matched_sol = list(sol_rows.get(tail) or ())
             if not matched_sol and len(run_id) >= 44 and len(tail) >= 38:
@@ -1090,7 +1242,7 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
                     matched_sol = [{"state": "UNCONFIRMED", "terminal": False}]
             native_receipts.extend(matched_sol)
         # Native run receipts take precedence over stale .fleet-progress.json rows for the same run_id.
-        matching = native_receipts if native_receipts else [row for row in rows if _run_id(row) == run_id]
+        matching = native_receipts or [row for row in fleet_rows() if _run_id(row) == run_id]
         states = {_observed_run_state(row) for row in matching} - {None}
         active = states & ACTIVE_RUN_STATES
         if active:
@@ -1108,7 +1260,7 @@ def fleet_run_lookup(fleet_dir=None, run_state_fn=None, *, runs_root=None):
         worker = claim.get("worker")
         claim_gen = claim.get("generation")
         matching = [
-            row for row in rows
+            row for row in fleet_rows()
             if worker and row.get("worker") == worker and row.get("released") is not True
             and (claim_gen is None or row.get("claimGen") is None or int(row.get("claimGen")) == int(claim_gen))
         ]
@@ -1154,6 +1306,8 @@ def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
         return "live", "active_run"
     if state == "DELIVERY_UNKNOWN":
         return "HOLD_AMBIGUOUS", "remote_delivery_unknown"
+    if not run_bound and entry.get("registrationAttemptId"):
+        return "HOLD_AMBIGUOUS", "registration_run_unbound"
     if run_bound and state not in TERMINAL_RUN_STATES:
         if dead and run_id_str.startswith("sol62-") and state not in ACTIVE_RUN_STATES and state != "DELIVERY_UNKNOWN":
             return "reclaimable", "dead_pid"
@@ -1224,6 +1378,8 @@ def cmd_release_by_id(store, args):
         claim = next((entry for entry in doc["claims"] if entry.get("id") == claim_id), None)
         if claim is None:
             return {"status": "denied", "reason": "claim-id-not-found", "id": claim_id}, 3
+        if claim.get("registrationAttemptId"):
+            return {"status": "denied", "reason": "claim-release-requires-scope", "id": claim_id}, 3
         if expected_worker and claim.get("worker") != expected_worker:
             return {"status": "denied", "reason": "claim-worker-mismatch", "id": claim_id,
                     "expectedWorker": expected_worker, "currentWorker": claim.get("worker")}, 3
@@ -1350,21 +1506,28 @@ def build_parser():
         [("--ttl-sec", {"type": int, "default": DEFAULT_TTL_SEC}),
          ("--run-id", {"default": None}),
          ("--task-id", {"default": None}),
+         ("--registration-attempt-id", {}),
          ("--symbols", {"action": "extend", "nargs": "+"}),
          ("--domains", {"action": "extend", "nargs": "+"}),
          ("--base-commit", {}), ("--goal", {})])
     add("bind-edit-run", cmd_bind_edit_run,
         [("--run-id", {"required": True}),
+         ("--task-id", {}), ("--registration-attempt-id", {}),
+         ("--claim-preimages", {"type": json.loads}),
          ("--claim-gen", {"type": int, "default": None}),
          ("--claim-acquired-at", {"default": None})])
     add("release-edit", cmd_release_edit,
         [("--run-id", {"default": None}),
+         ("--registration-attempt-id", {}),
          ("--task-id", {"default": None}),
          ("--claim-gen", {"type": int, "default": None}),
          ("--claim-acquired-at", {"default": None})])
     add("enqueue-verify", cmd_enqueue_verify,
         [("--note", {"default": ""}),
          ("--completed-edit", {"action": "store_true"}),
+         ("--release-on-enqueue", {"action": "store_true"}),
+         ("--registration-attempt-id", {}),
+         ("--claim-path", {"action": "append"}),
          ("--claim-gen", {"type": int, "default": None}),
          ("--claim-acquired-at", {"default": None}),
          ("--run-id", {"default": None}),

@@ -572,6 +572,42 @@ test("rendered evidence appendix rows stay distinct from body citations", async 
   }
 });
 
+test("prose is cited while matching math, code and duplicate appendix markers stay references", () => {
+  const doc = createDocument();
+  const graph = create({ document: doc, marked });
+  const { answer, body } = addAnswer(doc, "");
+  const claim = doc.createElement("p");
+  const math = doc.createElement("span");
+  math.className = "answer-math-inline";
+  math.textContent = "x_{[W2]}";
+  const inlineCode = doc.createElement("code");
+  inlineCode.textContent = 'const x = "[W2]"';
+  claim.append("본문 주장 [W1]. 수식 ", math, ". ", inlineCode);
+  const fence = doc.createElement("pre");
+  const code = doc.createElement("code");
+  code.textContent = "// [W2]";
+  fence.append(code);
+  const heading = doc.createElement("h3");
+  heading.textContent = "Sources";
+  const appendix = doc.createElement("ul");
+  for (const title of ["Document 2", "Document 2"]) {
+    const row = doc.createElement("li");
+    row.textContent = "[W2] " + title;
+    appendix.append(row);
+  }
+  body.append(claim, fence, doc.createElement("hr"), heading, appendix);
+  const source = '본문 주장 [W1]. 수식 $x_{[W2]}$. `const x = "[W2]"`\n\n'
+    + "```js\n// [W2]\n```\n\n---\n### Sources\n- [W2] Document 2\n- [W2] Document 2";
+  const evidence = [{ marker: "W1", title: "Document 1" }, { marker: "W2", title: "Document 2" }];
+  const { sources } = finalizeEvidence(graph, answer, evidence, source);
+  assert.deepEqual(sources.map(row => [row.marker, row.use, row.verifiedSupport]), [
+    ["W1", "BODY_MARKER", null], ["W2", "UNKNOWN", null]
+  ]);
+  assert.equal(body.querySelectorAll('[data-role="inline-citation"]').length, 1);
+  assert.equal(claim.querySelector('[data-role="inline-citation"]').textContent, "[W1]");
+  assert.deepEqual(sources[1].citationLocations, []);
+});
+
 test("source pagination makes every source reachable exactly once across graph and list", () => {
   for (const count of [23, 28]) {
     const doc = createDocument();

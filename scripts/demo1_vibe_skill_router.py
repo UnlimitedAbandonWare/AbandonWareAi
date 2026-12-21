@@ -298,6 +298,7 @@ def project_routes(root, page=0, max_bytes=8000):
         text = raw.decode("utf-8-sig")
         starts = list(re.finditer(r"(?m)^  - [A-Za-z_]+:\s*([^\n]+)", text))
         rows, identities = [], set()
+        digest_placeholder = "0" * 64
         for number, match in enumerate(starts):
             block = text[match.start():starts[number + 1].start() if number + 1 < len(starts) else len(text)]
             kind = re.search(r"(?m)^\s*-?\s*kind:\s*([^\n]+)", block)
@@ -307,7 +308,8 @@ def project_routes(root, page=0, max_bytes=8000):
             for key in ("canonicalId", "source", "pairedArtifact", "status"):
                 field = re.search(r"(?m)^\s+" + key + r":\s*([^\n]+)", block)
                 if field:
-                    fields[key] = _scalar(field.group(1))
+                    parse = _projection_path_scalar if key in ("source", "pairedArtifact") else _scalar
+                    fields[key] = parse(field.group(1))
             identity = (fields["kind"], fields.get("canonicalId"))
             if not all(isinstance(value, str) and value for value in identity) or not fields.get("source"):
                 raise ValueError("route-identity-or-source-missing")
@@ -325,22 +327,32 @@ def project_routes(root, page=0, max_bytes=8000):
                 relative = fields.get(key)
                 if relative:
                     checked_path(relative)
-                    fields["sha256" if key == "source" else "pairedSha256"] = "0" * 64
+                    fields["sha256" if key == "source" else "pairedSha256"] = digest_placeholder
             rows.append(fields)
         if not rows:
             raise ValueError("typed-index-no-routes")
         base = {"schemaVersion": "awx.skill-projection.v1", "totalRoutes": len(rows),
-                "page": 0, "nextPage": None, "cache": "miss", "fingerprint": "0" * 64,
+                "page": 0, "nextPage": None, "cache": "miss", "fingerprint": digest_placeholder,
                 "missingPaths": [], "missingPathsScope": "page", "routes": []}
         pages = [copy.deepcopy(base)]
+        base_bytes = len(projection_json(base)) + 32
+        page_bytes = base_bytes
+        digest_savings = len(projection_json(digest_placeholder)) - len(projection_json(None))
         for row in rows:
-            pages[-1]["routes"].append(row)
-            if len(projection_json(pages[-1]).encode("utf-8")) + 32 > max_bytes:
-                pages[-1]["routes"].pop()
-                if not pages[-1]["routes"]:
-                    raise ValueError("projection-row-or-missing-list-oversize")
+            row_bytes = len(projection_json(row)) + 1
+            # Budget a missingPaths entry and its comma after replacing the
+            # digest with null. Use the worst case without reading off-page files.
+            for field in ("source", "pairedArtifact"):
+                if relative := row.get(field):
+                    row_bytes += max(0, len(projection_json(relative)) + 1 - digest_savings)
+            if base_bytes + row_bytes > max_bytes:
+                raise ValueError("projection-row-or-missing-list-oversize")
+            if page_bytes + row_bytes > max_bytes:
                 pages[-1]["nextPage"] = len(pages)
-                pages.append({**copy.deepcopy(base), "page": len(pages), "routes": [row]})
+                pages.append({**copy.deepcopy(base), "page": len(pages)})
+                page_bytes = base_bytes
+            pages[-1]["routes"].append(row)
+            page_bytes += row_bytes
         if len(_PROJECTION_CACHE) >= 16:
             _PROJECTION_CACHE.clear()
         _PROJECTION_CACHE[layout_key] = copy.deepcopy(pages)
@@ -423,6 +435,19 @@ def _scalar(text):
     if re.fullmatch(r"-?\d+", text):
         return int(text)
     return text
+
+
+def _projection_path_scalar(text):
+    """Parse a path scalar while preserving hash fragments inside quotes."""
+    value = text.strip()
+    if value.startswith(("'", '"')):
+        quoted = re.fullmatch(r"""('(?:[^']|'')*'|"(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?""", value)
+        if quoted is None:
+            raise ValueError("invalid-route-path")
+        value = quoted.group(1)
+    else:
+        value = re.split(r"[ \t]+#", value, maxsplit=1)[0]
+    return _scalar(value)
 
 
 def _strip_comment(line):
@@ -514,6 +539,10 @@ def _norm(text):
     return re.sub(r"\s+", " ", (text or "").lower()).strip()
 
 
+_BROWSER_DENIED = re.compile(
+    r"브라우저(?:는|를|도)?\s*(?:(?:열|띄우|실행하|사용하|검증하)지\s*(?:마|말|않)|없이|제외|금지)")
+
+
 def _recommendation_text(user_text, index):
     """Score affirmative clauses only; never rewrite the caller's request.
 
@@ -523,9 +552,9 @@ def _recommendation_text(user_text, index):
     parts = re.split(
         r"(?<=[.!?])\s+|[;\n]+|\bbut\s+(?:do\s+)?|"
         r"(?<=말고)\s*|(?<=아니라)\s*|(?<=하고)\s+|"
-        r",\s*(?=(?:use|choose|select|do\s+not|don't|not)\b)|"
+        r",\s*(?=(?:use|choose|select|do\s+not|don't|not)\b|(?:가상\s*)?브라우저)|"
         r"\s+(?=(?:and\s+)?(?:do\s+not|don't|never|without|instead\s+of)\b)",
-        user_text or "", flags=re.I)
+        _BROWSER_DENIED.sub(" ", user_text or ""), flags=re.I)
     affirmative = []
     for part in parts:
         # A quote is a mention unless an affirmative command explicitly uses it.
@@ -558,7 +587,7 @@ def _recommendation_text(user_text, index):
         if re.search(
                 r"\b(?:do\s+not|don't|never|avoid|exclude|without)\b|"
                 r"^\s*(?:not\b|instead\s+of)|\b(?:forbidden|prohibited)\b|"
-                r"지\s*(?:마|말)|말고|아니라|금지|제외", part, re.I):
+                r"지\s*(?:마|말)|(?:분석|실행|사용)(?:은|는|을|를)?\s*하지\s*않|말고|아니라|금지|제외", part, re.I):
             # Preserve existing literal behavior requests expressed negatively
             # by the index itself; excluded tool names do not meet this test.
             for entry in index.get("intents") or []:
@@ -801,6 +830,7 @@ def _positive_weight(entry, positive_stats):
 
 def resolve(index, user_text, root=".", positive_stats=None):
     text = _norm(_recommendation_text(user_text, index))
+    browser_denied = _BROWSER_DENIED.search(user_text or "")
     families = index.get("families") or {}
     defaults = index.get("default_forbid_families") or []
     tier, tier_hits, tier_cfg = _auto_promote(index, text)
@@ -816,6 +846,8 @@ def resolve(index, user_text, root=".", positive_stats=None):
     scored = []
     for entry in intents:
         if not isinstance(entry, dict):
+            continue
+        if browser_denied and entry.get("primary_skill") == "demo1-browser-quality":
             continue
         score = _match_count(entry.get("match"), text)
         if score:
@@ -882,6 +914,9 @@ def resolve(index, user_text, root=".", positive_stats=None):
     # routed, destructive pipelines (macsrc-patchdrop) stay hard.
     hard_skills, soft_skills = _family_veto_skills(families, forbidden)
     primary, optional = best.get("primary_skill"), best.get("optional_skill")
+    if (best.get("browser_check") and not browser_denied
+            and ("브라우저" in text or all(word in text for word in ("채팅", "오류", "취소")))):
+        optional = best["browser_check"]
     vetoed, veto_relaxed = [], []
     if primary in hard_skills:
         vetoed.append(primary)

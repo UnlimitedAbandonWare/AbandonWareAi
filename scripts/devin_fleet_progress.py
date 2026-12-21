@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import hashlib
 from itertools import groupby
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import central_exec_coordinator as coord
 import agy_campaign_command as campaign_command
@@ -33,6 +34,7 @@ BOUNDARY = re.compile(
     r"|\b(?P<auth>auth[_-](?:failed|limit|no[_-]retry))\b|\brate[_-](?:failed|limit(?:ed|_no_replay)?)\b", re.I,
 )
 COMPACTION_CONTEXT_LIMIT = 1200
+REGISTRATION_CONTEXT_PREFIX = "Registration attempt "
 ISOLATION_CONTEXT = re.compile(
     r"(?m)^Worktree isolation: worktreePath=(?P<worktree>.+?) canonicalRoot=(?P<canonical>.+?) "
     r"writableRoot=(?P<writable>.+?) canonicalWrites=rejected\s*$"
@@ -45,6 +47,9 @@ STEP_SEC = max(42, int(os.environ.get("DEVIN_FLEET_STEP_SEC", "180") or "180"))
 CALL_SEC = 10
 RECEIPT_LOOKUP_LIMIT = 2
 RECEIPT_LOOKUP_VERSION = 2
+REGISTRATION_REJECTIONS = {"campaign_registration_unavailable", "work_scope_unproven", "work_binding_conflict",
+                           "campaign_ownership_conflict", "native_devin_registration_conflict",
+                           "native_devin_ticker_revision_unconfirmed"}
 NATIVE_REVIEW_WAIT_SEC = 300
 NATIVE_REVIEW_ACTIVE_SEC = 3660
 
@@ -630,6 +635,24 @@ def save(path, state):
         os.replace(staged, path)
 
 
+@contextmanager
+def observed_lock(lock, timing, key):
+    start = time.monotonic()
+    with lock:
+        timing[key] = round((time.monotonic() - start) * 1000, 3)
+        yield
+
+
+def timed_call(state, key, call, *args, **kwargs):
+    start = time.monotonic()
+    try:
+        return call(*args, **kwargs)
+    finally:
+        timing = state.get("tickTimingMs")
+        if timing is not None:
+            timing[key] = round(timing.get(key, 0) + (time.monotonic() - start) * 1000, 3)
+
+
 def exact_rows(rows, ids):
     valid, duplicates = {}, set()
     for row in rows or []:
@@ -640,6 +663,27 @@ def exact_rows(rows, ids):
             duplicates.add(rid)
         valid[rid] = row
     return {rid: row for rid, row in valid.items() if rid not in duplicates}
+
+
+def record_native_status(job, row):
+    rid = job.get("run_id")
+    if not isinstance(rid, str) or not rid or not isinstance(row, dict) or row.get("run_id") != rid:
+        return
+    prior = job.get("nativeDevin")
+    if not isinstance(prior, dict) or prior.get("run_id") != rid:
+        prior = {}
+    snapshot = {"run_id": rid}
+    for source in (prior, row):
+        for key in ("nativeStarted", "alternateStarted", "returned"):
+            if type(source.get(key)) is bool:
+                snapshot[key] = source[key]
+        status = source.get("state")
+        if status in ("PENDING", "DISPATCHING", "RUNNING", "DONE", "NEEDS_CONFIRM", "FAILED", "BLOCKED", "STOPPED",
+                      "UNKNOWN", "INTERRUPTED_REBOOT", "DEFERRED_PRE_REBOOT", "DELIVERY_UNKNOWN"):
+            snapshot["state"] = status
+        if "fallbackProvider" in source and source["fallbackProvider"] in (None, "sol", "junie", "grok", "mcp_cli"):
+            snapshot["fallbackProvider"] = source["fallbackProvider"]
+    job["nativeDevin"] = snapshot
 
 
 def run_id_args(ids):
@@ -679,12 +723,83 @@ def registration_binding(spec, root):
             "scopePreimages": preimages}
 
 
+def original_claim_matches(job, claim):
+    if not isinstance(claim, dict):
+        return False
+    binding = job.get("registrationBinding") or {}
+    paths = sorted({coord.canon(path) for path in job["allowed_paths"]})
+    return (
+        bool(job.get("registrationAttemptId") and job.get("registrationTaskId"))
+        and claim.get("worker") == job["worker"]
+        and claim.get("taskId") == job["registrationTaskId"]
+        and claim.get("registrationAttemptId") == job["registrationAttemptId"]
+        and bool(claim.get("id"))
+        and type(claim.get("generation")) is int and claim["generation"] > 0
+        and bool(claim.get("acquiredAt"))
+        and sorted(claim.get("paths") or []) == paths
+        and isinstance(claim.get("preimages"), dict)
+        and sorted(claim["preimages"]) == paths
+        and len({path.casefold() for path in paths}) == len(paths)
+        and {path.casefold(): sha for path, sha in claim["preimages"].items()} == binding.get("scopePreimages")
+    )
+
+
+def record_edit_claim(path, state, job, claim):
+    job.update(claim=claim, claimStatus="claimed")
+    if isinstance(claim, dict):
+        job["claimGen"] = claim.get("generation")
+    save(path, state)
+    return original_claim_matches(job, claim) and not claim.get("runId")
+
+
+def needs_edit_binding(job):
+    return (job["access"] == "edit" and job.get("executor") != "sol62_fallback"
+            and job.get("run_id")
+            and (job.get("bindHold") or job.get("boundRunId") != job["run_id"]))
+
+
+def record_bound_run(job, claim, reason=None):
+    original = job.get("claim")
+    if (not reason and original_claim_matches(job, original) and original_claim_matches(job, claim)
+            and claim.get("runId") == job["run_id"]
+            and all(claim[key] == original[key] for key in ("id", "generation", "acquiredAt"))):
+        job.update(bindHold=False, boundRunId=job["run_id"])
+        job.pop("blockerReason", None)
+        return True
+    job.update(bindHold=True, blockerReason=reason or "claim_run_bind_failed:original-claim-unconfirmed")
+    return False
+
+
+def reconcile_edit_binding(job, state):
+    original = job.get("claim")
+    if not original_claim_matches(job, original):
+        return record_bound_run(job, None)
+    outcome = timed_call(state, "centralBindingRoundTrip", coord.bind_delegated_edit_run_outcome,
+        state["store"], job["worker"], job["allowed_paths"], original, job["run_id"],
+        registration_attempt_id=job["registrationAttemptId"],
+    )
+    if outcome.get("ok") is True and outcome.get("status") == "bound":
+        return record_bound_run(job, outcome.get("claim"))
+    return record_bound_run(job, None, f"claim_run_bind_failed:{outcome.get('reason') or 'unconfirmed'}")
+
+
+def confirm_edit_binding(job, state):
+    store = coord.Store(state["store"])
+    try:
+        with store.mutex():
+            matches = [claim for claim in store.load()["claims"] if claim.get("worker") == job["worker"]]
+    except (OSError, ValueError, coord.CoordError):
+        return record_bound_run(job, None, "claim_run_bind_failed:state-unconfirmed")
+    return record_bound_run(job, matches[0] if len(matches) == 1 else None)
+
+
 def recover_registrations(jobs, specs, fleet):
     uncertain, changed = {}, False
     for name, spec in specs:
         job = jobs[name]
         passive_hold_recovery = (job["stage"] == "REGISTRATION_HOLD"
-                                 and job.get("blockerReason") == "registration_id_unconfirmed"
+                                 and job.get("blockerReason") in {"registration_id_unconfirmed",
+                                                                  "registration_lookup_unavailable"}
                                  and job.get("receiptLookups", 0) < RECEIPT_LOOKUP_LIMIT + 4)
         if job["stage"] != "SUBMITTING" and not passive_hold_recovery:
             continue
@@ -716,7 +831,7 @@ def recover_registrations(jobs, specs, fleet):
             job.update(run_id=rid, stage="ACTIVE", registrationReceiptRecovered=True)
             job.pop("blockerReason", None)
             if job.get("access") == "edit":
-                job["released"] = False
+                job.update(released=False, bindHold=True, blockerReason="claim_run_bind_pending")
             used.add(rid)
         elif job["receiptLookups"] >= RECEIPT_LOOKUP_LIMIT:
             job.update(stage="REGISTRATION_HOLD", blockerReason=(
@@ -893,9 +1008,9 @@ def isolation_line_from_attestation(isolation):
     return line if isolated_worktree_attestation({"context": line}) else None
 
 
-def bounded_replacement_context(spec, attempt, path, plan):
+def bounded_replacement_context(spec, attempt, path, plan, *, prefix_length=0):
     """Build the compact recovery brief while preserving isolation attestation."""
-    max_len = COMPACTION_CONTEXT_LIMIT - 1
+    max_len = COMPACTION_CONTEXT_LIMIT - 1 - prefix_length
     context = (f"Read {attempt['checkpoint']} and job {attempt.get('worker', 'unknown')} in {path}. "
                f"Recover the original task constraints from {plan}. "
                "Reconcile prior result and trace using the recorded paths and digest. "
@@ -923,14 +1038,111 @@ def overlapping_active_writer(job, jobs):
                for other in jobs.values() if isinstance(other, dict))
 
 
+def release_extra_args(worker):
+    claim = worker.get("claim") if isinstance(worker.get("claim"), dict) else {}
+    run_id = worker.get("run_id")
+    extra = ["--run-id", str(run_id)] if run_id else []
+    gen = claim.get("generation") if claim.get("generation") is not None else worker.get("claimGen")
+    if gen is not None:
+        extra += ["--claim-gen", str(gen)]
+    if claim.get("acquiredAt"):
+        extra += ["--claim-acquired-at", claim["acquiredAt"]]
+    if claim.get("taskId"):
+        extra += ["--task-id", claim["taskId"]]
+    return extra
+
+
+def prior_release_confirmed(job, store_path, receipt):
+    if job.get("releaseReceipt") != receipt:
+        return False
+    store = coord.Store(store_path)
+    try:
+        with store.mutex():
+            if not store.state_path.is_file():
+                return False
+            claims = store.load()["claims"]
+    except (OSError, ValueError, coord.CoordError):
+        return False
+    return not any(current.get("worker") == job["worker"] for current in claims)
+
+
+def refresh_atomic_release_receipt(job, store, ticket_id=None):
+    """Read an exact durable enqueue-and-release receipt after terminal verification."""
+    claim, rid, attempt = job.get("claim"), job.get("run_id"), job.get("registrationAttemptId")
+    worker = job.get("worker")
+    if (not attempt or not isinstance(claim, dict) or not isinstance(rid, str) or not RUN_ID.fullmatch(rid)
+            or claim.get("worker") != worker or claim.get("runId") not in (None, rid)
+            or job.get("boundRunId", claim.get("runId")) != rid
+            or job.get("claimGen", claim.get("generation")) != claim.get("generation")):
+        return None
+    owner = SimpleNamespace(worker=worker, claim_gen=claim.get("generation"), claim_acquired_at=claim.get("acquiredAt"),
+                            task_id=job.get("registrationTaskId", claim.get("taskId")),
+                            registration_attempt_id=attempt, claim_preimages=claim.get("preimages"))
+    central = coord.Store(store)
+    try:
+        paths = sorted({coord.canon(path) for path in job["allowed_paths"]})
+        if not owner.task_id or coord._bind_denial(claim, owner, paths) or not central.lock_path.is_file():
+            return None
+        completion = {"claimGeneration": owner.claim_gen, "claimAcquiredAt": owner.claim_acquired_at,
+                      "taskId": owner.task_id, "registrationAttemptId": attempt, "runId": rid, "claimPaths": paths}
+        expected = {"worker": worker, "run_id": rid, "claimGen": owner.claim_gen, "acquiredAt": owner.claim_acquired_at,
+                    "taskId": owner.task_id, "registrationAttemptId": attempt, "paths": paths}
+        with central.mutex(read_only=True):
+            doc = central.load()
+            if any(c.get("worker") == worker for c in doc["claims"]):
+                return None
+            queue = doc["verifyQueue"]
+            matches = [t for t in queue if t.get("worker") == worker and t.get("completion") == completion
+                       and t.get("state") in ("pending", "verified")]
+            if len(matches) != 1:
+                return None
+            ticket = matches[0]
+            found, receipt = ticket.get("id"), ticket.get("releaseReceipt")
+            if (not isinstance(found, str) or not coord.ID_RE.fullmatch(found)
+                    or (ticket_id is not None and found != ticket_id)
+                    or sum(t.get("id") == found for t in queue) != 1
+                    or type(ticket["completion"].get("claimGeneration")) is not int
+                    or receipt != expected or type(receipt.get("claimGen")) is not int):
+                return None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, coord.CoordError):
+        return None
+    return {"verifyTicketId": found, "verifyEnqueueStatus": "enqueued", "released": True, "releaseReceipt": expected}
+
+
 def release_terminal_write_lease(job, state, fleet):
     """Release only the terminal writer's fenced lease; never enqueue runtime proof here."""
+    claim = job.get("claim")
+    if (job.get("bindHold") or job.get("boundRunId") != job.get("run_id")
+            or not original_claim_matches(job, claim)):
+        return False
+    paths = sorted(claim["paths"])
+    attempt = job["registrationAttemptId"]
+    receipt = {"worker": job["worker"], "run_id": job.get("run_id"), "claimGen": claim["generation"],
+               "acquiredAt": claim["acquiredAt"], "taskId": claim["taskId"],
+               "registrationAttemptId": attempt, "paths": paths}
     if job.get("released") is True:
-        return True
-    args = fleet.coord_argv("release-edit", state["store"], job["worker"],
-                            extra=fleet._release_extra_args(job))
-    job["released"] = fleet.run_process(args, timeout=CALL_SEC).get("status") == "released"
-    return job["released"]
+        return prior_release_confirmed(job, state["store"], receipt)
+    extra = [*fleet._release_extra_args(job), "--registration-attempt-id", attempt]
+    args = fleet.coord_argv("release-edit", state["store"], job["worker"], paths, extra)
+    reply = timed_call(state, "centralReleaseRoundTrip", fleet.run_process, args, timeout=CALL_SEC)
+    released = reply.get("released")
+    exact_scope = isinstance(released, list) and all(isinstance(p, str) for p in released) and sorted(released) == paths
+    if (reply.get("status") == "released" and reply.get("worker") == job["worker"]
+            and reply.get("remaining") == [] and exact_scope):
+        job.update(released=True, releaseReceipt=receipt)
+    elif released == [] or reply.get("reason") == "claim-not-found-or-expired":
+        job["released"] = prior_release_confirmed(job, state["store"], receipt)
+    return job.get("released") is True
+
+
+def clean_rejected_registration(job, state, fleet):
+    reason = job["registrationRejection"]
+    job.update(stage="REGISTRATION_HOLD", blockerReason=reason)
+    if job.get("claim") and not release_terminal_write_lease(job, state, fleet):
+        return
+    job.pop("registrationRejection", None)
+    if reason == "campaign_registration_unavailable":
+        job["stage"] = "READY"
 
 
 def _governor_and_ledger(state):
@@ -957,7 +1169,16 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
     from vibe_chat_autorefresh import packaged_path, scoped_postimages
 
     # A saved native PASS must not unblock dependants before final receipt review.
+    bound_now = set()
     for name, job in jobs.items():
+        if job["stage"] not in FINISHED and needs_edit_binding(job):
+            job.update(stage="ACTIVE", bindHold=True, accepted=False)
+            if not observe_only and time.monotonic() + CALL_SEC < deadline:
+                if reconcile_edit_binding(job, state):
+                    bound_now.add(name)
+                    save(path, state)
+            if job["bindHold"]:
+                continue
         spec = specs.get(name, {})
         if coverage.expanded(spec) and not coverage.expanded(job):
             for field in ("acceptance", "fullAcceptance", "full_acceptance", "omittedAcceptance",
@@ -981,19 +1202,45 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
               and j.get("executor") != "sol62_fallback"}
     if not active:
         return {}
-    status_reply = fleet.run_devin_sub(["status", *run_id_args(active)], fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
+    status_reply = timed_call(state, "nativeStatusCall", fleet.run_devin_sub,
+                              ["status", *run_id_args(active)], fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
     rows = exact_rows(status_reply.get("runs"), active)
-    terminal_ids = [rid for rid, row in rows.items() if row.get("terminal") is True and row.get("returned") is True]
+    atomic_candidates = {}
+    for rid, row in rows.items():
+        name = active[rid]
+        job = jobs[name]
+        record_native_status(job, row)
+        if (row.get("terminal") is not True or job["access"] != "edit" or job.get("released") or name in bound_now):
+            continue
+        if not job.get("bindHold") and timed_call(state, "centralBindingRead", confirm_edit_binding, job, state):
+            continue
+        job.update(stage="ACTIVE", accepted=False)
+        if (job.get("registrationAttemptId") and row.get("accepted") is True and row.get("returned") is True
+                and any(packaged_path(p) for p in job["allowed_paths"])):
+            detail = timed_call(state, "centralReleaseRead", refresh_atomic_release_receipt, job, state["store"],
+                                job.get("verifyTicketId"))
+            if detail:
+                atomic_candidates[rid] = detail["verifyTicketId"]
+    terminal_ids = [rid for rid, row in rows.items() if row.get("terminal") is True and row.get("returned") is True
+                    and (rid in atomic_candidates or not jobs[active[rid]].get("bindHold")) and (
+                        observe_only or jobs[active[rid]]["access"] != "edit" or jobs[active[rid]].get("released")
+                        or time.monotonic() + CALL_SEC < deadline)]
     receipts = {}
     if terminal_ids:
         argv = ["result", "--max-chars", "0", *run_id_args(terminal_ids)]
-        reply = fleet.run_devin_sub(argv, fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
+        reply = timed_call(state, "nativeResultCall", fleet.run_devin_sub, argv, fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
         receipts = exact_rows(reply.get("results"), terminal_ids)
     cb, _ = _governor_and_ledger(state) if _circuit_active(state) else (None, None)
     classify_on = _resilience_active(state)
     for rid, name in active.items():
         job = jobs[name]
         row = rows.get(rid, {})
+        recovered_ticket = atomic_candidates.get(rid)
+        if recovered_ticket:
+            job = deepcopy(job)
+        elif job.get("bindHold"):
+            job.update(state=row.get("state") or "UNKNOWN", started=job["started"] or row.get("started") is True)
+            continue
         if coverage.expanded(job) or job.get("acceptanceCoverage"):
             job["accepted"] = False
             job.pop("pendingAcceptanceReview", None)
@@ -1044,9 +1291,6 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
         if row.get("terminal") is not True:
             job["stage"] = "ACTIVE" if job["state"] in ACTIVE else "UNOBSERVED"
             continue
-        if job["access"] == "edit" and job.get("registrationReceiptRecovered") and not job.get("claimGen"):
-            job.update(stage="RELEASE_HOLD", blockerReason="claim_generation_unconfirmed")
-            continue
         job["stage"] = "REVIEW" if row.get("returned") is True else "NO_RESULT"
         receipt = receipts.get(rid, {})
         expected = specs[name]["acceptance"]
@@ -1069,6 +1313,8 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
                 job.update(accepted=False, acceptanceStatus="UNVERIFIED", blockerReason="unregistered_acceptance")
                 continue
         outcome = receipt_outcome(row, receipt, expected)
+        if recovered_ticket and outcome != "PASS":
+            continue
         if outcome is None and receipt_checklist_mismatch(receipt, specs[name]["acceptance"]):
             job.update(blockerReason="acceptance-checklist-mismatch", failureClass="ACCEPTANCE_CHECKLIST_MISMATCH")
             continue
@@ -1096,6 +1342,16 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
                 job["stage"] = "RUNTIME_REVIEW"
                 continue
             needs_runtime_ticket = runtime and "verifyEnqueueStatus" not in job
+            if recovered_ticket:
+                detail = timed_call(state, "centralReleaseRead", refresh_atomic_release_receipt,
+                                    job, state["store"], recovered_ticket)
+                if not detail:
+                    continue
+                job.update(detail, bindHold=False)
+                jobs[name] = job
+            elif job.get("released") is True and not release_terminal_write_lease(job, state, fleet):
+                job.update(stage="RELEASE_PENDING", blockerReason="claim_release_receipt_unconfirmed")
+                continue
             if not (observe_only and needs_runtime_ticket) and time.monotonic() + 2 * CALL_SEC <= deadline:
                 release_edit(path, job, receipt, state, fleet, runtime)
             if job.get("released") is not True:
@@ -1148,6 +1404,7 @@ def prepare_replacement(path, job, row, receipt, recovery, root, *, spec=None, j
             return False
         if not release_terminal_write_lease(job, state, fleet):
             return False
+        save(path, state)
     # Store the prior receipt before submitting its replacement. After a crash the
     # existing registration reader resolves the replacement spec's stable hash.
     prior = {"run_id": job["run_id"], "stage": job["stage"],
@@ -1172,7 +1429,9 @@ def effective_specs(specs, jobs, path, plan):
         attempt = jobs[name].get("priorAttempt")
         if attempt:
             goal = f"[replaces={attempt['run_id']}; checkpoint revision={attempt['revision']}] {spec['goal']}"
-            context = bounded_replacement_context(spec, {**attempt, "worker": name}, path, plan)
+            prefix_length = len(REGISTRATION_CONTEXT_PREFIX) + 33 if spec["access"] == "edit" else 0
+            context = bounded_replacement_context(spec, {**attempt, "worker": name}, path, plan,
+                                                  prefix_length=prefix_length)
             spec = {**spec, "goal": goal, "context": context}
         result.append((name, spec))
     return result
@@ -1269,17 +1528,20 @@ def recheck_review_receipts(jobs, fleet, pending_review=None):
 
 
 def release_edit(path, job, receipt, state, fleet, runtime):
-    if job["released"]:
+    if job["released"] or needs_edit_binding(job):
         return
     store = state["store"]
-    if runtime and "verifyEnqueueStatus" not in job:
-        detail = enqueue_runtime(job, receipt["result_json"], store, fleet)
+    status = job.get("verifyEnqueueStatus")
+    if runtime and (status is None or (status == "enqueued" and job.get("registrationAttemptId"))):
+        detail = timed_call(state, "verifyEnqueueRoundTrip", enqueue_runtime, job, receipt["result_json"], store, fleet)
         if detail is None:
             return
         job.update(detail)
         save(path, state)
-    args = fleet.coord_argv("release-edit", store, job["worker"], extra=fleet._release_extra_args(job))
-    job["released"] = fleet.run_process(args, timeout=CALL_SEC).get("status") == "released"
+        if job.get("released") is True:
+            return
+    if release_terminal_write_lease(job, state, fleet):
+        save(path, state)
 
 
 def enqueue_runtime(job, result, store, fleet):
@@ -1291,11 +1553,17 @@ def enqueue_runtime(job, result, store, fleet):
     runtime, extra = request
     if not runtime:
         return {"verifyEnqueueStatus": "no_runtime_changes"}
+    atomic = bool(job.get("registrationAttemptId"))
     args = fleet.coord_argv("enqueue-verify", store, job["worker"], runtime, extra)
     reply = fleet.run_process(args, timeout=CALL_SEC)
     if reply.get("status") == "ignored":
         return {"verifyEnqueueStatus": "ignored"}
     ticket = reply.get("ticket")
+    if atomic:
+        ticket_id = ticket.get("id") if isinstance(ticket, dict) else None
+        if reply.get("status") == "enqueued" and not ticket_id:
+            return None
+        return refresh_atomic_release_receipt(job, store, ticket_id)
     if reply.get("status") == "enqueued" and isinstance(ticket, dict) and ticket.get("id"):
         return {"verifyEnqueueStatus": "enqueued", "verifyTicketId": ticket["id"]}
     return None
@@ -1326,7 +1594,7 @@ def _deps_satisfied(job, deps, jobs, *, finding=None):
 
 
 def ready(job, dependencies, jobs, *, finding=None):
-    if job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}:
+    if job.get("run_id") or job.get("bindHold") or job["stage"] not in {"READY", "AWAITING_FINDING", "DEPENDENCY_HOLD"}:
         return False
     return (_deps_satisfied(job, dependencies, jobs, finding=finding)
             and job["stage"] == "READY" and finding_allows(job, finding, jobs))
@@ -1409,7 +1677,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
     known_ids = used_run_ids(jobs)
     args = SimpleNamespace(dry_run=False, force=False, store=state["store"],
                            ttl_sec=fleet.DEFAULT_TTL_SEC, devin_sub=fleet.offload.DEVIN_SUB,
-                           operation_timeout=CALL_SEC)
+                           operation_timeout=CALL_SEC,
+                           observe_call=lambda key, call, *a, **kw: timed_call(state, key, call, *a, **kw))
     yielded = False
     ordered_specs = specs
     if state.get("devinRecoveryState", {}).get("recovered"):
@@ -1457,6 +1726,10 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                     job.update(stage="REGISTRATION_HOLD", blockerReason=str(exc))
                     save(path, state)
                     continue
+        attempt_id = uuid4().hex if job["access"] == "edit" else None
+        if attempt_id:
+            # Make a late ledger lookup unique to this registration, including after a crash.
+            spec = {**spec, "context": f"{REGISTRATION_CONTEXT_PREFIX}{attempt_id}\n{spec['context']}"}
         try:
             binding = registration_binding(spec, fleet.REPO_ROOT)
         except (OSError, ValueError):
@@ -1501,22 +1774,32 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             job["continuityRegistrationRef"] = ref
         job.update(stage="SUBMITTING", registrationBinding=binding, receiptLookups=0,
                    receiptLookupVersion=RECEIPT_LOOKUP_VERSION, registrationStartedAt=coord.utc_now().isoformat())
+        call_args = args
+        if attempt_id:
+            for field in ("claim", "claimGen", "boundRunId", "releaseReceipt", "registrationReceiptRecovered"):
+                job.pop(field, None)
+            job.update(registrationAttemptId=attempt_id, registrationTaskId=job["worker"],
+                       bindHold=False, released=False)
+            call_args = SimpleNamespace(**vars(args), registration_attempt_id=attempt_id,
+                                        registration_task_id=job["registrationTaskId"],
+                                        on_edit_claim=lambda claim: record_edit_claim(path, state, job, claim))
         _ensure_gongsa_runtime_dirs(state, spec, job, fleet)
         save(path, state)
-        result = fleet._claim_and_delegate(spec, args)
+        result = timed_call(state, "claimAndDelegateRoundTrip", fleet._claim_and_delegate, spec, call_args)
         rid = result.get("run_id")
         outcome = str(result.get("reason") or "")
         if outcome == "devin_sub_invoke_failed:TimeoutExpired":
             job["registrationAttempt"] = "invoke_timeout"
         elif outcome == "devin_sub_no_json":
             job["registrationAttempt"] = "receipt_unreadable"
-        job.update({key: result[key] for key in ("claim", "claimGen", "claimStatus", "state") if key in result})
-        if isinstance(rid, str) and RUN_ID.fullmatch(rid) and rid not in known_ids:
+        job.update({key: result[key] for key in ("claimStatus", "state") if key in result})
+        registered = result.get("delegated") is not False or result.get("bindHold") is True
+        if registered and isinstance(rid, str) and RUN_ID.fullmatch(rid) and rid not in known_ids:
             known_ids.add(rid)
             job.update(run_id=rid, stage="ACTIVE")
             if job["access"] == "edit":
-                job["released"] = False
-            if handoff_id:
+                record_bound_run(job, result.get("claim"), outcome if result.get("bindHold") else None)
+            if handoff_id and not job.get("bindHold"):
                 recorded = ledger.mark_resumed(handoff_id, executor="devin", run_id=rid,
                                                registration_ref=job["continuityRegistrationRef"])
                 job["continuityReceipt"] = "RECORDED" if recorded else "RECONCILE_REQUIRED"
@@ -1534,11 +1817,10 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                 cb.record_failure(diag, worker=name)
                 save(path, state)
                 break
-        elif result.get("reason") == "campaign_registration_unavailable":
-            job.update(stage="READY", blockerReason=result["reason"])
-        elif outcome in {"work_scope_unproven", "work_binding_conflict", "campaign_ownership_conflict",
-                         "native_devin_registration_conflict", "native_devin_ticker_revision_unconfirmed"}:
-            job.update(stage="REGISTRATION_HOLD", blockerReason=result["reason"])
+        elif outcome in REGISTRATION_REJECTIONS:
+            job.update(stage="REGISTRATION_HOLD", registrationRejection=outcome)
+            save(path, state)
+            clean_rejected_registration(job, state, fleet)
         else:
             # A registration without a usable receipt may already exist.
             job["stage"] = "SUBMITTING"
@@ -1669,11 +1951,7 @@ def _record_sol_fallback_outcome(job, elig, fb_res, s62, native_row):
         "artifactDir": fb_res.get("artifactDir"), "verifyOnly": bool(fb_res.get("verifyOnly")),
         "bundleId": fb_res.get("bundleId"),
     }
-    if native_row:
-        job["nativeDevin"] = {k: native_row[k] for k in (
-            "run_id", "state", "reason", "started", "terminal", "returned", "accepted",
-            "requestedModel", "modelSeen",
-        ) if k in native_row}
+    record_native_status(job, native_row)
     if ver:
         job["sol2Verification"] = {
             "ok": bool(ver.get("ok")), "verdict": ver.get("verdict"), "effort": ver.get("effort") or "",
@@ -1705,10 +1983,10 @@ def _sol_execution_waves(units):
 
 
 def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, deadline, devin_cap, *,
-                              args=None, native_rows=None, native_admission_hold=None):
+                              args=None, native_rows=None, native_admission_hold=None, refresh_dispatcher=None):
     """Run priority+DAG-ordered SOL 6.2 fallback for held/failed jobs (or READY jobs when Devin cap==0)."""
     policy = state.get("solFallbackPolicy") or {}
-    if not policy.get("enabled"):
+    if not policy.get("enabled") or native_admission_hold == "fair_share_wait":
         return False
     import sol62_fallback_executor as s62
 
@@ -1720,7 +1998,7 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
     for name, spec in specs:
         job = jobs[name]
         deps = dependencies.get(name) or {}
-        if job["stage"] in FINISHED:
+        if job["stage"] in FINISHED or job.get("bindHold"):
             continue
         finding = spec.get("on_finding")
         if (not _deps_satisfied(job, deps, jobs, finding=finding)
@@ -1767,12 +2045,39 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
     pool_cap = max(1, min(4, s62.MAX_SOL62_TOTAL - int(policy.get("reserveVerifierSlots") or 1)))
     sol_pool = Path(state["store"]) / "sol62-active-pool.json"
 
+    def current_intent(name):
+        try:
+            current = json.loads(path.read_text(encoding="utf-8"))
+            live_job = current["jobs"][name]
+            if any(current.get(key) != state.get(key)
+                   for key in ("planSha256", "executionOwner", "campaignCommand")):
+                return None
+            if args is not None and getattr(args, "plan", None):
+                if hashlib.sha256(Path(args.plan).read_bytes()).hexdigest() != state.get("planSha256"):
+                    return None
+            return live_job if isinstance(live_job, dict) else None
+        except (KeyError, OSError, TypeError, ValueError):
+            return None
+
+    def refresh_member(name):
+        if current_intent(name) != intended_jobs[name]:
+            return None
+        previous = previous_jobs[name]
+        row = {}
+        if rid := previous.get("run_id"):
+            reply = fleet.run_devin_sub(["status", *run_id_args([rid])], fleet.offload.DEVIN_SUB, timeout=CALL_SEC)
+            row = exact_rows(reply.get("runs"), {rid}).get(rid)
+            if row is None:
+                return None
+        return previous, row, refresh_dispatcher(model_by_job.get(name)), native_admission_hold
+
     def invoke(unit, active_jobs):
         if unit["kind"] == "bundle":
             return s62.run_sol62_bundled_fallback(
                 unit, active_jobs=active_jobs, fleet_id=fleet_id, store_dir=Path(state["store"]),
                 repo_root=fleet.REPO_ROOT, exec_fn=exec_fn, verify_fn=verify_fn,
                 max_sol_workers=pool_cap, sol_pool_path=sol_pool,
+                **({"refresh_member": refresh_member} if refresh_dispatcher is not None else {}),
             )
         job, spec, elig, row = (unit[key] for key in ("job", "spec", "eligibility", "status_row"))
         if elig["decision"] == "VERIFY_ONLY_SOL2":
@@ -1786,6 +2091,7 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
             store_dir=Path(state["store"]), repo_root=fleet.REPO_ROOT, exec_fn=exec_fn,
             verify_fn=verify_fn, downstream_unblock=int(unit.get("downstreamUnblockCount") or 0),
             max_sol_workers=pool_cap, sol_pool_path=sol_pool,
+            **({"refresh_candidate": lambda: refresh_member(unit["jobId"])} if refresh_dispatcher is not None else {}),
         )
 
     def record_result(unit, result, previous):
@@ -1794,12 +2100,21 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
         for member in members:
             name, job = member["jobId"], member["job"]
             outcome = member_results.get(name) or result
+            if refresh_dispatcher is not None:
+                live_job = current_intent(name)
+                if live_job is None:
+                    raise ValueError("manifest-plan-or-owner-changed-during-fallback")
+                if live_job != intended_jobs[name]:
+                    job.clear()
+                    job.update(live_job)
+                    continue
             if outcome.get("stage") in {"PASS", "FAIL", "SOL_DELIVERY_HOLD"}:
                 _record_sol_fallback_outcome(job, member["eligibility"], outcome, s62, member["status_row"])
             else:
                 job.clear()
                 job.update(previous[name], blockerReason=outcome.get("reason"))
 
+    model_by_job = {name: spec.get("model") for name, spec in specs}
     for wave in _sol_execution_waves(exec_units):
         if time.monotonic() + CALL_SEC >= deadline:
             break
@@ -1819,6 +2134,7 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
                 previous_jobs[name] = dict(job)
                 if member["eligibility"]["decision"] != "VERIFY_ONLY_SOL2":
                     job.update(stage="ACTIVE", executor="sol62_fallback", solFallbackPid=os.getpid())
+        intended_jobs = {name: deepcopy(jobs[name]) for name in previous_jobs}
         save(path, state)
         if len(wave) == 1:
             unit = wave[0]
@@ -1838,6 +2154,30 @@ def apply_sol62_fallback_tick(path, state, jobs, specs, dependencies, fleet, dea
     return changed
 
 
+def dispatcher_capacity(specs, jobs, args, fleet, helper, *, model=None):
+    cap_fn = getattr(args, "_devin_capacity_fn", None) or getattr(fleet, "devin_capacity_fn", None)
+    ready_models = {spec["model"] for name, spec in specs
+                    if jobs[name]["stage"] == "READY" and spec.get("model") and not spec.get("modelBlocked")}
+    try:
+        if cap_fn:
+            raw = cap_fn()
+        elif model:
+            raw = helper.read_live_dispatcher_capacity(model=model)
+        elif len(ready_models) == 1:
+            raw = helper.read_live_dispatcher_capacity(model=ready_models.pop())
+        else:
+            raw = helper.read_live_dispatcher_capacity()
+    except (OSError, ValueError):
+        raw = None
+    capacity = dict(raw) if isinstance(raw, dict) else {}
+    cap = capacity.get("effectiveModelCap")
+    if type(cap) is not int or cap < 0:
+        capacity.update(effectiveModelCap=0, stateUnconfirmed=True)
+    if capacity.get("reason") == "state_unconfirmed" or capacity.get("stateUnconfirmed"):
+        capacity.update(stateUnconfirmed=True, reason=capacity.get("reason") or "state_unconfirmed")
+    return capacity
+
+
 def tick(path, args, fleet):
     namespace = "fc-" + hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:16]
     plan = Path(args.plan).resolve()
@@ -1847,11 +2187,16 @@ def tick(path, args, fleet):
     repo_root = getattr(fleet, "REPO_ROOT", REPO_ROOT)
     campaign_store = campaign_command.campaign_store_for_wave(plan_doc, plan, repo_root)
     campaign_lock = campaign_store.lock_store.mutex() if campaign_store else nullcontext()
-    with coord.Store(path.with_name(path.name + ".lock")).mutex(), campaign_lock:
+    timing = {}
+    progress_lock = coord.Store(path.with_name(path.name + ".lock")).mutex()
+    with observed_lock(progress_lock, timing, "progressLockWait"), observed_lock(campaign_lock, timing, "campaignLockWait"):
+        if plan.read_bytes() != plan_bytes:
+            raise ValueError("manifest-plan-changed-while-waiting-for-lock")
         deadline = time.monotonic() + STEP_SEC
         signature, specs, dependencies, seeds = load_plan(plan, fleet, namespace, data=plan_bytes)
         admission_limit = runtime_admission_limit(args, fleet.MAX_WORKERS)
         state = load_state(path, signature, specs, seeds, args, fleet)
+        state["tickTimingMs"] = timing
         agy_intake = getattr(args, "agy_intake", False)
         command_actor = "agy" if agy_intake else "codex"
         if campaign_store and getattr(args, "execution_owner", None) not in (None, command_actor):
@@ -1941,6 +2286,9 @@ def tick(path, args, fleet):
             job["repairs"] = [repair for repair, refs in dependencies.items() if refs.get(name) == "FAIL"]
             if job["stage"] == "CLAIM_WAIT":
                 job["stage"] = "READY"
+            if (not command_block and job.get("registrationRejection") in REGISTRATION_REJECTIONS
+                    and time.monotonic() + CALL_SEC < deadline):
+                clean_rejected_registration(job, state, fleet)
         _ledger = None
         if _resilience_active(state) or (Path(state["store"]) / "continuity-handoffs.json").is_file():
             _, _ledger = _governor_and_ledger(state)
@@ -1950,17 +2298,19 @@ def tick(path, args, fleet):
                     pid_alive_fn=getattr(args, "_pid_alive_fn", None),
                 )
         if recover_registrations(jobs, effective_specs(specs, jobs, path, plan), fleet):
+            save(path, state)
+        native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery,
+                              observe_only=bool(command_block))
+        if not command_block:
             if _ledger is not None:
                 for job in jobs.values():
                     if (job.get("registrationReceiptRecovered") and job.get("continuityRegistrationRef")
-                            and job.get("run_id") and job.get("continuityReceipt") != "RECORDED"):
+                            and job.get("run_id") and not job.get("bindHold")
+                            and job.get("continuityReceipt") != "RECORDED"):
                         recorded = _ledger.mark_resumed(
                             job["continuityHandoffId"], executor="devin", run_id=job["run_id"],
                             registration_ref=job["continuityRegistrationRef"])
                         job["continuityReceipt"] = "RECORDED" if recorded else "RECONCILE_REQUIRED"
-            save(path, state)
-        native_rows = collect(path, jobs, dict(specs), fleet, state, deadline, recovery,
-                              observe_only=bool(command_block))
         if command_block:
             save(path, state)
             return state
@@ -1981,20 +2331,14 @@ def tick(path, args, fleet):
         devin_cap = None
         if _resilience_active(state):
             import devin_fleet_supervisor_helper as sup_helper
-            cap_fn = getattr(args, "_devin_capacity_fn", None) or getattr(fleet, "devin_capacity_fn", None)
-            ready_models = {spec["model"] for name, spec in specs
-                            if jobs[name]["stage"] == "READY" and spec.get("model") and not spec.get("modelBlocked")}
-            if cap_fn:
-                devin_cap = cap_fn()
-            elif len(ready_models) == 1:
-                devin_cap = sup_helper.read_live_dispatcher_capacity(model=ready_models.pop())
-            else:
-                devin_cap = sup_helper.read_live_dispatcher_capacity()
-            cap_val = int(devin_cap.get("effectiveModelCap") or 0)
+            devin_cap = dispatcher_capacity(specs, jobs, args, fleet, sup_helper)
+            cap_val = devin_cap["effectiveModelCap"]
+            state_unconfirmed = devin_cap.get("stateUnconfirmed") is True
             state["devinRecoveryState"] = {
                 "effectiveModelCap": cap_val,
                 "reason": devin_cap.get("reason"),
-                "recovered": cap_val > 0,
+                "stateUnconfirmed": state_unconfirmed,
+                "recovered": cap_val > 0 and not state_unconfirmed,
                 "checkedAtUtc": sup_helper.utc_now_iso(),
             }
             if _circuit_active(state):
@@ -2004,7 +2348,7 @@ def tick(path, args, fleet):
                     state["circuitBreaker"] = _cb.evaluate(live_capacity=devin_cap, host_resources=host_fn())
         eff_limit = None
         native_admission_hold = None
-        if devin_cap is not None and int(devin_cap.get("effectiveModelCap") or 0) == 0:
+        if devin_cap is not None and (devin_cap["effectiveModelCap"] == 0 or devin_cap.get("stateUnconfirmed")):
             state["budgetYielded"] = False
         else:
             ws_root = str(plan_doc.get("workspaceRoot") or "").strip() if isinstance(plan_doc, dict) else ""
@@ -2074,22 +2418,27 @@ def tick(path, args, fleet):
                 eff_slots = int(host_budget.get("effectiveSlots") or 0)
                 if eff_slots <= 0:
                     state["budgetYielded"] = pending_ready > 0
-                    # A fair-share defer is not a capacity outage: keep READY work for Devin, no SOL takeover.
-                    native_admission_hold = None if host_budget["reason"] == "fair_share_wait" else host_budget["reason"]
+                    native_admission_hold = host_budget["reason"]
                 else:
                     eff_limit = eff_slots if admission_limit is None else min(admission_limit, eff_slots)
                     state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                     dependencies, fleet, deadline, handoff_ref,
                                                     admission_limit=eff_limit, fair_share_gate=fair_share_gate)
+                    fair_state = state.get("fairShare") or {}
+                    if (fair_share_gate and state["budgetYielded"] and fair_state.get("seatClaimed") is False):
+                        native_admission_hold = "fair_share_wait"
             else:
                 fair_share_gate = None
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, handoff_ref,
                                                 admission_limit=admission_limit, fair_share_gate=fair_share_gate)
+        state["nativeAdmissionHold"] = native_admission_hold
         if devin_cap is not None and (not agy_intake or campaign_doc is not None):
             advanced = apply_sol62_fallback_tick(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, devin_cap, args=args,
-                                                native_rows=native_rows, native_admission_hold=native_admission_hold)
+                                                native_rows=native_rows, native_admission_hold=native_admission_hold,
+                                                refresh_dispatcher=lambda model: dispatcher_capacity(
+                                                    specs, jobs, args, fleet, sup_helper, model=model))
             if advanced and eff_limit is not None and time.monotonic() + 2 * CALL_SEC <= deadline:
                 state["budgetYielded"] = submit(path, state, jobs, effective_specs(specs, jobs, path, plan),
                                                 dependencies, fleet, deadline, handoff_ref, admission_limit=eff_limit,
@@ -2097,7 +2446,8 @@ def tick(path, args, fleet):
         review = state.get("solReview") or {}
         pending_review = review.get("run_id") if review.get("stage") in {
             "SUBMITTING", "ACTIVE", "HOLD_REVIEW_EVIDENCE"} else None
-        gaps, review_receipts = recheck_review_receipts(jobs, fleet, pending_review) if ready_for_review(jobs) else ([], {})
+        gaps, review_receipts = (timed_call(state, "reviewReceiptCalls", recheck_review_receipts, jobs, fleet, pending_review)
+                                 if ready_for_review(jobs) else ([], {}))
         state["reviewReceiptGaps"] = gaps
         if recovery is not None and time.monotonic() + CALL_SEC < deadline:
             advance_sol_review(path, state, fleet, review_receipts)
@@ -2123,6 +2473,8 @@ def report(path, state):
             "reviewReceiptGaps": state.get("reviewReceiptGaps", []),
             "solReview": state.get("solReview"),
             "devinRecoveryState": state.get("devinRecoveryState"),
+            "nativeAdmissionHold": state.get("nativeAdmissionHold"),
+            "tickTimingMs": state.get("tickTimingMs"),
             "solFallbackPolicy": state.get("solFallbackPolicy"),
             "circuitBreaker": state.get("circuitBreaker"),
             "lastRestartReconcile": state.get("lastRestartReconcile"),
@@ -2131,7 +2483,7 @@ def report(path, state):
             "jobs": {name: {key: job[key] for key in
                       ("stage", "run_id", "state", "started", "modelSeen", "verifyTicketId", "resultSha256",
                        "context", "contextStatus", "verdict", "released", "blockerReason", "dependencyHolds", "failureClass",
-                       "nativeRateLimitReview", "nativeDevin", "executor", "solFallback", "sol2Verification")
+                       "nativeRateLimitReview", "nativeDevin", "executor", "solFallback", "sol2Verification", "bindHold")
                       if key in job} for name, job in jobs.items()}}
 
 

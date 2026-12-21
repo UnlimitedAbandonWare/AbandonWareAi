@@ -13,6 +13,7 @@ import time
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_efficiency_audit as audit  # noqa: E402
@@ -449,6 +450,54 @@ class UawSkillFrictionDiscoveryTest(unittest.TestCase):
         self.assertIsNone(roi["estTokensPerCall"])
         self.assertEqual(roi["estRepeatTokensSaveable"], 0)
 
+    def test_uaw_cap_and_token_snapshot_share_single_open(self):
+        self._install_skill("audit-linked-skill")
+        path = self.sessions / f"rollout-{date.today()}T12-00-00-tail.jsonl"
+        prefix = json.dumps(_fn_call("audit-linked-skill", "{}", "outside")).encode() + b"\r\n"
+        tail = b"".join(json.dumps(record).encode() + b"\r\n" for record in [
+            _fn_output("invalid hunk", "outside"),
+            _fn_call("exec", '{"skill_name":"audit-linked-skill"}', "inside"),
+            _fn_output("invalid hunk audit-linked-skill", "inside"),
+            _token_event(100), _token_event(160),
+            {"type": "message", "text": "lease-conflict lease conflict lease[- ]conflict"},
+        ])
+        path.write_bytes(prefix + tail + b" " * (audit.uaw.MAX_ROLLOUT_TAIL_BYTES - len(tail)))
+        with mock.patch.object(audit, "open", wraps=open, create=True) as opener:
+            report = audit.collect_single_pass(self.sessions, 3, 4, tail_kib=0)
+        opener.assert_called_once_with(path, "rb")
+        sf = report["uaw"]
+        self.assertEqual(sf["coverage"]["truncatedSessions"], 1)
+        self.assertEqual(sf["coverage"]["sessionsWithTokenSnapshot"], 1)
+        self.assertEqual(sf["coverage"]["sessionTokenTotal"], 160)
+        self.assertEqual(sf["skills"][0]["consecutiveFailures"], 1)
+        self.assertEqual(sf["skills"][0]["frictionEwma"], 0.2)
+        self.assertEqual(sf["skills"][0]["uses"], 2)
+        self.assertEqual([sf["skills"][0][key] for key in
+                          ("mentions", "linkedResults", "linkedFailures", "unpairedCalls")],
+                         [2, 1, 1, 0])
+        self.assertEqual(sf["rawSignatures"], {"applypatch_invalid_hunk": 2, "lease_conflict": 2})
+
+    def test_open_error_is_not_counted_as_a_successful_open(self):
+        path = _write_rollout(self.sessions, f"rollout-{date.today()}T12-00-00-error.jsonl", [])
+        with mock.patch.object(audit, "open", side_effect=PermissionError, create=True) as opener:
+            report = audit.collect_single_pass(self.sessions, 3, 4)
+        opener.assert_called_once_with(path, "rb")
+        self.assertEqual(report["bench"]["fileOpenAttempts"], 1)
+        self.assertEqual(report["bench"]["fileOpenErrors"], 1)
+        self.assertEqual(report["bench"]["filesOpened"], 0)
+        self.assertEqual(report["bench"]["linesScanned"], 0)
+        self.assertEqual(report["uaw"]["errors"], [path.name])
+
+    def test_read_error_keeps_open_count_and_hides_source_path(self):
+        _write_rollout(self.sessions, f"rollout-{date.today()}T12-00-00-error.jsonl", [])
+        with mock.patch.object(audit, "_window_lines", side_effect=OSError(str(self.sessions))):
+            report = audit.build_report(self.sessions, 3, 4, 10)
+        self.assertEqual(report["scanProfile"]["filesOpened"], 1)
+        self.assertEqual(report["scanProfile"]["fileReadErrors"], 1)
+        self.assertEqual(report["coverage"]["observed_files"], 0)
+        self.assertRegex(report["sessionsDir"], r"^sha256:[0-9a-f]{16}$")
+        self.assertNotIn(str(self.sessions), json.dumps(report))
+
 
 def _divergent_records():
     """네 소비자를 모두 건드리는 합성 레코드 묶음."""
@@ -605,23 +654,24 @@ class SinglePassEquivalenceTest(unittest.TestCase):
 class D09RegressionTest(unittest.TestCase):
     def test_skill_token_scan_matches_regex_boundaries(self):
         names = ["demo1-alpha", "alpha", "plus+skill"]
-        token_map, complex_re = audit._skill_scan_plan(names)
-        skill_re = audit.uaw._skill_name_re(names)
         lines = [
             b"demo1-alpha demo1-alpha",
             b"demo1-alpha-beta alpha",
             b"/demo1-alpha,plus+skill",
             "한alpha alpha_ xalpha".encode("utf-8"),
         ]
-        for line in lines:
-            with self.subTest(line=line):
-                expected = {}
-                for match in skill_re.finditer(line):
-                    key = match.group(0).decode("utf-8", "replace")
-                    expected[key] = expected.get(key, 0) + 1
-                actual = {}
-                audit._scan_skill_mentions(line, token_map, complex_re, actual)
-                self.assertEqual(actual, expected)
+        for candidates in (names, names[:-1]):
+            skill_re = audit.uaw._skill_name_re(candidates)
+            regex, token_map = audit.uaw._rollout_scan_plan(candidates)
+            for line in lines:
+                with self.subTest(line=line, candidates=candidates):
+                    expected = {}
+                    for match in skill_re.finditer(line):
+                        key = match.group(0).decode("utf-8", "replace")
+                        expected[key] = expected.get(key, 0) + 1
+                    evidence = audit.uaw._RolloutEvidence(candidates, regex, token_map)
+                    evidence.feed(line, None)
+                    self.assertEqual(evidence.finish()["mentions"], expected)
 
     def test_task_success_rate_uses_unique_paired_tasks(self):
         def task_event(kind, turn):

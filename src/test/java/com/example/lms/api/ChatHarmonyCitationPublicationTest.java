@@ -297,6 +297,31 @@ class ChatHarmonyCitationPublicationTest {
                 approved(), "Reply with [W1] only", "[W1]", List.of()));
     }
 
+    @Test
+    void citationShapingPreservesMathAndEscapedMarkersAlongsideBoundEvidence() {
+        String body = "A verified claim [W1]. Formula $x_{[W2]}$ and \\[W3].";
+        assertEquals(body, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                approved(), "Explain alpha", body, List.of(web("W1", GOOD_URL))));
+    }
+
+    @Test
+    void citationShapingPreservesPairedDisplayMathButRemovesUnboundProseMarkers() {
+        String source = "Math:\n\n$$\nx_{[W2]}\n$$\n\n\\[\ny_{\\[W3]}\n\\]\n\nUnbound [W99].";
+        String expected = "Math:\n\n$$\nx_{[W2]}\n$$\n\n\\[\ny_{\\[W3]}\n\\]\n\nUnbound.";
+        assertEquals(expected, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                unsupportedZeroEvidence(), "Explain alpha", source, List.of()));
+    }
+
+    @Test
+    void inlineMathDoesNotShieldUnboundCitationLinksOrCurrencyProse() {
+        assertEquals("Unmatched $x_{}.", shapeWithoutEvidence("Unmatched $x_{[W99]}."));
+        assertEquals("Costs $5 to $10.", shapeWithoutEvidence("Costs $5 [W99] to $10."));
+        assertEquals("Formula $x_{}$.",
+                shapeWithoutEvidence("Formula $x_{[W99](https://example.org/$x$)}$."));
+        assertEquals("Formula $x_{}$.",
+                shapeWithoutEvidence("Formula $x_{[W99](https://example.org/evidence)}$."));
+    }
+
     private static String shapeWithoutEvidence(String body) {
         return ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(approved(), "Explain alpha", body, List.of());
     }

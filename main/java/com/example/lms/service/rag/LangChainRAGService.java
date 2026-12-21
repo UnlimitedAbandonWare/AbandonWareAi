@@ -131,7 +131,7 @@ public class LangChainRAGService {
     @Value("${vector.retrieval.scopeFilter.minMatches:1}")
     private int scopeFilterMinMatches;
 
-    // nova.retrieval.vector.* ??per-turn parallel fan-out + budget + zero-result dedup.
+    // 턴별 벡터 검색 분기를 병렬 실행하고 별도 시간 예산으로 제한한다.
     @Value("${nova.retrieval.vector.parallel.enabled:true}")
     private boolean vectorParallelEnabled;
 
@@ -693,7 +693,7 @@ public class LangChainRAGService {
         return (outcome == null) ? Collections.emptyList() : matchesOf(outcome.result());
     }
 
-    /** Legacy serial relax chain ??identical issue order/conditions to the pre-parallel code. */
+    // 직렬 검색은 원래 조건, 범위 완화, 문서 조건 완화 순으로 진행한다.
     private List<EmbeddingMatch<TextSegment>> searchVectorCandidatesSerial(
             EmbeddingSearchRequest request, EmbeddingSearchRequest relaxedScopeReq, EmbeddingSearchRequest relaxedDocReq,
             VectorCall call, VectorRetrievalObservation observation) throws TimeoutException {

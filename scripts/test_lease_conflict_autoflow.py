@@ -590,6 +590,221 @@ class LeaseConflictAutoflowTests(unittest.TestCase):
         self.assertIsNone(row["waitCommand"])
         self.assertIsNone(row["resumeWhen"])
 
+    def test_owned_lease_requires_fingerprint_and_task_identity(self):
+        lease = json.loads(self.lease_path.read_bytes())
+        path = "main/java/x/llmrouteraspect.java"
+        exact = {"leaseName": self.lease_path.parent.name, "taskId": self.owner_task,
+                 "topic": "exact-model-selection", "leaseId": lease["leaseId"],
+                 "fingerprint": hashlib.sha256(self.lease_path.read_bytes()).hexdigest()}
+        cases = [
+            ("exact", exact, True),
+            ("same ID different fingerprint", dict(exact, fingerprint="0" * 64), False),
+            ("same topic without ID or fingerprint", dict(exact, leaseId=None, fingerprint=None), False),
+            ("same topic wrong task", dict(exact, taskId=self.my_task, leaseId=None), False),
+        ]
+        for scenario, claim, own in cases:
+            with self.subTest(scenario=scenario), \
+                    patch.object(flow.scope, "task_claims", return_value=[claim]):
+                report = flow.scan_report(self.fx.root, [path], my_task=claim["taskId"])
+                self.assertEqual(report["leases"][0]["ownLease"], own)
+                self.assertEqual(report["blockedTargets"], [] if own else [path])
+        self.lease_path.write_text(json.dumps(dict(lease, taskIdHash="broken")), encoding="utf-8")
+        with patch.object(flow.scope, "task_claims", return_value=[dict(
+                exact, fingerprint=hashlib.sha256(self.lease_path.read_bytes()).hexdigest())]):
+            report = flow.scan_report(self.fx.root, [path], my_task=self.owner_task)
+        self.assertEqual(report["blockedTargets"], [path])
+        self.assertIsNone(report["leases"][0]["ownerTaskId"])
+
+    def test_513th_journal_requires_exact_direct_claim(self):
+        fx = Fixture(self)
+        owner = "zzz-confirmed-owner"
+        path = "other.txt"
+        for index in range(512):
+            task = f"bounded-{index:04}"
+            fx.journal(task)
+            fx.claim(task, task, task + ".lock", "fixture-owner", "0" * 64)
+        fx.journal(owner)
+        live, fingerprint = fx.lease("distinct-topic", [path], owner)
+        fx.claim(owner, "distinct-topic", live.parent.name, "fixture-owner", fingerprint)
+        claim_path = fx.root / BASE / owner / "scope-claim-distinct-topic.json"
+        claim = json.loads(claim_path.read_bytes())
+        claim["leaseId"] = json.loads(live.read_bytes())["leaseId"]
+        claim_path.write_text(json.dumps(claim), encoding="utf-8")
+        _, journals, _ = flow.owner_index(fx.root)
+        self.assertNotIn(owner, journals)
+        anonymous = flow.scan_report(fx.root, [path])
+        self.assertEqual(anonymous["blockedTargets"], [path])
+        self.assertIsNone(anonymous["leases"][0]["ownerTaskId"])
+        self.assertEqual(anonymous["leases"][0]["ownerTaskIdBasis"], "unresolved-bounded-index")
+        directed = flow.scan_report(fx.root, [path], my_task=owner)
+        self.assertEqual(directed["leases"][0]["ownerTaskId"], owner)
+        self.assertEqual(directed["leases"][0]["ownerJournalStatus"], "in_progress")
+        self.assertTrue(directed["leases"][0]["ownLease"])
+        claim_path.unlink()
+        unresolved = flow.scan_report(fx.root, [path], my_task=owner)
+        self.assertEqual(unresolved["blockedTargets"], [path])
+        self.assertIsNone(unresolved["leases"][0]["ownerTaskId"])
+
+
+    def test_owner_requires_current_lease_identity(self):
+        path = "main/java/x/llmrouteraspect.java"
+        active_id = json.loads(self.lease_path.read_bytes())["leaseId"]
+        common = {"topic": "exact-model-selection", "leaseName": self.lease_path.parent.name}
+        old = dict(common, taskId=self.my_task, leaseId="e" * 32, released=True)
+        current = dict(common, taskId=self.owner_task, leaseId=active_id)
+        for candidates in ([old, current], [current, old]):
+            with self.subTest(old_first=candidates[0] is old), \
+                    patch.object(flow, "owner_index", return_value=(candidates, {}, {})), \
+                    patch.object(flow.scope, "task_claims", return_value=[old]):
+                report = flow.scan_report(self.fx.root, [path], my_task=self.my_task)
+                self.assertEqual(report["blockedTargets"], [path])
+                self.assertEqual(report["overlappingLeases"][0]["ownerTaskId"], self.owner_task)
+
+    def test_release_request_retargets_new_lease_without_overwriting_prior(self):
+        args = ("request-release", "--task", self.owner_task,
+                "--files", "main/java/x/llmrouteraspect.java")
+        lease = json.loads(self.lease_path.read_bytes())
+        old_id = lease["leaseId"]
+        first = last_json(run_tool(self.fx.root, *args))
+        second = last_json(run_tool(self.fx.root, *args))
+        lease["leaseId"] = "d" * 32
+        self.lease_path.write_text(json.dumps(lease), encoding="utf-8")
+        third = last_json(run_tool(self.fx.root, *args))
+        self.assertEqual([first["written"], second["written"], third["written"]],
+                         [True, False, True])
+        doc = (self.fx.root / third["path"]).read_text(encoding="utf-8")
+        self.assertIn("d" * 32, doc)
+        self.assertIn("--topic exact-model-selection --lease-id " + "d" * 32, doc)
+        self.assertIn(old_id, doc)
+
+    def legacy_release_section(self, path, lease):
+        text = flow.release_doc_text(self.owner_task, [path], self.my_task,
+                                     "a" * 16, [lease])
+        scoped = (f"--topic {lease['topic']} --lease-id {lease['leaseId']}")
+        return text.replace("확인된 소유 세션에서 ", "").replace(
+            f" {scoped}`", "` 또는 `legacy PowerShell hint`")
+
+    def test_legacy_release_section_upgrades_in_place_without_emitting(self):
+        path = "main/java/x/llmrouteraspect.java"
+        lease = flow.scan_report(self.fx.root, [path])["overlappingLeases"][0]
+        other = dict(lease, leaseId="b" * 32)
+        doc = self.fx.root / BASE / self.owner_task / flow.RELEASE_DOC
+        unrelated = flow.release_doc_text(self.owner_task, ["other.txt"], self.my_task,
+                                          "c" * 16, [other]).partition("\n\n")[2]
+        old_text = self.legacy_release_section(path, lease)
+        doc.write_text(old_text.rstrip() + "\n\n---\n\n" + unrelated, encoding="utf-8")
+        with patch.object(flow, "bus_event_ref") as bus:
+            first = flow.request_release(self.fx.root, self.owner_task, [path], leases=[lease])
+            upgraded = doc.read_text(encoding="utf-8")
+            second = flow.request_release(self.fx.root, self.owner_task, [path], leases=[lease])
+        sections = upgraded.split("\n\n---\n\n")
+        self.assertEqual(len(sections), 2)
+        first_section, second_section = sections
+        self.assertEqual(second_section.rstrip(), unrelated.rstrip())
+        self.assertNotIn(f"done --task {self.owner_task}`", first_section)
+        self.assertIn(f"--topic {lease['topic']} --lease-id {lease['leaseId']}`",
+                      first_section)
+        self.assertIn(f"requestedBy: `{self.my_task}`", first_section)
+        self.assertIn(f"fingerprint: `{'a' * 16}`", first_section)
+        self.assertEqual(doc.read_text(encoding="utf-8"), upgraded)
+        self.assertTrue(first["alreadyPresent"])
+        self.assertTrue(second["alreadyPresent"])
+        self.assertFalse(first["written"])
+        bus.assert_not_called()
+
+    def test_legacy_release_dedup_cannot_combine_different_sections(self):
+        path = "main/java/x/llmrouteraspect.java"
+        lease = flow.scan_report(self.fx.root, [path])["overlappingLeases"][0]
+        other = dict(lease, leaseId="b" * 32)
+        doc = self.fx.root / BASE / self.owner_task / flow.RELEASE_DOC
+        old_sections = (self.legacy_release_section("other.txt", lease).rstrip()
+                        + "\n\n---\n\n"
+                        + self.legacy_release_section(path, other).partition("\n\n")[2])
+        doc.write_text(old_sections, encoding="utf-8")
+        with patch.object(flow, "bus_event_ref", return_value="event-1") as bus:
+            result = flow.request_release(self.fx.root, self.owner_task, [path], leases=[lease])
+        sections = doc.read_text(encoding="utf-8").split("\n\n---\n\n")
+        self.assertEqual(len(sections), 3)
+        self.assertEqual("\n\n---\n\n".join(sections[:2]).rstrip(), old_sections.rstrip())
+        self.assertIn(f"--topic {lease['topic']} --lease-id {lease['leaseId']}`", sections[2])
+        self.assertTrue(result["written"])
+        self.assertFalse(result["alreadyPresent"])
+        bus.assert_called_once()
+
+    def test_request_release_rejects_ambiguous_topic_owner(self):
+        path = "main/java/x/llmrouteraspect.java"
+        lease = flow.scan_report(self.fx.root, [path])["overlappingLeases"][0]
+        other = dict(lease, leaseId="b" * 32, ownerTaskId=self.my_task)
+        args = flow.build_parser().parse_args(
+            ["request-release", "--task", lease["topic"], "--files", path])
+        with patch.object(flow, "scan_report",
+                          return_value={"overlappingLeases": [lease, other]}), \
+                patch.object(flow, "request_release") as request:
+            with self.assertRaisesRegex(flow.AutoflowError, "matching-owner-lease-not-observed"):
+                flow.cmd_request_release(self.fx.root, args)
+        request.assert_not_called()
+
+    def test_release_request_does_not_expand_to_another_owner(self):
+        proc = run_tool(self.fx.root, "request-release", "--task", self.my_task,
+                        "--files", "main/java/x/llmrouteraspect.java")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((self.fx.root / BASE / self.my_task / flow.RELEASE_DOC).exists())
+
+    def test_ensure_requests_replacement_once_with_monotonic_budget(self):
+        path = "main/java/x/llmrouteraspect.java"
+        old_report = flow.scan_report(self.fx.root, [path])
+        old = old_report["overlappingLeases"][0]
+        new = dict(old, leaseId="e" * 32, ownerTaskId=self.my_task)
+        new_report = dict(old_report, overlappingLeases=[new])
+        args = flow.build_parser().parse_args(
+            ["ensure", "--targets", path, "--wait-seconds", "3", "--poll-seconds", "1"])
+        counter = iter((10, 10, 11, 12, 13, 13))
+        with patch.object(flow, "scan_report", side_effect=[old_report, old_report,
+                                                          new_report, new_report]), \
+                patch.object(flow.time, "monotonic", side_effect=lambda: next(counter)), \
+                patch.object(flow.time, "sleep") as sleep, \
+                patch.object(flow, "request_release", return_value={"written": True}) as request, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(flow.cmd_ensure(self.fx.root, args), 7)
+        self.assertEqual([c.kwargs["leases"][0]["leaseId"] for c in request.call_args_list],
+                         [old["leaseId"], new["leaseId"]])
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(json.loads(output.getvalue())["waitedSeconds"], 3)
+
+    def test_release_request_two_concurrent_generations_survive(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        path = "main/java/x/llmrouteraspect.java"
+        lease = flow.scan_report(self.fx.root, [path])["overlappingLeases"][0]
+        next_lease = dict(lease, leaseId="f" * 32)
+        with patch.object(flow, "bus_event_ref", return_value=None), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(flow.request_release, self.fx.root, self.owner_task,
+                                [path], leases=[row]) for row in (lease, next_lease)]
+            results = [job.result(timeout=5) for job in jobs]
+        self.assertTrue(all(result["written"] for result in results))
+        requests = (self.fx.root / results[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn(lease["leaseId"], requests)
+        self.assertIn(next_lease["leaseId"], requests)
+
+    def test_unresolved_fallback_observation_is_not_receipt(self):
+        path = "main/java/x/llmrouteraspect.java"
+        known = flow.scan_report(self.fx.root, [path])["overlappingLeases"][0]
+        with patch.object(flow, "bus_event_ref", return_value="evt") as bus:
+            pending = flow.request_release(self.fx.root, "topic:exact-model-selection",
+                                           [path], leases=[known])
+            bus.assert_not_called()
+            ready = flow.request_release(self.fx.root, self.owner_task, [path], leases=[known])
+            repeat = flow.request_release(self.fx.root, self.owner_task, [path], leases=[known])
+            self.assertEqual(bus.call_count, 1)
+        self.assertTrue(pending["written"])
+        self.assertEqual(pending["requestLocation"], "fallback")
+        self.assertFalse(pending["receiptObserved"])
+        self.assertTrue(ready["written"])
+        self.assertFalse(ready["receiptObserved"])
+        self.assertFalse(ready["releaseObserved"])
+        self.assertFalse(repeat["written"])
+
     def test_request_release_idempotent(self):
         args = ("request-release", "--task", self.owner_task,
                 "--files", "main/java/x/llmrouteraspect.java")

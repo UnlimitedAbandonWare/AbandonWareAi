@@ -269,6 +269,109 @@ class FleetAutoRouteIntegrationTests(unittest.TestCase):
 
 
 class PositiveToolReuseTests(unittest.TestCase):
+    def test_handler_failure_counts_only_the_invoked_tool_and_client(self):
+        import awx_mcp_toolbox as toolbox
+        from tool_usage_history import summarize_tool_usage
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "audit.jsonl"
+            payload = dict(audit_log=str(path), client="codex", capability="read_audit", body="never-log")
+            with mock.patch.object(toolbox, "schema", side_effect=ValueError("private-error")), \
+                    mock.patch.object(toolbox, "load_payload", return_value=payload), redirect_stdout(io.StringIO()):
+                for tool in ("unknown_tool", "schema"):
+                    with mock.patch.object(sys, "argv", ["toolbox", tool]):
+                        self.assertEqual(toolbox.main(), 1)
+            self.assertTrue(path.is_file())
+            raw = path.read_text(encoding="utf8")
+            self.assertNotIn("never-log", raw)
+            self.assertNotIn("private-error", raw)
+            row, = summarize_tool_usage(json.loads(line) for line in raw.splitlines())
+            self.assertEqual((row["client"], row["id"], row["calls"], row["successRate"]),
+                             ("codex", "schema", 1, 0))
+
+    def test_optional_logs_share_one_invocation_and_missing_outcome_stays_unknown(self):
+        import awx_mcp_toolbox as toolbox
+        import time
+        from tool_usage_history import summarize_tool_usage
+        with tempfile.TemporaryDirectory() as td:
+            logs = [Path(td) / name for name in ("audit.jsonl", "verify.jsonl")]
+            payload = dict(audit_log=str(logs[0]), verify_log=str(logs[1]), capability="build")
+            for result in ({}, {"ok": False}):
+                toolbox.finalize("build.error.mine", payload, result, time.monotonic())
+            events = [json.loads(line) for path in logs for line in path.read_text(encoding="utf8").splitlines()]
+            self.assertEqual(len(events), 4)
+            row, = summarize_tool_usage(events)
+            self.assertEqual((row["calls"], row["known"], row["successes"]), (2, 1, 0))
+
+    def test_empty_eligible_set_cannot_be_repopulated_by_usage(self):
+        task = {"capability": "search_local", "access": "read-only"}
+        usage = [dict(id="rg", capability="search_local", successes=9, known=9, calls=9)]
+        class Restricted:
+            _SPECS = [{"id": "rg", "capabilities": ["search_local"], "allowed_scope": "localhost"}]
+
+            @staticmethod
+            def resolve(capability, scope):
+                return []
+
+        route = router.resolve_tool_route(task, registry=Restricted, history={"toolUsage": usage})
+        self.assertIsNone(route["primary"])
+
+    def test_usage_is_scoped_to_actual_calls_and_exact_server(self):
+        from tool_usage_history import summarize_tool_usage
+        base = dict(client="codex", server="awx_mcp_toolbox", capability="build",
+                    requestId="task", callId="call", event="call")
+        events = [dict(base, toolName=name) for name in ("build.error.mine", "build.error_miner", "build_error_miner")]
+        events += [dict(base, toolName="build_error_mine", event="result", ok=True, elapsedMs=15),
+                   dict(base, toolName="build_error_mine", event="adopted", accepted=True),
+                   dict(base, toolName="build_error_mine", event="mention"),
+                   dict(base, toolName="build_error_mine", event="recommendation"),
+                   dict(base, toolName="build_error_mine", event="call", attempt=2, ok=False),
+                   dict(base, toolName="build_error_mine", event="call", attempt=3),
+                   dict(base, toolName="build_error_mine", server="other"),
+                   dict(base, toolName="rg", callId=None), dict(base, toolName="rg", callId=None),
+                   dict(base, toolName="python", event="mention")]
+        rows = summarize_tool_usage(events)
+        by_key = {(r["server"], r["id"]): r for r in rows}
+        r = by_key["awx_mcp_toolbox", "build_error_mine"]
+        self.assertEqual((r["calls"], r["retries"], r["successes"], r["known"], r["adopted"]), (3, 2, 1, 2, 1))
+        self.assertEqual((r["mentions"], r["recommendations"], r["p95Ms"]), (1, 1, 15))
+        self.assertEqual(by_key["awx_mcp_toolbox", "rg"]["calls"], 2)
+        self.assertEqual(by_key["awx_mcp_toolbox", "python"]["calls"], 0)
+        self.assertIsNone(by_key["other", "build_error_mine"]["successRate"])
+        self.assertEqual(r["next"], {"rg": 1})
+        self.assertNotIn("callId", json.dumps(rows))
+
+    def test_usage_is_a_tie_breaker_only_for_available_eligible_tools(self):
+        tools = [self.candidate(id="a"), self.candidate(id="b")]
+        task = {"capability": "search_local", "access": "read-only"}
+        events = [dict(toolName="b", capability="search_local", event="call", ok=True, callId=str(i))
+                  for i in range(4)]
+        def pick(rows, **fields):
+            return router.resolve_tool_route(task, registry=lambda *a, **k: [tools[0], dict(tools[1], **fields)],
+                                             history={"toolEvents": rows})["primary"]["id"]
+        self.assertEqual(pick(events), "b")
+        self.assertEqual(pick(events[:1]), "a")
+        self.assertEqual(pick([dict(e, capability="other") for e in events]), "a")
+        self.assertEqual(pick([dict(e, ok=False) for e in events]), "a")
+        self.assertEqual(pick(events, suitability=69), "a")
+        for block in (dict(probe_status="429"), dict(probe_status="disabled"), dict(enabled=False),
+                      dict(cooldown=True), dict(configured=False), dict(allowed_scope="localhost")):
+            self.assertEqual(pick(events, suitability=100, **block), "a")
+
+    def test_toolbox_audit_is_consumable_without_payload_or_command_replay(self):
+        import awx_mcp_toolbox as toolbox
+        import time
+        from tool_usage_history import summarize_tool_usage
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "audit.jsonl"
+            payload = dict(audit_log=str(path), requestId="r", callId="run-A", capability="build", body="private-body")
+            for ok in (True, True):
+                toolbox.finalize("build.error.mine", payload, {"ok": ok}, time.monotonic())
+            raw = path.read_text(encoding="utf8")
+            self.assertNotIn("private-body", raw)
+            self.assertNotIn("run-A", raw)
+            rows = summarize_tool_usage(json.loads(line) for line in raw.splitlines())
+            self.assertEqual((rows[0]["id"], rows[0]["calls"], rows[0]["successes"]), ("build_error_mine", 1, 1))
+
     def candidate(self, **overrides):
         row = {
             "id": "playwright", "probe_status": "available", "configured": True,

@@ -67,8 +67,33 @@ def runtime_completion_request(worker, result, fleet_api):
     extra = fleet_api._release_extra_args(worker)
     if not all(flag in extra for flag in ("--run-id", "--claim-gen", "--claim-acquired-at")):
         return None
+    claim = worker.get("claim") or {}
+    attempt = worker.get("registrationAttemptId")
+    if attempt or claim.get("registrationAttemptId"):
+        try:
+            paths = sorted({canon(p) for p in worker.get("allowed_paths") or ()})
+        except (TypeError, CoordError):
+            return None
+        if (not attempt or claim.get("registrationAttemptId") != attempt or worker.get("bindHold")
+                or not claim.get("taskId") or paths != claim.get("paths") or not paths
+                or worker.get("boundRunId", claim.get("runId")) != worker["run_id"]
+                or claim.get("runId") not in (None, worker["run_id"])):
+            return None
+        extra += ["--registration-attempt-id", attempt, "--release-on-enqueue"]
+        for path in paths:
+            extra += ["--claim-path", path]
     return sorted(expected), [*extra, "--completed-edit", "--expected-postimages",
                               json.dumps(expected, separators=(",", ":"), sort_keys=True)]
+
+
+def _confirmed_request(worker, devin_sub, fleet):
+    receipt = fleet.run_devin_sub(["result", worker["run_id"]], devin_sub)
+    result = receipt.get("result_json")
+    if (receipt.get("ok") is not True or receipt.get("run_id") != worker["run_id"]
+            or receipt.get("accepted") is not True or receipt.get("acceptanceStatus") != "PASS"
+            or not isinstance(result, dict) or result.get("status") not in ("DONE", "PASS")):
+        return None, "evidence_failed"
+    return runtime_completion_request(worker, result, fleet), "completion-proof-unavailable"
 
 
 def publish_runtime_completion_detail(worker, store, devin_sub):
@@ -81,15 +106,9 @@ def publish_runtime_completion_detail(worker, store, devin_sub):
         return {"ok": False, "status": "unregistered_acceptance", "ticketId": None, "paths": []}
     if not worker.get("accepted") or not any(packaged_path(p) for p in allowed):
         return {"ok": True, "status": "not_required", "ticketId": None, "paths": []}
-    receipt = fleet.run_devin_sub(["result", worker["run_id"]], devin_sub)
-    result = receipt.get("result_json") or {}
-    if (receipt.get("ok") is not True or receipt.get("run_id") != worker["run_id"]
-            or receipt.get("accepted") is not True or receipt.get("acceptanceStatus") != "PASS"
-            or result.get("status") not in ("DONE", "PASS")):
-        return {"ok": False, "status": "evidence_failed", "ticketId": None, "paths": []}
-    request = runtime_completion_request(worker, result, fleet)
+    request, error = _confirmed_request(worker, devin_sub, fleet)
     if request is None:
-        return {"ok": False, "status": "completion-proof-unavailable", "ticketId": None, "paths": []}
+        return {"ok": False, "status": error, "ticketId": None, "paths": []}
     paths, extra = request
     if not paths:
         return {"ok": True, "status": "no_runtime_changes", "ticketId": None, "paths": []}
@@ -102,6 +121,49 @@ def publish_runtime_completion_detail(worker, store, devin_sub):
     return {"ok": ok, "status": status, "ticketId": ticket_id, "paths": paths}
 
 
+def _release_binding(worker, store, devin_sub, fleet):
+    """Legacy manifests cannot reconstruct a lost attempt. Require the original bound claim."""
+    import central_exec_coordinator as coord
+    from types import SimpleNamespace
+
+    claim, run_id = worker.get("claim"), worker.get("run_id")
+    if (worker.get("bindHold") or not isinstance(claim, dict) or not run_id
+            or claim.get("runId") != run_id or claim.get("worker") != worker["worker"]
+            or not isinstance(claim.get("preimages"), dict)
+            or not isinstance(worker.get("allowed_paths"), list)
+            or worker.get("claimGen", claim.get("generation")) != claim.get("generation")):
+        return None
+    attempt = worker.get("registrationAttemptId")
+    args = SimpleNamespace(worker=worker["worker"], claim_gen=claim.get("generation"),
+                           claim_acquired_at=claim.get("acquiredAt"), task_id=claim.get("taskId"),
+                           registration_attempt_id=attempt, claim_preimages=claim["preimages"])
+    try:
+        paths = sorted({coord.canon(p) for p in worker["allowed_paths"]})
+        if coord._bind_denial(claim, args, paths) or not (Path(store) / "state.json").is_file():
+            return None
+        binding = dict(worker=worker["worker"], run_id=run_id, claimGen=args.claim_gen, paths=paths,
+                       acquiredAt=args.claim_acquired_at, taskId=args.task_id, registrationAttemptId=attempt)
+        central = coord.Store(store)
+        with central.mutex():
+            current = [c for c in central.load()["claims"] if c.get("worker") == worker["worker"]]
+        if worker.get("released") is True:
+            return binding if not current and worker.get("releaseReceipt") == binding else None
+        if not current and attempt and worker.get("state") == "DONE" and worker.get("accepted") is True:
+            from devin_fleet_progress import refresh_atomic_release_receipt
+            request, _ = _confirmed_request(worker, devin_sub, fleet)
+            if not request or not request[0]:
+                return None
+            proof = refresh_atomic_release_receipt(worker, store, worker.get("verifyTicketId"))
+            if proof and proof.get("releaseReceipt") == binding:
+                worker.update(proof)
+                return binding
+        if (len(current) == 1 and current[0].get("runId") == run_id
+                and not coord._bind_denial(current[0], args, paths)):
+            return binding
+    except (OSError, ValueError, TypeError, coord.CoordError):
+        return None
+
+
 def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
     import devin_fleet_parallel_ext as pext
     from devin_fleet_progress import fleet_status, unregistered_acceptance
@@ -111,13 +173,15 @@ def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
         s = fleet_status(w, by_id.get(w.get("run_id"), {}))
         w["state"], w["accepted"] = s.get("state"), s.get("accepted")
         w["acceptanceStatus"] = s.get("acceptanceStatus")
-        w["terminal"] = bool(s.get("terminal"))
+        w["terminal"] = s.get("terminal") is True
         if w["access"] != "edit":
             continue
-        if not w["terminal"] or unregistered_acceptance(w):
+        binding = _release_binding(w, store, devin_sub, fleet) if w["terminal"] and not unregistered_acceptance(w) else None
+        if not binding:
+            w.update(accepted=False, acceptanceStatus="UNVERIFIED")
             still_open.append(w["worker"])
             continue
-        if w.get("released") in (True, "dry"):
+        if w.get("released") is True:
             continue
         if dry_run:
             w["released"], released = "dry", released + [w["worker"]]
@@ -127,16 +191,32 @@ def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
             w["verifyTicketId"] = detail["ticketId"]
         if detail.get("status"):
             w["verifyEnqueueStatus"] = detail["status"]
-        if not detail.get("ok"):
+        if detail.get("ok") is not True:
+            w.update(accepted=False, acceptanceStatus="UNVERIFIED")
             released.append("%s:COMPLETION_EVIDENCE_FAILED" % w["worker"])
             still_open.append(w["worker"])
             continue
-        r = fleet.run_process(fleet.coord_argv(
-            "release-edit", store, w["worker"], extra=fleet._release_extra_args(w)))
-        w["released"] = r.get("status") == "released"
+        if binding["registrationAttemptId"] and detail.get("status") == "enqueued":
+            from devin_fleet_progress import refresh_atomic_release_receipt
+            proof = refresh_atomic_release_receipt(w, store, detail.get("ticketId"))
+            if proof and proof.get("releaseReceipt") == binding:
+                w.update(proof)
+                released.append(w["worker"])
+            else:
+                w.update(accepted=False, acceptanceStatus="UNVERIFIED")
+                still_open.append(w["worker"])
+            continue
+        extra = fleet._release_extra_args(w)
+        if binding["registrationAttemptId"]:
+            extra += ["--registration-attempt-id", binding["registrationAttemptId"]]
+        r = fleet.run_process(fleet.coord_argv("release-edit", store, w["worker"], binding["paths"], extra))
+        w["released"] = (r.get("exit") == 0 and r.get("status") == "released" and r.get("worker") == w["worker"]
+                         and r.get("released") == binding["paths"] and r.get("remaining") == [])
         if w["released"]:
+            w["releaseReceipt"] = binding
             released.append(w["worker"])
         else:
+            w.update(accepted=False, acceptanceStatus="UNVERIFIED")
             released.append("%s:FAIL:%s" % (w["worker"], r.get("reason") or r.get("status") or "error"))
             still_open.append(w["worker"])
     return released, still_open

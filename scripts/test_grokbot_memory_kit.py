@@ -3,13 +3,14 @@
 """
 Unit tests for the GrokBot memory kit (DEMO1-DEVIN-GROKBOT-MEMORY-SKILLS-20261002):
   - grokbot_memory_primer.py  : 3-tier primer, <=2500 chars, masking, formats
-  - grokbot_skill_catalog.py  : recipe catalog list/match on grokbot-current pack
+  - grokbot_skill_catalog.py  : live handover recipes and manual referrals
   - grok_memory_recall.py     : keyword recall over sessions_index + briefs
   - grok_to_agy_memory_bridge : `sync --incremental` reuse/change accounting
   - Start-GrokBot-Memory.bat  : launcher wiring
 
 Run:  python -B scripts/test_grokbot_memory_kit.py   (exit 0 = all PASS)
 """
+import io
 import json
 import os
 from pathlib import Path
@@ -89,14 +90,55 @@ class PrimerTests(unittest.TestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_incomplete_scan_cannot_break_tie(self):
+        rows = [dict(name=n, title="q", triggers=[], description="", sections=[])
+                for n in ("b", "a")]
+        scores = {"a": {"p": .1, "uses": 1}, "b": {"p": .9, "uses": 9}}
+        with patch("uaw_dynamic_skill_bridge.load_fresh_cache",
+                   return_value={"skills": scores, "errors": ["scan-failed"]}), \
+                patch("uaw_dynamic_skill_bridge.rank_skills", return_value={"scores": scores}):
+            self.assertEqual(catalog.match("q", rows)[0]["name"], "a")
+
+    def test_tie_keeps_open_circuit_behind_healthy_recipe(self):
+        rows = [dict(name=n, title="q", triggers=[], description="", sections=[])
+                for n in ("a", "b")]
+        scores = {"a": {"p": .99, "circuitOpen": True, "uses": 50},
+                  "b": {"p": .01, "circuitOpen": False, "uses": 1}}
+        with patch("uaw_dynamic_skill_bridge.load_fresh_cache", return_value={"skills": scores}), \
+                patch("uaw_dynamic_skill_bridge.rank_skills", return_value={"scores": scores}):
+            self.assertEqual(catalog.match("q", rows)[0]["name"], "b")
+
+    def test_static_match_wins_and_only_valid_tie_evidence_reorders(self):
+        def recipe(name, title):
+            return dict(name=name, title=title, triggers=[], description="",
+                        sections=[{"heading": "needle"}])
+        strong, weak = recipe("a", "needle"), recipe("b", "")
+        with patch.object(catalog, "_uaw_weights", return_value={"a": .01, "b": .99}):
+            self.assertEqual(catalog.match("needle", [weak, strong]), [strong])
+            weak["title"] = "needle"
+            self.assertEqual(catalog.match("needle", [strong, weak]), [weak])
+        for bad in ({}, {"b": 1}, {"a": 0, "b": 2}, {"a": 0, "b": float("inf")},
+                    {"a": 0, "b": True}, {"a": 0, "b": "1"}):
+            with patch.object(catalog, "_uaw_weights", return_value=bad):
+                self.assertEqual(catalog.match("needle", [weak, strong]), [strong])
+
+    def test_match_without_cache_never_collects(self):
+        with patch("uaw_dynamic_skill_bridge.load_fresh_cache", return_value=None) as read, \
+                patch("uaw_dynamic_skill_bridge.rank_skills") as rank:
+            rows = [dict(name=n, title="q", triggers=[], description="", sections=[])
+                    for n in ("b", "a")]
+            self.assertEqual(catalog.match("q", rows)[0]["name"], "a")
+            read.assert_called_once()
+            rank.assert_not_called()
+
     def test_shared_description_terms_do_not_imply_brief_intent(self):
         for query in ('Grok', 'CLI', 'Grok CLI', '옛 Grok 대화에서 근거 찾기',
                       'CLI 계약 조사와 스킬 참조 점검을 병렬로'):
             with self.subTest(query=query):
                 self.assertEqual(catalog.match(query), [])
         for query, expected in (
-                ('Grok CLI 지시서 써줘', 'demo1-agent-brief-writer'),
-                ('CLI multi-agent handoff', 'demo1-multi-agent-handoff'),
+                ('Grok CLI 지시서 써줘', 'demo1-agy-directive-writer'),
+                ('CLI multi-agent handoff', 'demo1-orchestra-synergy'),
                 ('Grok report review', 'demo1-agent-report-review')):
             with self.subTest(query=query):
                 hits = catalog.match(query)
@@ -106,30 +148,79 @@ class CatalogTests(unittest.TestCase):
     def test_unique_description_keyword_still_selects_recipe(self):
         hits = catalog.match('broadcast')
         self.assertTrue(hits)
-        self.assertEqual(hits[0]['name'], 'demo1-multi-agent-handoff')
+        self.assertEqual(hits[0]['name'], 'demo1-orchestra-synergy')
+        self.assertTrue(hits[0]['manual'])
+        self.assertIn('broadcast', hits[0]['description'])
+        self.assertNotIn('broadcast', ' '.join(hits[0]['triggers']))
 
     def test_primary_skill_recipe_references_match_catalog_pack(self):
-        skill = Path(ROOT, '.agents/skills/demo1-grokbot-role/SKILL.md').read_text(encoding='utf-8')
-        read_order = skill.split('## Source of truth (read order)', 1)[1].split('## 요청 → 레시피', 1)[0]
-        base = re.search(r'2\. 요청.*?`([^`]+/)`', read_order, re.S)
-        self.assertIsNotNone(base, 'primary skill must declare its recipe base')
+        rule = Path(ROOT, 'docs/agents-rules/DEMO1-GROKBOT-ROLE.md').read_text(encoding='utf-8')
+        base = re.search(r'팩 SSOT `([^`]+/)`', rule)
+        self.assertIsNotNone(base, 'canonical rule must declare its recipe base')
         recipe_base = Path(ROOT, base.group(1)).resolve()
         self.assertEqual(recipe_base, Path(catalog.PACK_DIR).resolve())
+        self.assertTrue((recipe_base / 'HANDOVER.md').is_file())
+        verified_manual = {
+            'demo1-agy-directive-writer': '.agents/skills/demo1-agy-directive-writer/SKILL.md',
+            'demo1-orchestra-synergy': '.agents/skills/demo1-orchestra-synergy/SKILL.md',
+        }
+        observed_manual = {}
         for recipe in catalog.load_catalog():
             with self.subTest(recipe=recipe['file']):
-                self.assertTrue((recipe_base / recipe['file']).is_file())
+                self.assertFalse(recipe.get('missing'))
+                if recipe.get('manual'):
+                    observed_manual[recipe['name']] = recipe['file']
+                    path = Path(ROOT, recipe['file'])
+                else:
+                    path = recipe_base / recipe['file']
+                self.assertTrue(path.is_file())
+                self.assertEqual(Path(recipe['path']).resolve(), path.resolve())
+        self.assertEqual(observed_manual, verified_manual)
+
+    def test_retired_inventory_is_not_eligible_for_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'HANDOVER.md').write_text(
+                '| "retired recipe" | Old steps | archive.md |\n', encoding='utf-8')
+            rows = catalog.load_catalog(tmp)
+        self.assertEqual([(row['name'], row['missing']) for row in rows], [('archive', True)])
+        self.assertEqual(catalog.match('retired recipe', rows), [])
+        for legacy in ('demo1-agent-brief-writer', 'demo1-multi-agent-handoff'):
+            self.assertEqual(catalog.match(legacy), [])
+
+    def test_context_terms_are_read_from_the_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'HANDOVER.md').write_text(
+                '---\ncontext-terms: acme\n---\n', encoding='utf-8')
+            Path(tmp, 'fixture.md').write_text(
+                '---\nname: fixture\ndescription: Acme publish\n---\n# Fixture\n', encoding='utf-8')
+            rows = catalog.load_catalog(tmp)
+        self.assertEqual(catalog.match('acme', rows), [])
+        self.assertEqual(catalog.match('acme publish', rows), rows)
+
+    def test_list_without_cache_never_collects_and_marks_manual_referrals(self):
+        output = io.StringIO()
+        with patch.object(sys, 'stdout', output), \
+                patch('uaw_dynamic_skill_bridge.load_fresh_cache', return_value=None) as read, \
+                patch('uaw_dynamic_skill_bridge.rank_skills') as rank:
+            self.assertEqual(catalog.main(['list', '--json']), 0)
+        read.assert_called_once()
+        rank.assert_not_called()
+        rows = json.loads(output.getvalue())
+        self.assertEqual({row['name'] for row in rows if row.get('manual')},
+                         {'demo1-agy-directive-writer', 'demo1-orchestra-synergy'})
 
     def test_load_catalog_min_four(self):
         cat = catalog.load_catalog()
         self.assertGreaterEqual(len(cat), 4)
         names = {r["name"] for r in cat}
-        self.assertIn("demo1-agent-brief-writer", names)
+        self.assertIn("demo1-agy-directive-writer", names)
         self.assertIn("demo1-top10-the-one-probe", names)
 
     def test_match_brief_writer(self):
         hits = catalog.match("지시서 써줘")
         self.assertTrue(hits)
-        self.assertEqual(hits[0]["name"], "demo1-agent-brief-writer")
+        self.assertEqual(hits[0]["name"], "demo1-agy-directive-writer")
+        self.assertTrue(hits[0]["manual"])
 
     def test_match_top10(self):
         hits = catalog.match("Top10 biggest problems")

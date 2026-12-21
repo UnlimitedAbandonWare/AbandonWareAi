@@ -17,7 +17,7 @@ rules:
   - id: NOVA-TANH-DELTA-PROJECTION
     title: Delta projection uses Math.tanh
     severity: BLOCK
-    source: UAW.txt:354
+    source: UAW.txt:355
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -25,7 +25,7 @@ rules:
   - id: NOVA-BODE-CLAMP
     title: BodeClamp bounds the adjustment delta
     severity: BLOCK
-    source: UAW.txt:354
+    source: UAW.txt:355
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -33,7 +33,7 @@ rules:
   - id: NOVA-MAX-ADJUSTMENT-GUARD
     title: maxAdjustment guard vs original score
     severity: BLOCK
-    source: UAW.txt:354
+    source: UAW.txt:355
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -41,7 +41,7 @@ rules:
   - id: NOVA-TWPM-P-BOUNDS
     title: TWPM exponent p stays in bounded range
     severity: WARN
-    source: UAW.txt:343
+    source: UAW.txt:344
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -49,7 +49,7 @@ rules:
   - id: NOVA-CVAR-LAMBDA-CONFIG
     title: CVaR mix via configured lambdaCvar, no golden ratio
     severity: WARN
-    source: UAW.txt:344
+    source: UAW.txt:345
     applies_to: ["main/java/**/*.java", "configs/**/*.yaml"]
     detector: det_hypernova
     autofix: false
@@ -57,7 +57,7 @@ rules:
   - id: NOVA-WHITENING-FAILSOFT
     title: Whitening passes through original vector on missing stats/provider mismatch
     severity: BLOCK
-    source: UAW.txt:349
+    source: UAW.txt:350
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -65,7 +65,7 @@ rules:
   - id: NOVA-DPP-SHINGLE-DIVERSITY
     title: DppDiversityReranker uses shingle similarity greedy selection
     severity: WARN
-    source: UAW.txt:350
+    source: UAW.txt:351
     applies_to: ["main/java/**/*.java"]
     detector: det_hypernova
     autofix: false
@@ -74,7 +74,7 @@ rules:
   - id: GUARD-SAFETY-GATES-BOUNDARY
     title: CitationGate/PIISanitizer/DomainWhitelist/FinalSigmoidGate boundaries stay
     severity: BLOCK
-    source: UAW.txt:355
+    source: UAW.txt:356
     applies_to: ["main/java/**/*.java"]
     detector: det_java_guards
     autofix: false
@@ -82,7 +82,7 @@ rules:
   - id: GUARD-RERANK-FAIL-SOFT
     title: Optional reranker missing/failure keeps original documents
     severity: BLOCK
-    source: UAW.txt:370
+    source: UAW.txt:371
     applies_to: ["main/java/**/*.java"]
     detector: det_java_guards
     autofix: false
@@ -90,7 +90,7 @@ rules:
   - id: GUARD-MLA-MASKED-META
     title: MLA breadcrumb records only masked allowed event metadata
     severity: BLOCK
-    source: UAW.txt:371
+    source: UAW.txt:372
     applies_to: ["main/java/**/*.java"]
     detector: det_java_guards
     autofix: false
@@ -98,7 +98,7 @@ rules:
   - id: GUARD-CITATION-CONFIGURABLE
     title: CitationGate judgment follows configured mode
     severity: WARN
-    source: UAW.txt:407
+    source: UAW.txt:408
     applies_to: ["main/java/**/*.java"]
     detector: det_java_guards
     autofix: false
@@ -106,7 +106,7 @@ rules:
   - id: GUARD-SIGMOID-PUBLIC-POLICY
     title: FinalSigmoidGate soft/degrade/log-only per public policy
     severity: WARN
-    source: UAW.txt:410
+    source: UAW.txt:411
     applies_to: ["main/java/**/*.java"]
     detector: det_java_guards
     autofix: false
@@ -131,7 +131,7 @@ rules:
   - id: CONF-PROVIDER-GUARD-CONFIG
     title: ProviderGuardConfig validates provider settings
     severity: WARN
-    source: UAW.txt:407
+    source: UAW.txt:408
     applies_to: ["main/java/**/*.java", "main/resources/**/*.yml", "configs/**/*.yaml"]
     detector: det_config
     autofix: false
@@ -139,7 +139,7 @@ rules:
   - id: CONF-RULEBREAK-TOKEN-VALIDATE
     title: X-RuleBreak-Token validated against config token/policy
     severity: BLOCK
-    source: UAW.txt:703
+    source: UAW.txt:704
     applies_to: ["main/java/**/*.java", "main/resources/**/*.yml", "configs/**/*.yaml"]
     detector: det_config
     autofix: false
@@ -147,7 +147,7 @@ rules:
   - id: CONF-RULEBREAK-TTL
     title: RuleBreak TTL expiry issued; expired context not applied
     severity: WARN
-    source: UAW.txt:717
+    source: UAW.txt:718
     applies_to: ["main/java/**/*.java"]
     detector: det_config
     autofix: false
@@ -155,7 +155,7 @@ rules:
   - id: CONF-RULEBREAK-CONTEXT-CLEANUP
     title: RuleBreak context cleared on complete/async transition
     severity: WARN
-    source: UAW.txt:720
+    source: UAW.txt:721
     applies_to: ["main/java/**/*.java"]
     detector: det_config
     autofix: false
@@ -163,7 +163,7 @@ rules:
   - id: CONF-RULEBREAK-LIMITED-LOG
     title: RuleBreak allow/deny logged as limited metadata only
     severity: WARN
-    source: UAW.txt:717
+    source: UAW.txt:718
     applies_to: ["main/java/**/*.java"]
     detector: det_config
     autofix: false
@@ -171,7 +171,7 @@ rules:
   - id: CONF-RULEBREAK-FIXED-DEFAULT
     title: fixed mode preserves original retrieval order
     severity: WARN
-    source: UAW.txt:707
+    source: UAW.txt:708
     applies_to: ["main/java/**/*.java"]
     detector: det_config
     autofix: false

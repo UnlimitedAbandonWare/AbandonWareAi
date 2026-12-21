@@ -15,6 +15,56 @@ sys.path.insert(0, str(SCRIPT.parent))
 import dot_tool_pick as picker
 
 
+class SkillEvidenceRouteTest(unittest.TestCase):
+    def test_partial_cache_is_ignored_without_refresh(self):
+        scored = [(-1, i, {"id": n}) for i, n in enumerate(("a", "b"))]
+        with mock.patch("uaw_dynamic_skill_bridge.load_fresh_cache",
+                        return_value={"errors": ["scan-failed"]}), \
+                mock.patch("uaw_dynamic_skill_bridge.rank_skills") as rank:
+            self.assertEqual(picker._uaw_reweight(ROOT, scored, cached_only=True), (scored, None))
+            self.assertIsNone(picker._uaw_field(ROOT, ["a", "b"], cached_only=True))
+            rank.assert_not_called()
+
+    def test_korean_primary_and_browser_guard(self):
+        audit, browser = "demo1-session-friction-audit", "demo1-browser-quality"
+        mixed = "가상 브라우저로 에이전트 스킬의 성능 계량 안정성을 로그에서 확인해 줘"
+        cases = [(mixed, audit, browser), ("스킬 추천 실패 분석", audit, None),
+                 ("에이전트 계량을 확인해줘", audit, None),
+                 ("채팅 오류와 취소를 가상 브라우저에서 확인해 줘", browser, None),
+                 ("에이전트 스킬 실패 로그 분석, 브라우저 열지 마", audit, None),
+                 ("에이전트 성능 로그 분석 브라우저 열지 마", audit, None),
+                 ("스킬 랭킹은 제외하고 에이전트 로그 분석", audit, None),
+                 ("에이전트 실패 로그 분석. 채팅 오류만 분류", audit, None),
+                 ("채팅 오류와 취소 확인. 브라우저는 열지 마", None, None),
+                 ("세션 마찰 분석은 하지 않아", None, None),
+                 ("브라우저 열지 말고 에이전트 로그 분석", audit, None),
+                 ("세션 효율", audit, None), ("세션 마찰 로그 분석", audit, None),
+                 ("에이전트 로그인 장애", None, None), ("게임 스킬 성능 로그 분석", None, None),
+                 ("에이전트 로그 분석하지 마", None, None),
+                 ("에이전트 스킬 성능 로그 분석 지시서만 작성", None, None)]
+        with mock.patch("uaw_dynamic_skill_bridge.load_fresh_cache", return_value=None), \
+                mock.patch.object(picker, "_load_positive_stats", return_value={}):
+            for ask, primary, guard in cases:
+                with self.subTest(ask=ask):
+                    picked = picker.pick(ROOT, ask)
+                    fallback = picker._vibe_router_fallback(ROOT, ask, "", "test")
+                    self.assertEqual(picked["executionStatus"], "NOT_RUN")
+                    self.assertEqual(fallback["executionStatus"], "NOT_RUN")
+                    self.assertEqual(fallback["status"], "resolved")
+                    for name in ((picked.get("skill") or {}).get("name"), fallback.get("primary")):
+                        if primary:
+                            self.assertEqual(name, primary)
+                        else:
+                            self.assertNotIn(name, (audit, browser))
+                    if primary != browser:
+                        self.assertEqual(browser in picked.get("skillLoadout", []), bool(guard))
+                        self.assertEqual(fallback.get("optional") == browser, bool(guard))
+            rank = picker.pick(ROOT, "스킬 랭킹")
+            self.assertEqual((rank["intent"], rank["executionStatus"]), ("uaw-bridge", "NOT_RUN"))
+            for text in ("게임 스킬 랭킹", "스킬 랭킹은 하지 마", "스킬 랭킹 지시서만 작성"):
+                self.assertNotEqual(picker.pick(ROOT, text)["intent"], "uaw-bridge")
+
+
 class ScopedReportRouteTest(unittest.TestCase):
     def test_report_path_keeps_one_format_check(self):
         report = "data/agent-handoff/devin-fixture/report.md"
@@ -3595,6 +3645,7 @@ class E05FallbackSubstRecipeRouteTest(unittest.TestCase):
                              "jb": 0, "cb": 0}],
                "errors": [], "namesSource": "explicit"}
         names = ["alpha-route", "beta-route"]
+        obs["context"] = uaw._observation_context(skill_names=names)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agg = uaw.aggregate(obs, skill_names=names)

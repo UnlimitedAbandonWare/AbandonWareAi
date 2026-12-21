@@ -170,10 +170,10 @@ import static com.example.lms.service.rag.LangChainRAGService.META_SID;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 
-import com.example.lms.service.FactVerifierService; // 寃利??쒕퉬??二쇱엯
+import com.example.lms.service.FactVerifierService; // 답변 검증 서비스
 
 /* ---------- LangChain4j ---------- */
-import java.util.stream.Stream; // buildUnifiedContext ?ъ슜
+import java.util.stream.Stream; // 통합 문맥 구성에 사용하는 스트림
 
 // === Modularisation components (extracted from ChatService) ===
 
@@ -186,25 +186,11 @@ import java.util.Map; // [HARDENING]
 
 // (dedup) Qualifier already imported above
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.env.Environment; // ??for evidence regen
+import org.springframework.core.env.Environment; // 실행 환경 설정 조회
 
 /**
- * 以묒븰 ?덈툕 - OpenAI-Java 쨌 LangChain4j 쨌 RAG ?듯빀. (v7.2, RAG ?곗꽑 ?⑥튂 ?곸슜)
- * <p>
- * - LangChain4j 1.0.1 API ???
- * - "??RAG ?곗꽑" 4-Point ?⑥튂(?꾨＼?꾪듃 媛뺥솕 / 硫붿떆吏 ?쒖꽌 / RAG 湲몄씠 ?쒗븳 / ?붾쾭洹?濡쒓렇) 諛섏쁺
- * </p>
- *
- * <p>
- * 2024-08-06: ML 湲곕컲 蹂댁젙/蹂닿컯/?뺤젣/利앷컯 湲곕뒫???꾩엯?덉뒿?덈떎. ?덈줈???꾨뱶
- * {@code mlAlpha}, {@code mlBeta}, {@code mlGamma}, {@code mlMu},
- * {@code mlLambda} 諛?{@code mlD0} ? application.yml ?먯꽌 議곗젙????
- * ?덉뒿?덈떎. {@link MLCalibrationUtil} 瑜??ъ슜?섏뿬 LLM ?뚰듃 寃???먮뒗
- * 硫붾え由?媛뺥솕瑜??꾪븳 媛以묒튂瑜?怨꾩궛?????덉쑝硫? 蹂??덉젣?먯꽌??
- * {@link #reinforceAssistantAnswer(String, String, String)} ?댁뿉??
- * 臾몄옄??湲몄씠瑜?嫄곕━ d 濡??ъ슜?섏뿬 媛以묒튂 ?먯닔瑜?蹂댁젙?⑸땲??
- * ?ㅼ젣 ?ъ슜 ?쒖뿉???꾨찓?몄뿉 留욌뒗 d 媛믪쓣 ?낅젰??二쇱꽭??
- * </p>
+ * 채팅 요청의 검색, 근거 구성, 답변 생성과 검증을 조율한다.
+ * 최종 공개 판정 후 허용된 기록을 저장 대기열에 전달한다.
  */
 @Service
 @RequiredArgsConstructor
@@ -411,7 +397,7 @@ public class ChatWorkflow {
     @Autowired(required = false)
     private com.example.lms.service.rag.knowledge.UniversalLoreRegistry loreRegistry;
 
-    // Optional: deep web search retriever (SmartQueryPlanner 湲곕컲)
+    // 선택적으로 주입받는 심층 웹 검색기
     @Autowired(required = false)
     private AnalyzeWebSearchRetriever analyzeWebSearchRetriever;
 
@@ -520,7 +506,7 @@ public class ChatWorkflow {
                 if (onnxUsable) {
                     key = "onnxCrossEncoderReranker";
                 } else {
-                    // explicit onnx requested but not usable ??fail-soft fallback
+                    // ONNX를 사용할 수 없으면 임베딩 재정렬기 또는 무처리 재정렬기로 전환한다.
                     key = hasEmbedding ? "embeddingCrossEncoderReranker"
                             : "noopCrossEncoderReranker";
                 }
@@ -557,7 +543,7 @@ public class ChatWorkflow {
         }
     }
 
-    /* ????????????????????????????? DI ?????????????????????????????? */
+    /* 채팅 처리에 필요한 서비스 */
 
     private final ChatHistoryService chatHistoryService;
     private final EvidenceAwareGuard evidenceAwareGuard;
@@ -565,30 +551,27 @@ public class ChatWorkflow {
     private final SubjectResolver subjectResolver;
     private final UniversalDomainDetector domainDetector;
     private final DomainStrategyFactory domainStrategyFactory;
-    // The OpenAI-Java SDK has been removed. The application now exclusively uses
-    // LangChain4j's ChatModel. To retain the original field order and ensure
-    // Spring can still construct this class via constructor injection, we leave
-    // a shim field here. It is never initialised or used.
-    private final ChatModel chatModel; // 湲곕낯 LangChain4j ChatModel
+    // 생성자로 주입받는 기본 모델; 빈 입력의 응답 메타데이터에서도 참조한다.
+    private final ChatModel chatModel; // 기본 LangChain4j 채팅 모델
     private final DynamicChatModelFactory dynamicChatModelFactory;
     private final KeyResolver keyResolver;
     private final @Qualifier("openaiWebClient") WebClient openaiWebClient;
     private final MemoryReinforcementService memorySvc;
-    private final FactVerifierService verifier; // ???좉퇋 二쇱엯
+    private final FactVerifierService verifier; // 답변 검증 서비스
 
-    // - 泥댁씤 罹먯떆 ??젣
+    // 사용을 중단한 체인 캐시 선언
     // private final com.github.benmanes.caffeine.cache.LoadingCache<String,
     // ConversationalRetrievalChain> chains = /* ... */
 
     private final LangChainRAGService ragSvc;
 
-    // ?대? ?덈뒗 DI ?꾨뱶 ?꾨옒履쎌뿉 異붽?
+    // 웹 검색과 질의 전처리
     private final WebSearchProvider webSearchProvider;
-    private final QueryContextPreprocessor qcPreprocessor; // ???숈쟻 洹쒖튃 ?꾩쿂由ш린
+    private final QueryContextPreprocessor qcPreprocessor; // 질의 문맥 전처리기
 
     @Value("${selfask.enabled:true}")
     private boolean executionSelfAskEnabled = true;
-    private final SmartQueryPlanner smartQueryPlanner; // 燧낉툘 NEW DI
+    private final SmartQueryPlanner smartQueryPlanner; // 검색 질의 계획기
     // Centralised planner facade (caching + stability)
     private final RoutingPlanService routingPlanService;
     // Search policy tuning (mode-based slicing/topK/expansion)
@@ -601,8 +584,8 @@ public class ChatWorkflow {
     // Inject Spring environment for guard checks. This allows reading
     // guard.evidence_regen.enabled.
     private final Environment env;
-    // ?뵻 NEW: ?ㅼ감???꾩쟻쨌蹂닿컯쨌?⑹꽦湲?
-    // ?뵻 ?⑥씪 ?⑥뒪 ?ㅼ??ㅽ듃?덉씠?섏쓣 ?꾪빐 泥댁씤 罹먯떆???쒓굅
+    // 통합 검색기
+
 
     private final HybridRetriever hybridRetriever;
     private final WebSearchRetriever webSearchRetriever;
@@ -615,7 +598,7 @@ public class ChatWorkflow {
     private final PromptBuilder promptBuilder;
     private final ConversationFrameResolver conversationFrameResolver;
     private final ModelRouter modelRouter;
-    // ??Verbosity & Expansion
+    // 답변 분량 결정과 확장
     private final VerbosityDetector verbosityDetector;
     private final SectionSpecGenerator sectionSpecGenerator;
     private final LengthVerifierService lengthVerifier;
@@ -631,12 +614,12 @@ public class ChatWorkflow {
     private String promptContextRefinerStrategy="legacy";
     @org.springframework.beans.factory.annotation.Autowired(required=false)
     private com.example.lms.service.rag.graph.GeneralGraphSourceAuthority contextSourceAuthority;
-    // ??Memory evidence I/O
+    // 메모리 근거 조회와 기록
     private final com.example.lms.service.rag.handler.MemoryHandler memoryHandler;
     private final com.example.lms.service.rag.handler.MemoryWriteInterceptor memoryWriteInterceptor;
-    // ?좉퇋: ?숈뒿 湲곕줉 ?명꽣?됲꽣
+    // 학습 기록 요청 처리기
     private final com.example.lms.learning.gemini.LearningWriteInterceptor learningWriteInterceptor;
-    // ?좉퇋: ?댄빐 ?붿빟 諛?湲곗뼲 紐⑤뱢 ?명꽣?됲꽣
+    // 이해 결과의 요약과 기억 처리기
     private final com.example.lms.service.chat.interceptor.UnderstandAndMemorizeInterceptor understandAndMemorizeInterceptor;
     @org.springframework.beans.factory.annotation.Autowired
     private org.springframework.beans.factory.ObjectProvider<com.example.lms.service.understanding.UnderstandingCommitService> understandingCommits;
@@ -671,7 +654,7 @@ public class ChatWorkflow {
     /** In-flight cancel flags per session (best-effort) */
     private final ConcurrentHashMap<Long, AtomicBoolean> cancelFlags = new ConcurrentHashMap<>();
 
-    // [METRICS] 媛꾨떒??in-memory 移댁슫??(Micrometer ?곕룞 ?꾧퉴吏 ?꾩떆)
+    // [METRICS] 이 인스턴스의 복구 및 빈 검색 결과 집계
     private final AtomicLong rescueCount = new AtomicLong();
     private final AtomicLong emptyTopDocsCount = new AtomicLong();
     private final AtomicLong freeIdeaCount = new AtomicLong();
@@ -680,7 +663,7 @@ public class ChatWorkflow {
     private int hybridTopK;
     @Value("${rag.rerank.top-n:10}")
     private int rerankTopN;
-    // ??reranker keep-top-n by verbosity
+    // 답변 분량별 재정렬 후보 유지 개수
     @Value("${reranker.keep-top-n.brief:5}")
     private int keepNBrief;
     @Value("${reranker.keep-top-n.standard:8}")
@@ -690,7 +673,7 @@ public class ChatWorkflow {
     @Value("${reranker.keep-top-n.ultra:16}")
     private int keepNUltra;
     /**
-     * ?섏씠釉뚮━???고쉶(吏꾨떒??: true硫?HybridRetriever瑜?嫄대꼫?곌퀬 ?⑥씪?⑥뒪濡?泥섎━
+     * 통합 검색 우회 진단 설정값. 현재 이 클래스에는 이 필드를 읽는 경로가 없다.
      */
     @Value("${debug.hybrid.bypass:false}")
     private boolean bypassHybrid;
@@ -708,17 +691,17 @@ public class ChatWorkflow {
     @Value("${naver.reinforce-assistant:false}")
     private boolean enableAssistantReinforcement;
 
-    /* ??????????????????????? ?ㅼ젙 (application.yml) ??????????????????????? */
-    // 湲곗〈 ?곸닔 吏?뚮룄 ?섍퀬 洹몃?濡??щ룄 ?곴??놁쓬
+    /* 문맥별 토큰 예산 설정 */
+    // 요청별 예산을 정할 때 사용하는 기본 상한
 
     @Value("${openai.web-context.max-tokens:8000}")
-    private int defaultWebCtxMaxTokens; // ?뙋 Live-Web 理쒕? ?좏겙
+    private int defaultWebCtxMaxTokens; // 웹 문맥의 기본 토큰 상한
 
     @Value("${openai.mem-context.max-tokens:7500}")
-    private int defaultMemCtxMaxTokens; // ??
+    private int defaultMemCtxMaxTokens; // 메모리 문맥의 기본 토큰 상한
 
     @Value("${openai.rag-context.max-tokens:5000}")
-    private int defaultRagCtxMaxTokens; // ??
+    private int defaultRagCtxMaxTokens; // 검색 근거 문맥의 기본 토큰 상한
     // Resolve the API key from configuration or environment. Prefer the
     // `openai.api.key` property and fall back to OPENAI_API_KEY. Do not
     // include other vendor keys (e.g. GROQ_API_KEY) to prevent invalid
@@ -737,13 +720,13 @@ public class ChatWorkflow {
     private double defaultTopP;
     @Value("${openai.api.history.max-messages:6}")
     private int maxHistory;
-    // ChatService ?대옒???꾨뱶 ?뱀뀡??
+    // 검색에 사용할 Pinecone 인덱스
     @Value("${pinecone.index.name:}")
     private String pineconeIndexName;
 
-    /* ???????????????? Memory ?⑥튂: ?꾨＼?꾪듃 ???????????????? */
+    /* 출처 후보 설정 */
 
-    /* ?뵺 怨듭떇 異쒖쿂 ?꾨찓???붿씠?몃━?ㅽ듃(?⑥튂/怨듭?瑜? */
+    /* 공식 출처 후보 도메인 */
     @Value("${search.official.domains:genshin.hoyoverse.com,hoyolab.com,youtube.com/@GenshinImpact,x.com/GenshinImpact}")
     private String officialDomainsCsv;
 
@@ -766,13 +749,11 @@ public class ChatWorkflow {
             - If the user message contains sensitive personal information, avoid repeating it verbatim.
             """;
 
-    /* ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧??ML 蹂댁젙 ?뚮씪誘명꽣 ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧??*/
+    /* 메모리 강화 점수 보정 설정 */
     /**
-     * Machine learning based correction parameters. These values can be
-     * configured via application.yml using keys under the prefix
-     * {@code ml.correction.*}. They correspond to the 慣, 棺, 款, 關,
-     * 貫, and d? coefficients described in the specification. See
-     * {@link MLCalibrationUtil} for details.
+     * 메모리 강화 점수 계산에 사용하는 보정 계수.
+     * {@code ml.correction.*}의 alpha, beta, gamma, mu, lambda, d0로 설정한다.
+     * 계산식은 {@link MLCalibrationUtil}을 따른다.
      */
     @Value("${ml.correction.alpha:0.0}")
     private double mlAlpha;
@@ -786,11 +767,11 @@ public class ChatWorkflow {
     private double mlLambda;
     @Value("${ml.correction.d0:0.0}")
     private double mlD0;
-    // 寃利?湲곕낯 ?쒖꽦???뚮옒洹?(application.yml: verification.enabled=true)
+    // 요청에서 검증 여부를 생략했을 때 적용할 기본값
     @org.springframework.beans.factory.annotation.Value("${verification.enabled:true}")
     private boolean verificationEnabled;
 
-    // ???????????? Guard detour cheap retry (one-shot) ?????????????????
+    // 인용 부족 시 보조 검색과 재작성을 시도하는 설정
     // When we emitted a detour due to insufficient citations, try ONE additional
     // cheap web search
     // (site-hinted) to recover citations without asking the user to re-ask.
@@ -838,7 +819,7 @@ public class ChatWorkflow {
     @Value("${guard.detour.cheap-retry.site-hints:wikipedia.org,namu.wiki,hoyolab.com}")
     private String detourCheapRetrySiteHintsCsv;
 
-    // ???????????? Attachment injection ?????????????????
+    /* 첨부 자료의 요청 문맥 주입 */
     /**
      * Service used to resolve uploaded attachment identifiers into prompt context
      * documents. Injected via constructor to allow attachments to be
@@ -852,22 +833,22 @@ public class ChatWorkflow {
     // Future extraction candidate: ChatWorkflowSseManager.
     // =========================================================================
 
-    /* ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧??PUBLIC ENTRY ?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧?먥븧??*/
+
+
+
+
+
+
 
     /**
-     * ?⑥씪 ?붾뱶?ъ씤?? ?붿껌 ?듭뀡???곕씪 RAG, OpenAI-Java, LangChain4j ?뚯씠?꾨씪?몄쑝濡?遺꾧린.
+     * 요청의 검색 건수로 기본 웹 검색 함수를 만들고, 검색 함수를 받는 처리 경로에 위임한다.
+     *
+     * @param req 채팅 요청
+     * @return 채팅 처리 결과
      */
-    /* ????????????????????????? NEW ENTRY ????????????????????????? */
-    /** RAG 쨌 Web 寃?됱쓣 紐⑤몢 ?쇱썙?ｌ쓣 ???덈뒗 ?뺤옣???붾뱶?ъ씤??*/
-    // ???몃? 而⑦뀓?ㅽ듃 ?놁씠 ?곕뒗 ?⑥씪 踰꾩쟾?쇰줈 援먯껜
-    // ChatService.java
 
-    /**
-     * RAG 쨌 WebSearch 쨌 Stand-Alone 쨌 Retrieval OFF 紐⑤몢 泥섎━?섎뒗 ?듯빀 硫붿꽌??
-     */
-    // ??1-?몄옄 ?섑띁 ? 而⑦듃濡ㅻ윭媛 ?몄텧
     @Cacheable(value = "chatResponses",
-            // 罹먯떆 ?ㅻ뒗 ?몄뀡怨?紐⑤뜽蹂꾨줈 寃⑸━: ?숈씪 硫붿떆吏?쇰룄 ?몄뀡쨌紐⑤뜽???ㅻⅤ硫?蹂꾨룄 ???
+            // ChatService의 캐시 키와 사용 판정을 따르며 창의 실행이 활성화된 요청은 캐시에서 제외한다.
             // Use a static helper to build the key without string concatenation
             key = "T(com.example.lms.service.ChatService).cacheKey(#req)",
             condition = "T(com.example.lms.service.ChatService).isCacheSafe(#req)"
@@ -876,11 +857,11 @@ public class ChatWorkflow {
                     + ".planBool('creative.emergence.active', false))")
     public ChatResult continueChat(ChatRequestDto req) {
         int webK = (req.getWebTopK() == null || req.getWebTopK() <= 0) ? 5 : req.getWebTopK();
-        Function<String, List<String>> defaultProvider = q -> webSearchProvider.search(q, webK); // ?ㅼ씠踰?Top-K
-        return continueChat(req, defaultProvider); // ???〓줈 ?꾩엫
+        Function<String, List<String>> defaultProvider = q -> webSearchProvider.search(q, webK); // 요청의 검색 건수 적용; 생략하거나 양수가 아니면 5건
+        return continueChat(req, defaultProvider); // 웹 검색 함수를 받는 처리 경로로 위임
     }
 
-    // ?? intent/risk/濡쒓퉭 ?좏떥 ?????????????????????????????????????
+    // 질의 의도 판정
     private String inferIntent(String q) {
         try {
             return qcPreprocessor.inferIntent(q);
@@ -905,73 +886,8 @@ public class ChatWorkflow {
     }
 
     /**
-     * [Dual-Vision] VisionMode 寃곗젙 濡쒖쭅
-     *
-     * ?곗꽑?쒖쐞:
-     * 1. 怨좎쐞???꾨찓????STRICT 媛뺤젣
-     * 2. ?ъ슜??紐낆떆???붿껌 ??洹몃?濡??ъ슜
-     * 3. ?꾨찓??湲곕컲 ?먮룞 寃곗젙
+     * [Dual-Vision] 계획 식별자가 없는 호출에도 같은 응답 방식 선택 기준을 적용한다.
      */
-    private VisionMode decideVision(QueryDomain domain, String riskLevel, ChatRequestDto req) {
-        // 湲곗〈 ?쒓렇?덉쿂??planId 媛 ?녿뒗 ?몄텧遺瑜??꾪빐 ?좎??섍퀬,
-        // ?대??곸쑝濡쒕뒗 planId=null ???ｌ뼱 ?좉퇋 濡쒖쭅???ъ슜?쒕떎.
-        return decideVision(domain, riskLevel, req, null);
-    }
-
-    /**
-     * [Dual-Vision] VisionMode 寃곗젙 濡쒖쭅 v2
-     *
-     * ?곗꽑?쒖쐞:
-     * 1. 怨좎쐞???꾨찓????STRICT 媛뺤젣
-     * 2. ?ъ슜??紐낆떆???붿껌 ??洹몃?濡??ъ슜
-     * 3. Plan ?ㅼ젙?먯꽌 吏?뺣맂 紐⑤뱶
-     * 4. ?꾨찓??湲곕컲 ?먮룞 寃곗젙
-     */
-    private VisionMode decideVision(QueryDomain domain,
-            String riskLevel,
-            ChatRequestDto req,
-            String planId) {
-        // 1. HIGH risk ??臾댁“嫄?STRICT (?덉쟾留?
-        if ("HIGH".equalsIgnoreCase(riskLevel)) {
-            return VisionMode.STRICT;
-        }
-
-        // 2. ?ъ슜??紐낆떆???붿껌 (硫붿떆吏 ???뱀닔 而ㅻ㎤??湲곕컲)
-        String userQuery = req == null ? "" : Optional.ofNullable(req.getMessage()).orElse("");
-        if ("HIGH".equalsIgnoreCase(riskLevel)
-                || domain == QueryDomain.SENSITIVE
-                || (domain == QueryDomain.STUDY
-                        && com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery))) {
-            return VisionMode.STRICT;
-        }
-        String reqMode = req == null ? "" : Optional.ofNullable(req.getMode()).orElse("");
-        if (userQuery.contains("/strict") || userQuery.contains("엄격하게")
-                || "STRICT".equalsIgnoreCase(reqMode)) {
-            return VisionMode.STRICT;
-        }
-        if (userQuery.contains("/free") || userQuery.contains("자유롭게")) {
-            return VisionMode.FREE;
-        }
-
-        // 3. [NEW] Plan 湲곕컲 紐⑤뱶 寃곗젙
-        if (planId != null && !planId.isBlank()) {
-            String lower = planId.toLowerCase(java.util.Locale.ROOT);
-            if (lower.contains("zero_break") || lower.contains("hypernova")) {
-                return VisionMode.FREE;
-            }
-            boolean autoDefault = Boolean.TRUE.equals(TraceStore.get("chat.plan.autoSelectedDefault"));
-            if (lower.contains("strict") || (!autoDefault && lower.contains("safe"))) {
-                return VisionMode.STRICT;
-            }
-        }
-        return switch (domain) {
-            case GAME, SUBCULTURE -> VisionMode.FREE;
-            case SENSITIVE -> VisionMode.STRICT;
-            case STUDY -> VisionMode.HYBRID;
-            default -> VisionMode.HYBRID;
-        };
-    }
-
     static VisionMode resolveVisionMode(QueryDomain domain,
             String riskLevel,
             ChatRequestDto req,
@@ -1319,8 +1235,7 @@ public class ChatWorkflow {
     }
 
     /**
-     * [Dual-Vision] 理쒖떊/誘몃옒 Tech 荑쇰━ 媛먯?
-     * ?숈뒿 而룹삤???댄썑 湲곌린???대씪?곕뱶/怨좎꽦??紐⑤뜽濡??곗꽑 ?쇱슦??
+     * [Dual-Vision] 최신 기술이나 미출시 제품 질의인지 공통 판별기로 확인한다.
      */
     private boolean isLatestTechQuery(String query) {
         // [FUTURE_TECH FIX] Centralized detection for unreleased/next-gen tech product
@@ -1493,18 +1408,15 @@ public class ChatWorkflow {
         }
     }
 
-    /**
-     * ?섎룄 遺꾩꽍???듯빐 理쒖쥌 寃??荑쇰━瑜?寃곗젙?쒕떎.
-     */
-    /**
-     * ?ъ슜?먯쓽 ?먮낯 荑쇰━? LLM???ъ옉?깊븳 荑쇰━ 以?理쒖쥌?곸쑝濡??ъ슜??荑쇰━瑜?寃곗젙?⑸땲??
-     * ?ъ옉?깅맂 荑쇰━媛 ?좏슚?섍퀬, 紐⑤뜽??洹?寃곌낵???먯떊媛먯쓣 蹂댁씪 ?뚮쭔 ?ъ옉?깅맂 荑쇰━瑜??ъ슜?⑸땲??
-     *
-     * @param originalQuery ?ъ슜?먯쓽 ?먮낯 ?낅젰 荑쇰━
-     * @param r             QueryRewriteResult, ?ъ옉?깅맂 荑쇰━? ?좊ː???먯닔瑜??ы븿
-     * @return 理쒖쥌?곸쑝濡?RAG 寃?됱뿉 ?ъ슜??荑쇰━ 臾몄옄??
-     */
 
+    /**
+     * 최근 대화를 참고한 명확화 결과가 충분히 확실할 때 검색 질의를 바꾼다.
+     * 세션이 있으면 최근 대화 최대 5건을 사용하며, 확신이 낮거나 결과가 비어 있으면 원문을 유지한다.
+     *
+     * @param originalQuery 원래 입력 질의
+     * @param sessionId 최근 대화를 조회할 숫자 세션 식별자; 없으면 이력을 사용하지 않음
+     * @return 채택한 검색 질의 또는 원래 입력
+     */
     private String decideFinalQuery(String originalQuery, Long sessionId) {
         if (originalQuery == null || originalQuery.isBlank())
             return originalQuery;
@@ -1516,7 +1428,7 @@ public class ChatWorkflow {
         if (r != null && r.isConfident() && r.getRewrittenQuery() != null && !r.getRewrittenQuery().isBlank()) {
             return r.getRewrittenQuery();
         }
-        return originalQuery; // ????以꾩씠 諛섎뱶???덉뼱????
+        return originalQuery; // 채택할 명확화 결과가 없으면 원문 유지
     }
 
     public ChatResult continueChat(ChatRequestDto req,
@@ -1555,6 +1467,7 @@ public class ChatWorkflow {
                 req.setStrictModelSelection(true);
             }
         }
+        // 호출자가 만든 보호 문맥은 유지하고, 여기서 생성한 문맥만 종료 시 정리한다.
         boolean ownsGuardContext = GuardContextHolder.get() == null;
         if (ownsGuardContext) {
             GuardContextHolder.set(GuardContext.defaultContext());
@@ -1608,18 +1521,8 @@ public class ChatWorkflow {
         }
         final boolean recheckJevNone = Boolean.TRUE.equals(publicSearchFacts.get("chat.search.jevNoneRecheck"));
 
-        // ?? ?몄뀡???뺢퇋???⑥씪 ???꾪뙆) ???????????????????????????????
-        String sessionKey = Optional.ofNullable(req.getSessionId())
-                .map(String::valueOf)
-                .map(s -> {
-                    if (s.startsWith("chat-"))
-                        return s;
-                    if (s.matches("\\d+")) {
-                        return String.format("chat-%s", s);
-                    }
-                    return s;
-                })
-                .orElse(UUID.randomUUID().toString());
+        // 숫자 세션에는 chat- 접두어를 붙이고, 식별자가 없으면 이번 요청의 키를 만든다.
+        String sessionKey = extractSessionKey(req);
 
         // Ensure any ThreadLocal trace values from a previous request are cleared
         // before starting this run. SmartQueryPlanner also clears TraceStore, but
@@ -1706,7 +1609,7 @@ public class ChatWorkflow {
             }
         }
 
-        // ?? 0) ?ъ슜???낅젰 ?뺣낫 ?????????????????????????????????????
+        // 원래 질문의 검색 금지, 근거 필수 여부와 첨부 범위 판정
         var inputPolicy = ChatInputPolicyStep.evaluate(req);
         final String userQuery = inputPolicy.userQuery();
         final boolean explicitNoAdditionalSearch = inputPolicy.explicitNoAdditionalSearch();
@@ -1723,7 +1626,7 @@ public class ChatWorkflow {
                 || (attachmentRecall != null && !evidenceReleaseRequired);
 
         if (userQuery.isBlank()) {
-            return finishEarlyResult(ChatResult.of("?뺣낫 ?놁쓬", String.format("lc:%s", chatModel.getClass().getSimpleName()), true));
+            return finishEarlyResult(ChatResult.of(ChatWorkflowMessages.NO_INFORMATION, String.format("lc:%s", chatModel.getClass().getSimpleName()), true));
         }
 
         var gctx = GuardContextHolder.getOrDefault();
@@ -1892,32 +1795,33 @@ public class ChatWorkflow {
         MemoryMode memoryMode = MemoryMode.fromString(req.getMemoryMode());
 
         GuardProfile guardProfile;
-        // ?ъ슜?먭? mode瑜?紐낆떆??寃쎌슦 AnswerMode 湲곕컲 GuardProfile濡?留ㅽ븨
+        // 답변 유형을 명시한 요청은 해당 유형의 보호 수준으로 매핑한다.
         if (req.getMode() != null && !req.getMode().isBlank()) {
             guardProfile = GuardProfile.fromAnswerMode(answerMode);
         } else {
-            // QueryDomain 湲곕컲 湲곕낯 GuardProfile 寃곗젙 (?쒖꽑1/2/3 ?듯빀)
+            // 유형을 생략한 요청에는 질의 분야의 기본 보호 수준을 적용한다.
             guardProfile = guardProfileProps.profileFor(queryDomain);
         }
         guardProfile = interactionPolicyDecision.enforceGuardProfile(guardProfile);
-        // EvidenceAwareGuard ?먯꽌 ?ъ슜???꾩옱 ?꾨줈?뚯씪 ?깅줉
+        // 상호작용 정책을 반영한 보호 수준을 현재 요청에 등록한다.
         guardProfileProps.setCurrentProfile(guardProfile);
 
-        // ??GuardContextHolder ?묐ぉ: 而⑦듃濡ㅻ윭媛 set??而⑦뀓?ㅽ듃瑜??ㅼ??ㅽ듃?덉씠?섏뿉??蹂닿컯
-        // (?놁쑝硫?嫄대뱶由ъ? ?딆쓬; ThreadLocal?대?濡??ш린???앹꽦/clear???섏? ?딅뒗??)
-        // ??gctx null 諛⑹?: 而⑦듃濡ㅻ윭/?꾪꽣媛 GuardContext瑜????ъ? 寃쎈줈?먯꽌??NPE 諛⑹뼱
+
+
+
         com.example.lms.service.rag.plan.ProjectionAgentPlanSpec projectionPlan = null;
         boolean projectionPipeline = false;
         com.example.lms.plan.PlanHints planHints = null;
         com.example.lms.plan.PlanExecutionSpec planExecSpec = null;
         com.example.lms.plan.PlanExecutionSpec.WhenVerdict planWhen = null;
+        boolean autoDefaultPlan = false;
         if (gctx != null) {
             gctx.setInteractionPolicyDecision(interactionPolicyDecision);
             gctx.setEntityQueryFromQuestion(userQuery);
             applyDefensiveInteractionContext(interactionPolicyDecision, gctx, answerMode, guardProfile);
             if (gctx.getMode() == null || gctx.getMode().isBlank())
                 gctx.setMode(answerMode.name());
-            // planId媛 鍮꾩뼱?덉쑝硫?WorkflowOrchestrator濡??먮룞 ?좏깮
+            // 첨부 여부와 질문을 반영해 필요한 실행 계획을 선택한다.
             if (workflowOrchestrator != null) {
                 try {
                     boolean hasDocumentEvidence = req != null
@@ -1988,7 +1892,7 @@ public class ChatWorkflow {
             if (gctx.getMemoryProfile() == null || gctx.getMemoryProfile().isBlank()) {
                 gctx.setMemoryProfile(memoryMode == MemoryMode.EPHEMERAL ? "NONE" : "MEMORY");
             }
-            boolean autoDefaultPlan = gctx.getPlanId() != null
+            autoDefaultPlan = gctx.getPlanId() != null
                     && (!StringUtils.hasText(gctx.getHeaderMode()) || "S1".equalsIgnoreCase(gctx.getHeaderMode()))
                     && !Boolean.TRUE.equals(req.getOfficialSourcesOnly())
                     && !StringUtils.hasText(req.getDomainProfile());
@@ -2066,9 +1970,10 @@ public class ChatWorkflow {
         // Final copy for lambda expressions
         final String effectiveRequestedModelFinal = effectiveRequestedModel;
 
-        // [Dual-Vision] VisionMode 寃곗젙
+        // [Dual-Vision] 응답 방식을 판정한 뒤 상호작용 정책의 제한을 적용한다.
         String riskLevel = detectRisk(userQuery);
-        VisionMode requestedVisionMode = decideVision(queryDomain, riskLevel, req, gctx != null ? gctx.getPlanId() : null);
+        VisionMode requestedVisionMode = resolveVisionMode(queryDomain, riskLevel, req,
+                gctx != null ? gctx.getPlanId() : null, autoDefaultPlan);
         VisionMode visionMode = interactionPolicyDecision.enforceVision(requestedVisionMode);
         boolean strictRequestedVision = isExplicitStrictVisionRequest(queryDomain, riskLevel, req,
                 gctx == null ? null : gctx.getHeaderMode());
@@ -2089,9 +1994,9 @@ public class ChatWorkflow {
                 && !explicitEvidenceTerms;
         log.debug("[DualVision] queryDomain={}, visionMode={}", queryDomain, visionMode);
 
-        // ?? 0-A) ?몄뀡ID ?뺢퇋??& 荑쇰━ ?ъ옉??Disambiguation) ?????????
+        // 숫자 세션 확인 후 허용된 대화 이력 범위에서 질의 명확화
         Long sessionIdLong = parseNumericSessionId(req.getSessionId());
-        throwIfCancelled(sessionIdLong); // ??異붽?
+        throwIfCancelled(sessionIdLong); // 이력 조회 전 취소 확인
 
         var chatSettings = req.getChatSettingsSnapshot();
         if (chatPreferenceService != null && interactionShortCircuitAllowed && !conversationContext.present()
@@ -2309,7 +2214,7 @@ public class ChatWorkflow {
         boolean carriedStoryFollowUp = preCarryTopic != null
                 && FollowUpTopicCarryoverHelper.isBareStoryAttributeFollowUp(userQuery);
         DisambiguationResult dr;
-        // 蹂댁“ LLM ?뚮줈媛 ?대? OPEN?대㈃ 遺덊븘?뷀븳 ?몄텧???섏? ?딄퀬 ?먮Ц?쇰줈 吏꾪뻾
+
         if (lockedSubject != null) {
             dr = new DisambiguationResult();
             dr.setRewrittenQuery(explicitCorrection != null ? explicitCorrection.searchTerms()
@@ -2347,6 +2252,7 @@ public class ChatWorkflow {
                 ChatWorkflowTraceSuppressions.traceSuppressed("chat.disambiguation.skip.trace", ex);
             }
         } else if (nightmareBreaker != null && nightmareBreaker.isOpen(NightmareKeys.DISAMBIGUATION_CLARIFY)) {
+            // 명확화 회로가 열려 있으면 보조 호출 없이 원래 질문을 유지한다.
             dr = new DisambiguationResult();
             dr.setRewrittenQuery(userQuery);
             dr.setConfidence("low");
@@ -2397,7 +2303,7 @@ public class ChatWorkflow {
             finalQuery = userQuery;
         }
 
-        // 0-B) Subject / Domain / Strategy 遺꾩꽍 (?쒖닔 ?먮컮)
+        // 확정한 검색 질의의 대상과 분야를 분석해 검색 전략에 반영한다.
         if (lockedSubject != null) {
             TraceStore.put("chat.subject.retrievalQueryHash", SafeRedactor.hash12(finalQuery));
         }
@@ -2425,14 +2331,14 @@ public class ChatWorkflow {
         }
 
         if (log.isDebugEnabled()) {
-            // SLF4J placeholder??臾몄옄??由ы꽣???덉뿉???ъ슜?댁빞 ?섎ŉ, 遺덊븘?뷀븳 ?곗샂??")???쒓굅?⑸땲??
+            // 질의 원문은 남기지 않고 해시와 길이를 기록한다.
             log.debug("[Domain] queryHash={}, queryLength={}, category={}, domain={}, profile={}",
                     SafeRedactor.hash12(finalQuery),
                     finalQuery == null ? 0 : finalQuery.length(),
                     analysis.getCategory(), domain, searchStrategy.getSearchProfile());
         }
 
-        // ?? 0-1) Verbosity 媛먯? & ?뱀뀡 ?ㅽ럺 ?????????????????????????
+        // 대화 범위에 맞는 질의와 요청한 답변 길이로 초기 분량을 정한다.
         boolean publicAnswerStyle = conversationContext == null
                 || conversationContext.scope() == ChatConversationContext.Scope.DEFAULT;
         VerbosityProfile detectedVp = verbosityDetector.detect(
@@ -2455,8 +2361,8 @@ public class ChatWorkflow {
         // can be applied.
         List<String> sections = sectionSpecGenerator.generate(intent, domain, detectedVp.hint());
 
-        // ?? 1) 寃???듯빀: Self-Ask ??HybridRetriever ??Cross-Encoder Rerank ?
-        // 0-2) Retrieval ?뚮옒洹?
+        // 요청과 검색 전략으로 웹·벡터 검색의 초기 사용 여부를 정한다.
+        // 실제 실행 여부에는 이후의 정책과 예산 제한이 적용된다.
 
         boolean useWeb = req.isUseWebSearch() || searchStrategy.isUseWebSearch();
         boolean useRag = req.isUseRag() || searchStrategy.isUseVectorStore();
@@ -2468,7 +2374,7 @@ public class ChatWorkflow {
             useRag = false;
         }
 
-        // [FUTURE_TECH FIX] 理쒖떊/誘몄텧??李⑥꽭?) ?쒗뭹 荑쇰━????理쒖떊???곗꽑 + 援щ쾭??Vector ?ㅼ뿼 諛⑹?
+        // [FUTURE_TECH FIX] 최신 제품 질의에서 웹 검색이 허용되면 오래된 벡터 근거를 제외할 수 있다.
         boolean futureTech = latestTechEnabled && isLatestTechQuery(finalQuery)
                 && (dynamicRoute == null || dynamicRoute == DynamicRagRoute.WEB_SEARCH_RAG)
                 && !routingSignals.hasMultiHopRelationCue() && !routingSignals.hasPriorEntityAttributeCue()
@@ -2557,9 +2463,9 @@ public class ChatWorkflow {
                 evidenceReleaseRequired);
         final boolean searchBlockedBeforeEvidence = "BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"));
 
-        // 1) (?듭뀡) ??寃??怨꾪쉷 諛??ㅽ뻾
-        // ?? 蹂댁“ LLM ?μ븷 ?좏샇瑜?癒쇱? 怨꾩궛?섏뿬 ?뚮옒??以묐웾 ?④퀎瑜??ъ쟾 李⑤떒 ??
-        // ?? Orchestration signal bus (STRIKE/COMPRESSION/BYPASS) ????????????
+        // 검색 계획에 앞서 장애와 예산 신호를 계산한다.
+        // 계산한 신호를 요청 문맥과 후속 검색 단계에 전달한다.
+        // 실행 신호: STRIKE / COMPRESSION / BYPASS
         OrchestrationSignals sig = OrchestrationSignals.compute(finalQuery, nightmareBreaker, gctx);
         if (gctx != null) {
             gctx.setStrikeMode(sig.strikeMode());
@@ -2570,10 +2476,10 @@ public class ChatWorkflow {
                 gctx.setBypassReason(sig.reason());
             }
         }
-        // vp??final ?좎뼵 ??議곌굔遺濡?????踰덈쭔 珥덇린?????뚮떎?먯꽌 effectively final濡??ъ슜 媛??        final VerbosityProfile vp;
+        // 분량 프로필은 각 분기에서 한 번 초기화해 후속 처리에 사용한다.
         final VerbosityProfile vp;
         if (sig.strikeMode()) {
-            // STRIKE 紐⑤뱶: 異쒕젰? 吏㏐퀬 ?듭떖留???꾩븘???덉씠?몃━諛??곹솴?먯꽌 fail-fast)
+            // STRIKE에서는 목표 토큰을 최대 768, 최소 단어 수를 최대 90으로 제한한다.
             int maxTokens = Math.min(detectedVp.targetTokenBudgetOut(), 768);
             int minWords = Math.min(detectedVp.minWordCount(), 90);
             vp = new VerbosityProfile("brief", minWords, maxTokens, detectedVp.audience(), detectedVp.citationStyle(),
@@ -2879,7 +2785,7 @@ public class ChatWorkflow {
             metaHints.put("vecMinScore", hints.getVecMinScore());
             metaHints.put("webBudgetMs", hints.getWebBudgetMs());
             metaHints.put("vecBudgetMs", hints.getVecBudgetMs());
-            // ?쇰? ?쇱씠釉뚮윭由щ뒗 boolean??metadata濡??꾨떖?????댁뒋媛 ?덉뼱 臾몄옄?대줈 ???
+            // 하위 검색기에 전달하는 기능 설정은 문자열로 저장한다.
             metaHints.put("enableSelfAsk", String.valueOf(hints.isEnableSelfAsk()));
             metaHints.put("enableAnalyze", String.valueOf(hints.isEnableAnalyze()));
             metaHints.put("enableCrossEncoder", String.valueOf(hints.isEnableCrossEncoder()));
@@ -3038,8 +2944,8 @@ public class ChatWorkflow {
                 } catch (Exception ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("retrieval.preLlmBudgetGuardTrace", ignore); }
             }
 
-            // ??PERF: controller媛 ?대? ?섑뻾??web search 寃곌낵(Trace ?ы븿)瑜??ъ궗?⑺빐
-            // WebSearchRetriever/HybridRetriever?먯꽌 ?숈씪 荑쇰━ ?ш??됱쓣 諛⑹??쒕떎.
+            // 실행 유형과 검색 허용 여부에 따라 추가 질의 생성을 제한한다.
+
             if (requestSearchBudget.requested() == com.example.lms.domain.enums.ExecutionMode.STRIKE) {
                 hints.setEnableSelfAsk(false);
                 hints.setEnableAnalyze(false);
@@ -3053,6 +2959,7 @@ public class ChatWorkflow {
                     && ((TraceStore.get("web.legacy.sourceUrls") instanceof java.util.Set<?> legacyUrls && !legacyUrls.isEmpty())
                             || (TraceStore.get("web.codex.afterFilterCount") instanceof Number codexMatched
                                     && codexMatched.intValue() > 0))) {
+                // 단순 LITE_RAG에서 사전 검색 근거가 있으면 추가 질의 생성을 생략한다.
                 hints.setEnableSelfAsk(false);
                 requestSearchBudget.skip("lite-rag-prefetched");
             } else if (requestSearchBudget.requested() == com.example.lms.domain.enums.ExecutionMode.SELF_ASK) {
@@ -3134,8 +3041,8 @@ public class ChatWorkflow {
                 TraceStore.put("aux.llm.degraded", auxDegraded);
                 TraceStore.put("aux.llm.hardDown", auxHardDown);
 
-                // ??UX: trace/diagnostics?먯꽌 "??BYPASS/STRIKE媛 耳쒖죱?붿?"瑜????붾㈃?먯꽌 ?뺤씤?????덇쾶
-                // OrchestrationSignals 湲곕컲???붿빟/?ъ쑀瑜?硫뷀?濡쒕룄 ?④릿??
+                // 검색 단계에 적용한 실행 상태를 진단 기록에 남긴다.
+                // 모드, 압축, 우회 여부를 같은 요청에 귀속한다.
                 TraceStore.put("orch.mode", (sig != null ? sig.modeLabel() : ""));
                 TraceStore.put("orch.strike", hints.isStrikeMode());
                 TraceStore.put("orch.compression", hints.isCompressionMode());
@@ -3240,13 +3147,13 @@ public class ChatWorkflow {
                         (fused != null ? fused.size() : 0),
                         cnt);
             } else {
-                log.debug("[ChatService] Reranker: fused={} ??topDocs={}",
+                log.debug(ChatWorkflowMessages.RERANKER_LOG,
                         (fused != null ? fused.size() : 0),
                         (topDocs != null ? topDocs.size() : 0));
             }
         }
 
-        // ?? (Needle Probe) 2-pass merge/rerank
+        // 추가 탐색이 허용되면 후보를 보강하고 다시 재정렬한다.
         // When pass-1 evidence quality looks weak, run a tiny second-pass web detour
         // (1~2 high-authority site-filtered queries), then merge + rerank again.
         if (approvedToolWebEvidence == null && useWeb && needleProbeEngine != null
@@ -3367,7 +3274,7 @@ public class ChatWorkflow {
                     TraceStore.put("needle.topDocs.hits", needleTopDocHits);
 
                     // MERGE_HOOK:PROJ_AGENT::NEEDLE_KEPT_RATIO_V1
-                    // "keptRatio" := needle媛 理쒖쥌 ?곸쐞 利앷굅(topDocs)??湲곗뿬??鍮꾩쑉
+                    // keptRatio: 최종 상위 문서 중 추가 탐색에서 찾은 문서의 비율
                     int denom = Math.max(1, topDocs.size());
                     double keptRatio = ((double) needleTopDocHits) / denom;
                     TraceStore.put("needle.keptRatio", keptRatio);
@@ -3405,9 +3312,8 @@ public class ChatWorkflow {
             }
         }
 
-        // Expose the final evidence sets (post rerank / retrieval) to the UI
-        // layer. Controllers may read these from TraceStore to render the
-        // "理쒖쥌 而⑦뀓?ㅽ듃" section without re-running retrieval.
+        // 화면에서 재검색하지 않도록 재정렬을 마친 근거 목록을 요청 기록에 남긴다.
+
         try {
             // Preserve "enabled" signal for the trace UI:
             // - null : disabled (feature not used)
@@ -3456,7 +3362,7 @@ public class ChatWorkflow {
             ChatWorkflowTraceSuppressions.traceSuppressed("plan.stageLedger", ignore);
         }
 
-        // 1-c) 硫붾え由?而⑦뀓?ㅽ듃(??긽 ?쒕룄) - ?꾨떞 ?몃뱾???ъ슜
+        // 지정된 대화 문맥을 우선하고 범위와 최신성에 따라 메모리 조회 여부를 정한다.
         recordPreparationSubstage("planning", prepPlanningStartedNs);
         long prepMemoryContextCompressStartedNs = System.nanoTime();
         String memoryCtx = conversationContext.present()?conversationContext.memoryText():null;
@@ -3477,8 +3383,8 @@ public class ChatWorkflow {
             log.debug("[Memory] failed to load memory context: {}", String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(ex)), String.valueOf(ex).length()));
         }
 
-        // ?? 2) 紐낆떆??留λ씫 ?앹꽦(Verbosity-aware) ????????????????????????
-        // ?몄뀡 ID(Long) ?뚯떛: 理쒓렐 assistant ?듬? & ?덉뒪?좊━ 議고쉶???ъ슜
+        // 프롬프트에 사용할 최근 답변과 대화 이력을 준비한다.
+        // 이력 조회에는 숫자 세션 식별자를 사용한다.
 
         String lastAnswer = null;
         String historyStr = "";
@@ -3511,7 +3417,7 @@ public class ChatWorkflow {
             }
         }
 
-        // PromptContext??紐⑤뱺 ?곹깭瑜?'紐낆떆?곸쑝濡? ?섏쭛
+        // 원래 질문의 출처 요구를 유지하며 근거 구성에 사용할 질의를 정한다.
         // =========================================================================
         // [SECTION 2] Prompt context assembly
         // Future extraction candidate: PromptContextAssembler.
@@ -4158,6 +4064,8 @@ public class ChatWorkflow {
         String subjectPolicy = publicReferenceMessage ? assembledContext.systemInstruction() : null;
         var ctx = StringUtils.hasText(subjectPolicy)
                 ? assembledContext.toBuilder().systemInstruction(null).build() : assembledContext;
+        final boolean outputFormatConstrained = ChatWorkflowOutputContract.suppressesExpansion(userQuery);
+        ctx = ChatWorkflowOutputContract.apply(ctx, outputFormatConstrained);
         String ragSupportRoleLabel = ctx.learningRole() == null ? "ANONYMOUS" : ctx.learningRole().trainingRagLabel();
 
         // (Safety) Mirror the *actual* evidence lists used in the prompt back into
@@ -4247,11 +4155,12 @@ public class ChatWorkflow {
             TraceStore.append("prompt.events", pev);
         } catch (Throwable ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("prompt.contextTrace", ignore); }
 
-        // PromptBuilder媛 而⑦뀓?ㅽ듃 蹂몃Ц怨??쒖뒪???몄뒪?몃윮?섏쓣 遺꾨━ ?앹꽦
+        // 같은 문맥에서 근거 본문과 시스템 지침을 나누어 만든다.
         recordPreparationSubstage("evidence_assembly", prepEvidenceAssemblyStartedNs);
         long promptBuildStartedNs = System.nanoTime();
         String ctxText = promptBuilder.build(ctx);
-        String instrTxt = promptBuilder.buildInstructions(ctx);
+        var instructionResult = buildInstructionPolicy(promptBuilder, ctx);
+        String instrTxt = instructionResult.text();
         reportInitialPromptPrepared(ctx);
         TraceStore.put("chatWorkflow.promptBuilderUsed", true);
         if (gctx != null && gctx.planBool("promptBuilder.required", false)) {
@@ -4391,13 +4300,8 @@ public class ChatWorkflow {
                         null);
             } catch (Throwable ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("prompt.builtDebugEvent", ignore); }
         }
-        // (湲곗〈 異쒕젰 ?뺤콉怨?蹂묓빀 - ?뱀뀡 媛뺤젣 ??
-        // The output policy is now derived by the prompt orchestrator. Manual
-        // string concatenation via StringBuilder/String.format has been removed
-        // to comply with the prompt composition rules. A non-empty output
-        // policy would be appended here if required; at present the policy
-        // section is left blank to allow the PromptBuilder to manage all
-        // contextual guidance.
+        // 답변 길이 안내는 뒤의 적용 조건을 만족할 때 메시지에 포함한다.
+        // 초기 정책 문자열은 비워 두고, 적용 대상이면 아래에서 길이 안내를 생성한다.
         try {
             com.example.lms.resilience.RagFailureBlackboxService.projectCurrentTrace(
                     "ChatWorkflow.promptBuild.postProjection");
@@ -4405,9 +4309,9 @@ public class ChatWorkflow {
             ChatWorkflowTraceSuppressions.traceSuppressed("promptBuild.postProjection", ignore);
         }
         String outputPolicy = "";
-        String unifiedCtx = ctxText; // 而⑦뀓?ㅽ듃??蹂꾨룄 System 硫붿떆吏濡?
+        String unifiedCtx = ctxText; // 근거 본문을 일반 지침과 분리해 조립 단계에 전달
 
-        // ?? 3) 紐⑤뜽 ?쇱슦???곸꽭??由ъ뒪???섎룄) ???????????????????????
+        // 직접 처리 가능한 진단 요청은 모델 호출 전에 응답한다.
         boolean agentDebugAnswerRequested = AgentVisibleDebugEvidenceBuilder.isDirectDebugAnswerQuery(userQuery);
         String agentDebugDirectAnswer = agentDebugAnswerRequested
                 ? composeAgentVisibleDebugFallback(userQuery, agentDebugSnapshot)
@@ -4418,12 +4322,12 @@ public class ChatWorkflow {
             return finishEarlyResult(ChatResult.of(agentDebugDirectAnswer, "agent-debug:fallback:evidence", useRag));
         }
 
-        if (vp.minWordCount() > 0
+        if (ChatWorkflowOutputContract.allowsLengthPolicy(ctx)
                 && OpenAiTokenParamCompat.usesMaxCompletionTokens(resolvedModelName)) {
-            outputPolicy = buildOutputLengthPolicy(resolvedModelName, vp.hint(), answerMode, vp.targetTokenBudgetOut());
+            outputPolicy = buildOutputLengthPolicy(resolvedModelName, ctx.verbosityHint(), answerMode, ctx.targetTokenBudgetOut());
         }
 
-        // ?? 4) 硫붿떆吏 援ъ꽦(異쒕젰?뺤콉 ?ы븿) ????????????????????????????
+        // 출처·첨부 조건에 맞춰 모델에 보낼 질문과 메시지를 구성한다.
         boolean attributedVerificationAllowed = !evidenceScopeBound && queryDomain.isLowRisk()
                 && !ChatRunExecutionContext.isProviderOriginalTextRequired();
         Map<String, ClaimVerifierService.WebPassage> retainedOfficialPair = attributedVerificationAllowed
@@ -4506,7 +4410,8 @@ public class ChatWorkflow {
             boolean applied = loadout != null && loadout.eligible() && !loadout.skillRefs().isEmpty() && !unsafeEndpointFallback;
             if (applied) {
                 ctx = ctx.toBuilder().resolvedLoadout(loadout).build();
-                instrTxt = promptBuilder.buildInstructions(ctx);
+                instructionResult = buildInstructionPolicy(promptBuilder, ctx);
+                instrTxt = instructionResult.text();
                 if (instructionMessageIndex >= 0) msgs.set(instructionMessageIndex, dev.langchain4j.data.message.SystemMessage.from(instrTxt));
                 else { msgs.add(0, dev.langchain4j.data.message.SystemMessage.from(instrTxt)); conversationContextIndex++; }
                 TraceStore.put("prompt.instr.len", instrTxt.length());
@@ -4601,17 +4506,17 @@ public class ChatWorkflow {
         boolean explicitTwoOfficialSources = officialCitationIntent
                 && (TWO_OFFICIAL_SOURCES.matcher(userQuery).find() || !retainedOfficialPair.isEmpty());
 
-        // ?? 5) ?⑥씪 ?몄텧 ??珥덉븞 ?????????????????????????????????????
-        // 紐⑤뜽 ?쇱슦?낆쓣 留덉튇 ?? ?ㅼ젣 chat() ?몄텧 諛붾줈 吏곸쟾
-        throwIfCancelled(sessionIdLong); // ??異붽?
+        // 초안 생성에 앞서 취소 요청을 확인한다.
 
-        // 紐⑤뜽紐낆쓣 癒쇱? ?댁꽍?섏뿬 諛깆뿏?쒕퀎 釉뚮젅?댁빱 ???앹꽦
+        throwIfCancelled(sessionIdLong); // 취소된 요청은 생성 단계로 진행하지 않음
+
+        // 초안 생성 모델별로 회로 차단 키를 분리한다.
         // 해석이 붕괴(unknown/익명 클래스명)하면 요청 모델 ID로만 복구한다 —
         // 서로 다른 모델이 chat:draft:unknown 하나를 공유하는 결함 방지.
         final String breakerKey = com.example.lms.llm.NamedChatModel.breakerKey(
                 model, resolvedModelName, effectiveRequestedModel, "draft");
 
-        // ??chat:draft ?쒗궥???ㅽ뵂?섏뼱 ?덉쑝硫?LLM ?몄텧 ?놁씠 利앷굅 湲곕컲?쇰줈 ?고쉶
+        // 모델 호출 전에 초안 생성 회로와 대체 응답 조건을 확인한다.
         if (nightmareBreaker != null) {
             if (shouldUseChatDraftConfigBreakerFallback(breakerKey)) {
                 throwIfCancelled(sessionIdLong);
@@ -4886,7 +4791,7 @@ public class ChatWorkflow {
                         SafeRedactor.hashValue(String.valueOf(sessionIdLong)), SafeRedactor.hashValue(resolvedModel), String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length()));
             }
 
-            // ??(UAW: Bypass Routing) LLM ?ㅽ뙣 ?? 利앷굅媛 ?덉쑝硫?evidence 湲곕컲 ?듬??쇰줈 sidetrain
+            // (UAW: Bypass Routing) 생성 실패 시 출처·위험도 조건을 확인하고 허용된 대체 응답을 선택한다.
             throwIfCancelled(sessionIdLong);
             clearCancel(sessionIdLong);
             if (explicitTwoOfficialSources) {
@@ -5035,7 +4940,7 @@ public class ChatWorkflow {
                 interactionPolicyDecision.suppressMemoryWrites(),
                 conversationFrame);
 
-        // ??Evidence-aware Guard: ensure entity coverage before expansion.
+        // Evidence-aware Guard: 확장 전에 근거가 답변의 대상을 뒷받침하는지 검사한다.
         // When evidence snippets are available, verify that the answer mentions key
         // entities from the evidence. If
         // insufficient coverage is detected, the guard will regenerate the answer using
@@ -5049,21 +4954,8 @@ public class ChatWorkflow {
         if (((useWeb || useRag) && env != null) || interactionPolicyDecision.defensive()) {
             try {
                 java.util.List<EvidenceAwareGuard.EvidenceDoc> evidenceDocs = new java.util.ArrayList<>();
-                int evidIndex = 1;
-                if (useWeb && promptWebDocs != null) {
-                    for (var c : promptWebDocs) {
-                        String docUrl = extractUrlOrFallback(c, evidIndex, false);
-                        evidenceDocs.add(new EvidenceAwareGuard.EvidenceDoc(docUrl, safeTitle(c), safeSnippet(c)));
-                        evidIndex++;
-                    }
-                }
-                if (useRag && promptVectorDocs != null) {
-                    for (var c : promptVectorDocs) {
-                        String docUrl = extractUrlOrFallback(c, evidIndex, true);
-                        evidenceDocs.add(new EvidenceAwareGuard.EvidenceDoc(docUrl, safeTitle(c), safeSnippet(c)));
-                        evidIndex++;
-                    }
-                }
+                int evidIndex = appendEvidenceDocs(evidenceDocs,
+                        useWeb ? promptWebDocs : null, useRag ? promptVectorDocs : null);
                 var characterEvidence = characterDocument == null ? null : new EvidenceAwareGuard.EvidenceDoc(
                         characterDocument.metadata().getString("url"),
                         characterDocument.metadata().getString("title"),
@@ -5105,7 +4997,7 @@ public class ChatWorkflow {
                         verified = "evidence_needed: clean evidence unavailable / verify containment and retrieval evidence";
                     } else {
 
-                    // 1) 珥덉븞 而ㅻ쾭由ъ? 蹂댁젙 (湲곗〈 ensureCoverage 濡쒖쭅 ?좎?)
+                    // 이미 공개한 초안에는 이 단계의 근거 보완을 다시 적용하지 않는다.
                     if (!alreadyStreamedPublic && !evidenceDocs.isEmpty()) {
                         java.util.function.Function<RouteSignal, ChatModel> escalation =
                                 s -> modelRouter.route("PAIRING", "HIGH", vp.hint(), 2048, effectiveRequestedModelFinal);
@@ -5124,7 +5016,7 @@ public class ChatWorkflow {
                         }
                     }
 
-                    // 2) ?쒖꽑1/?쒖꽑2 GuardAction 湲곕컲 理쒖쥌 ?먮떒
+                    // 검사 전 초안을 보관하고 GuardAction별 후속 처리를 나눈다.
                     final String draftBeforeGuard = verified;
                     try {
                         // Ground the scorecard in the same post-containment evidence used by the guard.
@@ -5197,11 +5089,11 @@ public class ChatWorkflow {
 
                     switch (decision.action()) {
                         case ALLOW -> {
-                            // ?쒖꽑1: ?듬? ?ъ슜 + 硫붾え由?媛뺥솕 ?덉슜
+                            // 통과한 초안을 사용하며 메모리 기록은 최종 판정에 맡긴다.
                             verified = decision.finalDraft();
                         }
                         case ALLOW_NO_MEMORY -> {
-                            // ?쒖꽑2: ?듬? ?ъ슜, 硫붾え由?媛뺥솕 湲덉?
+                            // 초안은 사용하되 이 경로의 메모리 기록은 금지한다.
                             finalAnswerMemoryDeniedByPolicy = true;
                             String out = decision.finalDraft();
                             // If this is a citations-detour case, try a one-shot cheap web retry to recover
@@ -5237,15 +5129,15 @@ public class ChatWorkflow {
                                 break;
                             }
                             finalAnswerFallbackApplied = true;
-                            // Prompt 臾몄옄?댁쓣 吏곸젒 議곕┰?섏? ?딅뒗??
-                            // Evidence 湲곕컲 ?듬? 而댄룷?濡??ъ옉?깊븳??
+                            // 이미 수집한 근거로 답변을 다시 구성한다.
+
                             log.debug("[ChatWorkflow] GuardAction: REWRITE -> evidence-only answer composer");
                             verified = composeEvidenceOnlyAnswer(evidenceDocs, finalQuery);
                         }
                         case BLOCK -> {
                             finalAnswerFallbackApplied = true;
                             finalAnswerGuardBlocked = true;
-                            // ?듬? 李⑤떒: STRIKE/?뺤텞/?고쉶 ?곹솴?대㈃ '?덉쟾??????듬?'?쇰줈 ?섎졃
+                            // 차단 시 우회·신속 처리·압축 조건에 맞는 대체 응답 경로를 선택한다.
                             if (sig.bypassMode() || sig.strikeMode() || sig.compressionMode()
                                     || (hints != null && hints.isBypassMode())) {
                                 verified = bypassRoutingService.renderSafeAlternative(
@@ -5255,7 +5147,7 @@ public class ChatWorkflow {
                                         sig);
                                 log.debug("[ChatService] GuardAction: BLOCK -> BypassRouting ({})", sig.modeLabel());
                             } else {
-                                // 湲곕낯: guard媛 留뚮뱺 safe draft ?좎?
+                                // 일반 차단 경로에서는 검사기가 반환한 최종 문구를 유지한다.
                                 verified = decision.finalDraft();
                                 log.debug("[ChatService] GuardAction: BLOCK -> Guard finalDraft");
                             }
@@ -5265,7 +5157,7 @@ public class ChatWorkflow {
                         }
                     }
 
-                    // 3) [FAIL-SAFE] 理쒖쥌 ?묐떟 吏곸쟾 寃利?
+                    // [FAIL-SAFE] 실제 근거가 있는데도 자료 부족 문구만 남았는지 점검한다.
                     if (!weakDraftDeferred && evidenceDocs != null
                             && !evidenceDocs.isEmpty()
                             && com.example.lms.service.guard.EvidenceAwareGuard.looksNoEvidenceTemplate(verified)) {
@@ -5300,7 +5192,7 @@ public class ChatWorkflow {
 
         final boolean recoverWeakDraft = weakDraftDeferred && !finalAnswerGuardBlocked
                 && !lateUnattributedEvidenceAdded;
-        // ?쇄뼹??[RESCUE LOGIC PHASE 2] 理쒖쥌 ?뚰뵾 ?듬? 媛뺤젣 ?꾪솚 ?쇄뼹??
+        // [RESCUE LOGIC PHASE 2] 웹·벡터 근거로 생성 실패 답변을 복구할 수 있는지 확인한다.
         boolean hasAnyEvidence = (useWeb && topDocs != null && !topDocs.isEmpty())
                 || (useRag && vectorDocs != null && !vectorDocs.isEmpty());
         if (!recoverWeakDraft && hasAnyEvidence && isDefinitiveFailure(verified)) {
@@ -5315,8 +5207,8 @@ public class ChatWorkflow {
                     rescueNo,
                     rescueQueryHash,
                     finalQuery == null ? 0 : finalQuery.length());
-            log.info("[Rescue]#{}, visionMode={}, ?듬???'?뺣낫 遺議? ?⑦꽩?쇰줈 ?먮퀎?섏뿀?쇰굹 利앷굅媛 議댁옱??"
-                    + "(useWeb={}, topDocs={}, useRag={}, vectorDocs={}). EvidenceComposer濡?媛뺤젣 ?꾪솚?⑸땲?? (queryHash={})",
+            log.info(ChatWorkflowMessages.RESCUE_EVIDENCE_LOG
+                    + ChatWorkflowMessages.RESCUE_COMPOSER_LOG,
                     rescueNo,
                     visionMode,
                     useWeb, (topDocs != null ? topDocs.size() : 0),
@@ -5325,53 +5217,35 @@ public class ChatWorkflow {
 
             java.util.List<com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc> rescueDocs = new java.util.ArrayList<>();
             try {
-                int _idx = 1;
-                if (useWeb && topDocs != null) {
-                    for (var c : topDocs) {
-                        rescueDocs.add(new com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc(
-                                extractUrlOrFallback(c, _idx, false),
-                                safeTitle(c),
-                                safeSnippet(c)));
-                        _idx++;
-                    }
-                }
-                if (useRag && vectorDocs != null) {
-                    for (var c : vectorDocs) {
-                        rescueDocs.add(new com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc(
-                                extractUrlOrFallback(c, _idx, true),
-                                safeTitle(c),
-                                safeSnippet(c)));
-                        _idx++;
-                    }
-                }
+                appendEvidenceDocs(rescueDocs, useWeb ? topDocs : null, useRag ? vectorDocs : null);
                 rescueDocs = filterOfficialSourceEvidenceDocs(finalQuery, rescueDocs);
 
                 boolean lowRisk = isLowRiskDomain(rescueDocs);
                 verified = evidenceAnswerComposer.compose(finalQuery, rescueDocs, lowRisk);
                 if (verified != null) {
-                    log.debug("[Rescue]#{} 利앷굅 湲곕컲 ?듬? ?앹꽦 ?꾨즺 (length={})", rescueNo, verified.length());
+                    log.debug(ChatWorkflowMessages.RESCUE_COMPLETE_LOG, rescueNo, verified.length());
                 }
             } catch (Exception e) {
-                log.warn("[Rescue]#{} EvidenceComposer ?ㅽ뙣, Evidence 由ъ뒪?몃줈 Fallback ?쒕룄: {}", rescueNo, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length()));
-                // Fallback: 理쒖냼??利앷굅 紐⑸줉?대씪??蹂댁뿬二쇨린
+                log.warn(ChatWorkflowMessages.RESCUE_FALLBACK_LOG, rescueNo, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length()));
+                // 답변 조립에 실패하면 확보한 근거 목록으로 대체한다.
                 try {
                     com.example.lms.service.guard.EvidenceAwareGuard guard = evidenceAwareGuard;
                     verified = guard.degradeToEvidenceList(rescueDocs);
                 } catch (Exception e2) {
-                    // 理쒖쥌 Fallback
-                    log.warn("[Rescue]#{} Evidence 由ъ뒪???앹꽦???ㅽ뙣: {}", rescueNo, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e2)), String.valueOf(e2).length()));
-                    verified = "寃??寃곌낵媛 議댁옱?섎굹 ?듬? ?앹꽦???ㅽ뙣?덉뒿?덈떎. ?ㅼ떆 ?쒕룄??二쇱꽭??";
+                    // 근거 목록도 만들지 못하면 답변 생성 실패를 알린다.
+                    log.warn(ChatWorkflowMessages.RESCUE_FAILED_LOG, rescueNo, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e2)), String.valueOf(e2).length()));
+                    verified = ChatWorkflowMessages.RESCUE_FAILED;
                 }
             }
         } else if (!hasAnyEvidence && visionMode == VisionMode.FREE) {
-            // 利앷굅媛 ?녿뒗 寃쎌슦 FREE 紐⑤뱶?먯꽌??異붿륫/李쎌옉???섏? ?딄퀬 紐낆떆?곸쑝濡?'?뺣낫 ?놁쓬'?쇰줈 ?묐떟
+            // 근거가 없고 FREE 답변이 실패 문구이면 정보 부족 안내로 대체한다.
             if (isDefinitiveFailure(verified)) {
-                verified = "?뺣낫 ?놁쓬";
+                verified = ChatWorkflowMessages.NO_INFORMATION;
             }
         }
-        // ?꿎뼯??[END RESCUE LOGIC] ?꿎뼯??
+        // [END RESCUE LOGIC]
 
-        // ?? 6) 湲몄씠 寃利???議곌굔遺 1???뺤옣 ???????????????????????????
+        // 짧아야 하는 답변과 복구 대상 초안을 구분한 뒤 확장 여부를 정한다.
         String out = verified;
         // A compliant one-word reply should not enter recovery solely because it is short.
         boolean keepOptionalAtomicReply = verifyAnswer && dynamicAutoText && queryDomain == QueryDomain.GENERAL
@@ -5389,8 +5263,7 @@ public class ChatWorkflow {
                 && promotionResult.reason() == RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED
                 && !isDefinitiveFailure(out)
                 && com.example.lms.service.answer.ExactOutputContractGuard.matchesAtomicReply(userQuery, out);
-        // ??Weak-draft suppression: if output still looks empty/"?뺣낫 ?놁쓬", degrade to
-        // evidence list instead of leaking
+        // 미흡한 초안에 근거가 있으면 답변을 다시 구성하고, 실패하면 근거 목록을 사용한다.
         try {
             if (!recoverWeakDraft && !keepOptionalAtomicReply
                     && com.example.lms.service.guard.EvidenceAwareGuard.looksWeak(out)
@@ -5400,27 +5273,8 @@ public class ChatWorkflow {
                 if (hasWebEvidence || hasVectorEvidence) {
                     finalAnswerFallbackApplied = true;
                     java.util.List<com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc> _ev = new java.util.ArrayList<>();
-                    int _i = 1;
-                    if (hasWebEvidence) {
-                        for (var d : topDocs) {
-                            String docUrl = extractUrlOrFallback(d, _i, false);
-                            _ev.add(new com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc(
-                                    docUrl,
-                                    safeTitle(d),
-                                    safeSnippet(d)));
-                            _i++;
-                        }
-                    }
-                    if (hasVectorEvidence) {
-                        for (var d : vectorDocs) {
-                            String docUrl = extractUrlOrFallback(d, _i, true);
-                            _ev.add(new com.example.lms.service.guard.EvidenceAwareGuard.EvidenceDoc(
-                                    docUrl,
-                                    safeTitle(d),
-                                    safeSnippet(d)));
-                            _i++;
-                        }
-                    }
+                    appendEvidenceDocs(_ev, hasWebEvidence ? topDocs : null,
+                            hasVectorEvidence ? vectorDocs : null);
                     _ev = filterOfficialSourceEvidenceDocs(finalQuery, _ev);
                     boolean lowRisk = isLowRiskDomain(_ev);
                     try {
@@ -5505,37 +5359,35 @@ public class ChatWorkflow {
                 && SearchDecisionService.hasRecencyIntent(userQuery)
                 && NoEvidenceChatFallback.isFeatureSelectionRequest(userQuery);
         // Leave optional expansion out of a turn already scheduled for grounded recovery.
-        final String expansionSuppression = recoverWeakDraft ? "grounded_coverage_recovery"
-                : verifyCurrentFeatureDraft && req.getPolish() == null && !vp.deepish()
-                        && StringUtils.hasText(instrTxt) && instrTxt.contains("\n### CURRENT FEATURE RECOMMENDATIONS\n")
-                        ? "compact_current_feature_draft"
-                : deferAutomaticExpansion ? "bound_recommendation_verification"
-                : deferRetainedExpansion ? "retained_topic_verification"
-                : deferOfficialRecapExpansion(req, verifyAnswer, retainedOfficialQuestion) ? "retained_official_verification"
-                : Boolean.FALSE.equals(req.getPolish()) ? "polish_disabled"
-                : compactAttachmentAnswer ? "scoped_attachment"
-                : casualGreetingNoEvidenceIntent
+        final boolean currentFeatureRecommendationsApplied = instructionResult.currentFeatureRecommendationsApplied();
+        final boolean expansionVerification = verifyAnswer;
+        final String expansionSuppression = ChatWorkflowExpansionPolicy.first(
+                () -> recoverWeakDraft ? "grounded_coverage_recovery" : null,
+                () -> verifyCurrentFeatureDraft && req.getPolish() == null && !vp.deepish()
+                        && currentFeatureRecommendationsApplied
+                        ? "compact_current_feature_draft" : null,
+                () -> deferAutomaticExpansion ? "bound_recommendation_verification" : null,
+                () -> deferRetainedExpansion ? "retained_topic_verification" : null,
+                () -> deferOfficialRecapExpansion(req, expansionVerification, retainedOfficialQuestion)
+                        ? "retained_official_verification" : null,
+                () -> Boolean.FALSE.equals(req.getPolish()) ? "polish_disabled" : null,
+                () -> compactAttachmentAnswer ? "scoped_attachment" : null,
+                () -> casualGreetingNoEvidenceIntent
                         || (directRetrievalOffMode && (assistantCapabilityQuestion
                                 || NoEvidenceChatFallback.isCasualGreetingOnly(userQuery)))
-                        ? (dynamicDirectAnswer
-                                && !assistantCapabilityDirectMode
-                                && !sessionMemoryDirectMode
-                                && !conceptExplanationDirectMode
-                                && !assistantCapabilityQuestion
+                        ? (dynamicDirectAnswer && !assistantCapabilityDirectMode && !sessionMemoryDirectMode
+                                && !conceptExplanationDirectMode && !assistantCapabilityQuestion
                                 && !NoEvidenceChatFallback.isCasualGreetingOnly(userQuery)
-                                        ? "dynamic_direct_answer"
-                                        : "casual_greeting")
-                        : com.example.lms.service.answer.ExactOutputContractGuard
-                                .suppressesExpansion(userQuery)
-                                ? "exact_output_contract"
-                                : null;
+                                ? "dynamic_direct_answer" : "casual_greeting") : null,
+                () -> outputFormatConstrained
+                        ? "exact_output_contract" : null);
         if (expansionSuppression != null) {
             TraceStore.put("answer.expansion.skipped", expansionSuppression);
         }
         if (!alreadyStreamedPublic && allowsConversationExpansion(conversationFrame)
                 && expansionSuppression == null
                 && optionalWorkAllowed("expansion")
-                && lengthVerifier.isShort(out, vp.minWordCount())) {
+                && lengthVerifier.isShort(out, ctx.minWordCount() == null ? 0 : ctx.minWordCount())) {
             out = Optional.ofNullable(answerExpander.expandWithLc(out, vp, model)).orElse(out);
         }
         traceS8Integrity("postExpansion", finalQuery, out);
@@ -5543,14 +5395,15 @@ public class ChatWorkflow {
         // Evidence-aware regeneration guard (legacy) removed: the pipeline either
         // rewrites using evidence-only answers
         // or expands with the configured answerExpander.
-        // [Dual-Vision] View2 2李??⑥뒪
-        // - 湲곕낯: (GAME/SUBCULTURE)?먯꽌留?free idea
-        // - projection_agent.v1: GENERAL源뚯? ?뺤옣 + merge + final polish
+        // [Dual-Vision] 정책상 허용되는 경우에 보조 아이디어를 더한다.
+        // 일반 게임·서브컬처 경로와 지정 계획의 적용 조건을 각각 확인한다.
+        // projection_agent.v1 경로에서는 병합과 최종 정리도 시도한다.
         boolean factualRecommendation = (explicitRecommendation != null
                 || FollowUpTopicCarryoverHelper.bindRecommendationFollowUp(userQuery, carriedSubject) != null
                 || (explicitCorrection != null && explicitCorrection.facet() != null))
                 && !QueryTypeHeuristics.isExplicitCreativeRequest(userQuery);
-        if (!alreadyStreamedPublic && !recoverWeakDraft && !compactAttachmentAnswer && allowsConversationExpansion(conversationFrame)
+        if (!alreadyStreamedPublic && !recoverWeakDraft && !compactAttachmentAnswer
+                && !outputFormatConstrained && allowsConversationExpansion(conversationFrame)
                 && !factualRecommendation && explicitCorrection == null
                 && visionMode != VisionMode.STRICT
                 && (riskLevel == null || !"HIGH".equals(riskLevel))
@@ -5573,7 +5426,7 @@ public class ChatWorkflow {
 
                     if (StringUtils.hasText(creative)) {
                         if (projectionMergeService != null) {
-                            // merge() config瑜??쒖슜?섏?留? mergeDualView??2?몄옄留?諛쏆쑝誘濡?湲곕낯 援ы쁽 ?ъ슜
+                            // 두 초안을 병합한다. 뒤의 계획 조건에 따라 최종 정리를 시도한다.
                             out = projectionMergeService.mergeDualView(out, creative);
                             finalAnswerCreativeApplied = true;
                             if (freeIdeaCount != null) {
@@ -5626,8 +5479,8 @@ public class ChatWorkflow {
             }
         }
 
-        // ?? 7) ?꾩쿂由?媛뺥솕/由ы꽩 ??????????????????????????????????????
-        // (??긽 ??? - ?명꽣?됲꽣 + 湲곗〈 媛뺥솕 濡쒖쭅 蹂묓뻾 ?덉슜
+        // 웹 근거에서 요청 필드의 값을 직접 구성할 수 있으면 그 답변을 사용한다.
+
 
         try {
             String groundedFieldAnswer = composeOpenAiResponsesWebSearchFieldAnswer(
@@ -5643,7 +5496,7 @@ public class ChatWorkflow {
             ChatWorkflowTraceSuppressions.traceSuppressed("answer.exactFieldValue", ignore);
         }
 
-        // ???ㅼ젣 紐⑤뜽紐낆쑝濡?蹂닿퀬 (?ㅽ뙣 ???덉쟾 ?대갚)
+        // 성공한 호출의 모델 식별자를 우선하고, 없으면 라우터에서 확인한다.
         String modelUsed;
         try {
             LlmCallSuccess actualSuccess = primarySuccessRef.get();
@@ -5820,6 +5673,7 @@ public class ChatWorkflow {
                 && !finalAnswerPostProcessor.requiresWholeAnswer(userQuery)
                 && !com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(userQuery);
 
+        RagEvidenceMetadata soleVerifierWebPassage = null;
         boolean finalVerificationOutcomeKnown = false;
         boolean finalVerificationUnavailable = false;
         boolean finalVerificationReleaseBlocked = false;
@@ -6034,6 +5888,16 @@ public class ChatWorkflow {
                     && !verifyRetainedOfficial && !boundRecommendationRequired && standaloneRetainedSubject == null
                     && !allowAttributedRepair && currentOfficialSources.isEmpty();
             if (currentDefinitionVerificationAttempted) TraceStore.put("claimVerifier.definition.identityResolved", null);
+            // The plain verifier receives these exact inputs without independent source selections.
+            if (finalRetrievalReleaseContract.ragRequested() && !finalRetrievalReleaseContract.ragRequired()
+                    && observedOptionalVectorPolicySkip()
+                    && !recoverWeakDraft && !verifyRetainedOfficial && !boundRecommendationRequired
+                    && standaloneRetainedSubject == null && !allowAttributedRepair && currentOfficialSources.isEmpty()
+                    && !currentDefinitionVerificationAttempted && officialSubsetPassages.isEmpty()
+                    && !verifyOrdinarySubsetCitations) {
+                soleVerifierWebPassage = soleWebPassageInVerifierInput(
+                        verifierEvidenceContext, verifierMemoryContext, verifierWebSources, citableEvidence);
+            }
             FactVerifierService.DetailedVerificationResult verification = recoverWeakDraft
                     ? verifier.verifyDetailed(bareDocumentOverview && documentQuestion != null ? documentQuestion : finalQuery,
                             verifierEvidenceContext, "", draft,
@@ -6487,6 +6351,11 @@ public class ChatWorkflow {
         }
         FinalVerificationReleaseDecision baseReleaseDecision = releaseDecision;
         RetrievalLaneReceipts finalLaneReceipts = currentRetrievalLaneReceipts(req, finalRetrievalReleaseContract, promptLocalDocs);
+        if (finalLaneReceipts.optionalVectorSkipConfirmed() && finalLaneReceipts.web() == LaneOutcome.MISSING
+                && hasMatchingSuppliedWebEvidence(approvedToolWebEvidence, citableEvidence)) {
+            finalLaneReceipts = new RetrievalLaneReceipts(LaneOutcome.EVIDENCE_AVAILABLE,
+                    finalLaneReceipts.vector(), finalLaneReceipts.local(), true);
+        }
         // Fallbacks may replace citableEvidence; preserve the final policy's post-fallback view.
         EvidenceReleaseState evidenceReleaseState = casualGreetingNoEvidenceIntent
                 ? EvidenceReleaseState.NOT_APPLICABLE
@@ -6494,6 +6363,12 @@ public class ChatWorkflow {
                 : deriveEvidenceReleaseState(promotionResult, citableEvidence,
                         lateUnattributedEvidenceAdded, finalRetrievalReleaseContract, finalLaneReceipts,
                         evidenceScopeBound, evidenceReleaseRequired);
+        boolean optionalRagSkip = evidenceReleaseState == EvidenceReleaseState.OPTIONAL_RAG_SKIPPED;
+        if (optionalRagSkip && (unresolvedEntityIdentity
+                || (baseReleaseDecision.releasedEvidence().isEmpty()
+                && (soleVerifierWebPassage == null || !citableEvidence.equals(List.of(soleVerifierWebPassage)))))) {
+            evidenceReleaseState = EvidenceReleaseState.METADATA_INCOMPLETE;
+        }
         releaseDecision = applyEvidenceReleasePolicy(
                 baseReleaseDecision,
                 evidenceReleaseState,
@@ -6503,6 +6378,7 @@ public class ChatWorkflow {
                 promotionResult,
                 finalRetrievalReleaseContract,
                 finalLaneReceipts, citableEvidence);
+        if (optionalRagSkip) citableEvidence = releaseDecision.releasedEvidence();
         if (retainedOfficialVerificationAccepted && !evidenceReleaseRequired && !evidenceScopeBound
                 && !lateUnattributedEvidenceAdded && !draftRecoveryAccepted
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
@@ -6738,7 +6614,7 @@ public class ChatWorkflow {
             out = withGeneralKnowledgeNotice(userQuery, out);
         }
         if (!protectedBaseContent && !releaseDecision.evidencePolicyApplied()) {
-            out = appendFinalEvidenceOnce(
+            out = compactAttachmentAnswer ? out : appendFinalEvidenceOnce(
                     out,
                     topDocs,
                     vectorDocs,
@@ -6887,6 +6763,9 @@ public class ChatWorkflow {
                 ChatWorkflowTraceSuppressions.traceSuppressed("finalAnswer.citationPostprocess", citationPostprocessFailure);
             }
         }
+        // Publish bindings from the released prose after all answer transformations.
+        visibleEvidenceMetadata = filterCitedEvidence(out,
+                protectedBaseContent ? null : userQuery, visibleEvidenceMetadata);
         try {
             TraceStore.put("finalAnswer.bodyMissing", bodyMissing);
             TraceStore.put("finalAnswer.memorySaveAllowed", finalized.memorySaveAllowed());
@@ -6970,7 +6849,7 @@ public class ChatWorkflow {
             log.debug("[FinalAnswer] memory save skipped reason={}", finalized.memoryDenyReason());
         }
 
-        // ?? Needle probe outcome reward (does needle evidence actually contribute?) ??
+        // 추가 탐색 자료가 최종 답변에 기여했는지 평가한다.
         throwIfCancelled(sessionIdLong);
         if (needleExecuted && needleContributionEvaluator != null) {
             try {
@@ -6996,7 +6875,7 @@ public class ChatWorkflow {
             }
         }
 
-        // 利앷굅 吏묓빀 ?뺣━
+        // 사용한 근거 종류 집계; 공개 인용 개수는 별도로 계산
         java.util.LinkedHashSet<String> evidence = new java.util.LinkedHashSet<>();
         if (useWeb && !topDocs.isEmpty())
             evidence.add("WEB");
@@ -7042,7 +6921,7 @@ public class ChatWorkflow {
         org.slf4j.LoggerFactory.getLogger("rag.pipeline").debug(
                 "[rag-pipeline] stage=final-response elapsedMs={} characters={} evidenceCount={}",
                 responseStageMs, out == null ? 0 : out.length(), evidence.size());
-        clearCancel(sessionIdLong); // ??異붽?
+        clearCancel(sessionIdLong); // 세션 취소 표시 정리
 
         throwIfCancelled(sessionIdLong);
         if (relationReasoning != null) relationReasoning.publish(visibleEvidenceMetadata);
@@ -7144,23 +7023,17 @@ public class ChatWorkflow {
                 providerCompletion(finalGeneration, out, releaseDecision.releaseAllowed() && !finalAnswerFallbackApplied),
                 reusePriorWebEvidence, verifiedCurrentNormativeAnswer && priorWebEvidence.isEmpty()
                         && hasSingleVerifiedNormativeSource(retainedWeb));
-    } // ??硫붿꽌???? ?먥쁾??諛섎뱶???ル뒗 以묎큵???뺤씤
+    }
 
-    /**
-     * Final safety net for the chat pipeline: prevent 'silent empty' answers.
-     *
-     * <p>
-     * When the final answer becomes blank (e.g., LLM transient EMPTY/blank), SSE
-     * streaming
-     * emits no tokens and the client may appear frozen. This guard ensures we
-     * always
-     * return a non-empty response by stepping down to an evidence-only answer (when
-     * available).
-     */
     // =========================================================================
     // [SECTION 3] Retrieval/evidence processing
     // Future extraction candidate: RetrievalResultProcessor.
     // =========================================================================
+    /**
+     * 최종 답변의 근거 부록을 구성한다. 출력 형식 계약상 확장이 금지되면 원문을 유지한다.
+     * 근거 귀속 서비스가 있으면 승격된 근거를 사용하고, 없으면 기존 참조 구성기로 위임한다.
+     * 부록 구성 중 오류가 발생하면 원래 답변을 반환한다.
+     */
     private String appendFinalEvidenceOnce(
             String answer,
             java.util.List<dev.langchain4j.rag.content.Content> topDocs,
@@ -7170,7 +7043,7 @@ public class ChatWorkflow {
             java.util.List<RagEvidenceMetadata> citableEvidence) {
         if (ChatRunExecutionContext.isProviderOriginalTextRequired()) return answer;
         try {
-            if (com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(finalQuery)) {
+            if (ChatWorkflowOutputContract.suppressesExpansion(finalQuery)) {
                 TraceStore.put("rag.evidence.appendix.skipped", "exact_output_contract");
                 return answer;
             }
@@ -7192,6 +7065,17 @@ public class ChatWorkflow {
         }
     }
 
+    /**
+     * Final safety net for the chat pipeline: prevent 'silent empty' answers.
+     *
+     * <p>
+     * When the final answer becomes blank (e.g., LLM transient EMPTY/blank), SSE
+     * streaming
+     * emits no tokens and the client may appear frozen. This guard ensures we
+     * always
+     * return a non-empty response by stepping down to an evidence-only answer (when
+     * available).
+     */
     private String emptyAnswerGuard(
             String out,
             String finalQuery,
@@ -7216,8 +7100,7 @@ public class ChatWorkflow {
                     continue;
                 if (evidenceDocs.size() >= 8)
                     break;
-                String url = extractUrlOrFallback(c, idx, false);
-                evidenceDocs.add(new EvidenceAwareGuard.EvidenceDoc(url, safeTitle(c), safeSnippet(c)));
+                evidenceDocs.add(toEvidenceDoc(c, idx, false));
                 idx++;
             }
         }
@@ -7229,8 +7112,7 @@ public class ChatWorkflow {
                     continue;
                 if (evidenceDocs.size() >= 8)
                     break;
-                String url = extractUrlOrFallback(c, idx, true);
-                evidenceDocs.add(new EvidenceAwareGuard.EvidenceDoc(url, safeTitle(c), safeSnippet(c)));
+                evidenceDocs.add(toEvidenceDoc(c, idx, true));
                 idx++;
             }
         }
@@ -7278,11 +7160,8 @@ public class ChatWorkflow {
     }
 
     /**
-     * EvidenceAwareGuard媛 REWRITE瑜??붿껌?덉쓣 ?? LLM???ы샇異쒗븯吏 ?딄퀬
-     * ?대? ?섏쭛??evidence(snippets)留뚯쑝濡?蹂댁닔?곸씤 ?듬???援ъ꽦?⑸땲??
-     * <p>
-     * - Guard媛 "利앷굅 而ㅻ쾭由ъ? 遺議????먮떒??寃쎌슦?먮쭔 ?ъ슜
-     * - ?꾪뿕?꾧? ??? ?꾨찓??寃뚯엫/?꾪궎/而ㅻ??덊떚 ???먯꽌??臾멸뎄瑜??꾪솕
+     * 추가 생성 호출 없이 수집한 근거로 답변을 구성한다.
+     * 근거 출처로 판단한 위험 수준을 답변 조립기에 전달한다.
      */
     private String composeEvidenceOnlyAnswer(java.util.List<EvidenceAwareGuard.EvidenceDoc> evidenceDocs,
             String query) {
@@ -7290,22 +7169,18 @@ public class ChatWorkflow {
             boolean lowRisk = isLowRiskDomain(evidenceDocs);
             if (evidenceAnswerComposer == null) {
                 // Should not happen (DI), but fail-soft.
-                return "寃?됰맂 ?먮즺瑜?諛뷀깢?쇰줈 ?뺣━?덉쑝?? ?듬? 而댄룷?媛 ?놁뼱 ?붿빟??援ъ꽦?섏? 紐삵뻽?듬땲??";
+                return ChatWorkflowMessages.COMPOSER_UNAVAILABLE;
             }
             return evidenceAnswerComposer.compose(query, evidenceDocs, lowRisk);
         } catch (Exception e) {
-            ChatWorkflowTraceSuppressions.traceSuppressed("evidenceOnly.compose", e); return "寃??寃곌낵媛 異⑸텇?섏? ?딆븘 ?듬???援ъ꽦?섍린 ?대졄?듬땲??";
+            ChatWorkflowTraceSuppressions.traceSuppressed("evidenceOnly.compose", e); return ChatWorkflowMessages.COMPOSE_FAILED;
         }
     }
 
     /**
-     * Guard detour媛 insufficient citations濡??⑥뼱吏?耳?댁뒪???쒗빐??
-     * user ?ъ쭏臾??놁씠 citationMin??梨꾩슦湲??꾪븳 "cheap retry"瑜?1???쒕룄?⑸땲??
-     *
-     * ?꾨왂:
-     * - finalQuery??site: ?뚰듃瑜?1媛?遺숈뿬 webSearchRetriever瑜???踰????몄텧
-     * - ?덈줈??EvidenceDoc瑜??⑹퀜 citationMin??留뚯”?섎㈃ evidence-only ?듬??쇰줈 利됱떆 蹂듭썝
-     * - ?ㅽ뙣?섎㈃ null (湲곗〈 detour 硫붿떆吏 ?좎?)
+     * 인용 부족 시 허용된 검색 예산 안에서 근거를 보강하고 재작성 또는 근거 답변을 시도한다.
+     * 사이트별 검색을 여러 번 시도할 수 있으며, 대체 문구와 미귀속 근거 추가 여부를 함께 반환한다.
+     * 복구 문구가 없더라도 근거가 추가됐는지는 별도로 전달한다.
      */
 
     private DetourRetryResult tryDetourCheapRetry(
@@ -7557,53 +7432,8 @@ public class ChatWorkflow {
     }
 
     private List<String> chooseDetourRetrySites(String query, QueryDomain queryDomain) {
-        final int maxSites = Math.max(1, this.detourCheapRetryMaxSites);
-
-        LinkedHashSet<String> out = new LinkedHashSet<>();
-        String primary = chooseDetourRetrySite(query, queryDomain);
-        if (primary != null && !primary.isBlank()) {
-            out.add(normalizeSiteHint(primary));
-        }
-
-        String q = (query == null) ? "" : query;
-        String qLower = q.toLowerCase(Locale.ROOT);
-        boolean hasKorean = q.codePoints().anyMatch(cp -> cp >= 0xAC00 && cp <= 0xD7A3);
-
-        // Intent-specific high-signal sites
-        boolean genshin = q.contains("?먯떊") || qLower.contains("genshin");
-        if (genshin) {
-            out.add("hoyolab.com");
-            out.add("hoyoverse.com");
-        }
-
-        if (queryDomain == QueryDomain.GAME || queryDomain == QueryDomain.SUBCULTURE) {
-            out.add("namu.wiki");
-            out.add("wikipedia.org");
-        } else if (queryDomain == QueryDomain.STUDY) {
-            out.add("docs.oracle.com");
-            out.add("developer.mozilla.org");
-            out.add("docs.spring.io");
-            out.add("github.com");
-        } else if (queryDomain == QueryDomain.GENERAL) {
-            out.add("wikipedia.org");
-            out.add("terms.naver.com");
-        }
-
-        if (hasKorean) {
-            out.add("terms.naver.com");
-            out.add("namu.wiki");
-        }
-        out.add("wikipedia.org");
-
-        // Configured site hints (lowest priority)
-        for (String s : parseCsv(this.detourCheapRetrySiteHintsCsv)) {
-            out.add(normalizeSiteHint(s));
-        }
-
-        return out.stream()
-                .filter(s -> s != null && !s.isBlank())
-                .limit(maxSites)
-                .collect(Collectors.toList());
+        return new DetourRetrySites(officialDomainsCsv, detourCheapRetrySiteHintsCsv, detourCheapRetryMaxSites)
+                .choose(query, queryDomain);
     }
 
     /**
@@ -7667,39 +7497,6 @@ public class ChatWorkflow {
         return "(" + String.join(" OR ", cleaned) + ")";
     }
 
-    private static String normalizeSiteHint(String site) {
-        if (site == null) {
-            return "";
-        }
-        String s = site.trim();
-        if (s.startsWith("site:")) {
-            s = s.substring("site:".length());
-        }
-        s = s.replace("https://", "").replace("http://", "");
-        while (s.endsWith("/")) {
-            s = s.substring(0, s.length() - 1);
-        }
-        return s;
-    }
-
-    private static List<String> parseCsv(String csv) {
-        if (csv == null || csv.isBlank()) {
-            return List.of();
-        }
-        String[] parts = csv.split(",");
-        List<String> out = new ArrayList<>();
-        for (String p : parts) {
-            if (p == null) {
-                continue;
-            }
-            String s = p.trim();
-            if (!s.isBlank()) {
-                out.add(s);
-            }
-        }
-        return out;
-    }
-
     private String tryDetourCheapRetryLlmRegen(
             String finalQuery,
             String draftBeforeGuard,
@@ -7752,55 +7549,13 @@ public class ChatWorkflow {
         String system;
         String user;
         if (forceEscalate) {
-            system = """
-                    ??븷: ?뱀떊? '洹쇨굅 湲곕컲 ?듬? ?묒꽦湲??낅땲??
-                    紐⑺몴: ?ъ슜??吏덈Ц?????'?듭떖 ?듬?'???묒꽦?섎릺, ?꾨옒 '洹쇨굅 紐⑸줉'???덈뒗 ?뺣낫留??ъ슜?섏꽭??
+            system = ChatWorkflowMessages.EVIDENCE_SYSTEM;
 
-                    洹쒖튃:
-                    - 洹쇨굅 紐⑸줉???녿뒗 ?덈줈???ъ떎/?섏튂/?좎쭨瑜?異붽??섏? 留덉꽭??
-                    - 遺덊솗?ㅽ븯嫄곕굹 洹쇨굅媛 遺議깊븳 遺遺꾩? ??젣?섍굅??'洹쇨굅 遺議??쇰줈 ?쒖떆?섏꽭??
-                    - 媛?臾몄옣/??ぉ ?앹뿉 洹쇨굅 踰덊샇瑜?[n] ?뺤떇?쇰줈 ?몃씪???몄슜?섏꽭?? (n? 洹쇨굅 紐⑸줉 踰덊샇)
-                    - 異쒕젰? 媛꾧껐?섍쾶: (1) ?듭떖 ?듬? (2) 二쇱슂 ?ъ씤??遺덈┸)
-                    - 理쒖쥌 ?듬?留?異쒕젰?섏꽭?? (?ㅻ챸/?ш낵/硫뷀? 肄붾찘??湲덉?)
-                    """;
-
-            user = """
-                    ?ъ슜??吏덈Ц:
-                    %s
-
-                    李멸퀬 珥덉븞(?덈떎硫?:
-                    %s
-
-                    洹쇨굅 紐⑸줉:
-                    %s
-
-                    ?붿껌: ??洹쇨굅 紐⑸줉留??ъ슜??理쒖쥌 ?듬????묒꽦??二쇱꽭??
-                    """.formatted(finalQuery, (draftBeforeGuard == null ? "" : draftBeforeGuard), evidenceBlock);
+            user = ChatWorkflowMessages.EVIDENCE_USER.formatted(finalQuery, (draftBeforeGuard == null ? "" : draftBeforeGuard), evidenceBlock);
         } else {
-            system = """
-                    ??븷: ?뱀떊? '珥덉븞 ?몄쭛湲??낅땲??
-                    紐⑺몴: ?꾨옒 '珥덉븞'??理쒕????좎??섎㈃?? ?쒓났??'洹쇨굅 紐⑸줉'留??ъ슜???ъ떎???뺤씤/?섏젙?섍퀬 ?몄슜???쎌엯?섏꽭??
+            system = ChatWorkflowMessages.EDIT_SYSTEM;
 
-                    洹쒖튃:
-                    - 洹쇨굅 紐⑸줉???녿뒗 ?덈줈???ъ떎/?섏튂/?좎쭨瑜?異붽??섏? 留덉꽭??
-                    - 遺덊솗?ㅽ븯嫄곕굹 洹쇨굅媛 遺議깊븳 遺遺꾩? ??젣?섍굅??'洹쇨굅 遺議??쇰줈 ?쒖떆?섏꽭??
-                    - 媛?臾몄옣/??ぉ ?앹뿉 洹쇨굅 踰덊샇瑜?[n] ?뺤떇?쇰줈 ?몃씪???몄슜?섏꽭?? (n? 洹쇨굅 紐⑸줉 踰덊샇)
-                    - 珥덉븞????臾몃떒/紐⑸줉 援ъ“瑜?媛?ν븳 ???좎??섏꽭??
-                    - 理쒖쥌 ?듬?留?異쒕젰?섏꽭?? (?ㅻ챸/?ш낵/硫뷀? 肄붾찘??湲덉?)
-                    """;
-
-            user = """
-                    ?ъ슜??吏덈Ц:
-                    %s
-
-                    珥덉븞:
-                    %s
-
-                    洹쇨굅 紐⑸줉:
-                    %s
-
-                    ?붿껌: ??珥덉븞??湲곕컲?쇰줈 理쒖쥌 ?듬????묒꽦??二쇱꽭??
-                    """.formatted(finalQuery, (draftBeforeGuard == null ? "" : draftBeforeGuard), evidenceBlock);
+            user = ChatWorkflowMessages.EDIT_USER.formatted(finalQuery, (draftBeforeGuard == null ? "" : draftBeforeGuard), evidenceBlock);
         }
 
         List<ChatMessage> msgs = buildPostOrchestrationPromptMessages(
@@ -7907,7 +7662,7 @@ public class ChatWorkflow {
             sb.append('[').append(i).append("] ");
             sb.append(title.isBlank() ? "(no title)" : title);
             if (!id.isBlank()) {
-                sb.append(" ??").append(id);
+                sb.append(ChatWorkflowMessages.EVIDENCE_ID_SEPARATOR).append(id);
             }
             if (!snippet.isBlank()) {
                 sb.append("\n    ").append(snippet);
@@ -7918,102 +7673,8 @@ public class ChatWorkflow {
         return sb.toString();
     }
 
-    private String chooseDetourRetrySite(String query, QueryDomain queryDomain) {
-        java.util.List<String> sites = new java.util.ArrayList<>();
 
-        // (1) 寃뚯엫 ?꾨찓?몄씠硫?officialDomains瑜??곗꽑 ?꾨낫濡?
-        if (queryDomain == QueryDomain.GAME && officialDomainsCsv != null && !officialDomainsCsv.isBlank()) {
-            for (String s : officialDomainsCsv.split(",")) {
-                if (s == null) {
-                    continue;
-                }
-                String t = s.trim();
-                if (t.isBlank()) {
-                    continue;
-                }
-                // site:???꾨찓?멸퉴吏留??덉슜 (path???쒓굅)
-                int slash = t.indexOf('/');
-                if (slash > 0) {
-                    t = t.substring(0, slash);
-                }
-                // ?덈Т ?쇰컲?곸씤 ?꾨찓???뚯뀥? ?쒖쇅 (?꾩슂 ??config濡?異붽?)
-                if (t.startsWith("youtube.") || t.equals("youtube.com") || t.equals("x.com")
-                        || t.equals("twitter.com")) {
-                    continue;
-                }
-                if (t.contains(".")) {
-                    sites.add(t);
-                }
-            }
-        }
 
-        // (2) 湲곕낯 ?꾨낫(?ㅼ젙媛?
-        for (String s : detourCheapRetrySiteHintsCsv.split(",")) {
-            if (s == null) {
-                continue;
-            }
-            String t = s.trim();
-            if (!t.isBlank()) {
-                // site: prefix媛 ?ㅼ뼱?ㅻ㈃ ?쒓굅
-                if (t.startsWith("site:")) {
-                    t = t.substring("site:".length());
-                }
-                sites.add(t);
-            }
-        }
-
-        // 湲곕낯媛?蹂닿컯 (config媛 鍮꾩뿀嫄곕굹 ?ㅽ깉?먯씪 ??
-        if (sites.isEmpty()) {
-            sites.add("wikipedia.org");
-            sites.add("namu.wiki");
-            sites.add("hoyolab.com");
-        }
-
-        String q = (query == null ? "" : query);
-        boolean hasHangul = q.matches(".*[\uAC00-\uD7A3].*");
-        boolean genshin = q.contains("?먯떊") || q.toLowerCase().contains("genshin");
-
-        // ?곗꽑?쒖쐞: (?먯떊/寃뚯엫) -> (?쒓?) -> (?곷Ц)
-        if (genshin) {
-            for (String s : sites) {
-                if (s.contains("hoyolab") || s.contains("hoyoverse")) {
-                    return s;
-                }
-            }
-        }
-
-        if (hasHangul) {
-            for (String s : sites) {
-                if (s.contains("namu.wiki")) {
-                    return s;
-                }
-            }
-        }
-
-        for (String s : sites) {
-            if (s.contains("wikipedia.org")) {
-                return s;
-            }
-        }
-
-        // fallback: 泥??꾨낫
-        return sites.get(0);
-    }
-
-    /**
-     * ?몄뀡 ID(Object) ??Long 蹂?? "123" ?뺥깭留?Long, 洹몄쇅??null.
-     */
-
-    /**
-     * Extract URL from document metadata for EvidenceAwareGuard domain detection.
-     * Falls back to index-based ID if no URL/source found.
-     *
-     * @param doc    RAG/web content document (may contain metadata such as "url" or
-     *               "source")
-     * @param index  fallback numeric index when metadata is missing
-     * @param vector true if this is a vector/RAG document (uses "vector:" prefix)
-     * @return actual URL if available, otherwise fallback index-based string
-     */
     private static final Pattern URL_IN_TEXT = Pattern.compile("(https?://\\S+)", Pattern.CASE_INSENSITIVE);
     // Answer-side evidence marker: [W1], [V2], [D3]
     private static final Pattern EVIDENCE_MARKER_PATTERN = Pattern.compile("\\[(W|V|D)(\\d+)\\]");
@@ -8263,6 +7924,15 @@ public class ChatWorkflow {
         }
     }
 
+    /**
+     * 문서 메타데이터의 url/source를 우선 확인하고, 없으면 본문의 출처·링크·URL을 찾는다.
+     * URL을 얻지 못하면 문서 종류와 인덱스로 만든 대체 식별자를 반환한다.
+     *
+     * @param doc URL 또는 출처를 찾을 RAG/웹 문서; null이면 대체 식별자 사용
+     * @param index URL이 없을 때 사용할 숫자 인덱스
+     * @param vector 벡터 문서이면 대체 식별자에 vector: 접두사 사용
+     * @return 찾은 URL 또는 인덱스 기반 대체 식별자
+     */
     private static String extractUrlOrFallback(dev.langchain4j.rag.content.Content doc, int index, boolean vector) {
         String fallback = vector ? "vector:" + index : String.valueOf(index);
         if (doc == null) {
@@ -8276,7 +7946,7 @@ public class ChatWorkflow {
             try {
                 var metadata = segment.metadata();
                 if (metadata != null) {
-                    // LangChain4j 1.0.1: Metadata#get(...) is not available ??use getString(...)
+                    // 메타데이터의 url을 먼저 읽고 비어 있으면 source를 확인한다.
                     String url = metadata.getString("url");
                     if (url == null || url.isBlank()) {
                         url = metadata.getString("source");
@@ -8337,13 +8007,7 @@ public class ChatWorkflow {
     }
 
     /**
-     * ?듬? ?띿뒪?몄뿉 ?ы븿??[W1]/[V2]/[D3] ?몄슜 留덉빱瑜??ㅼ젣 URL/?쒕ぉ 紐⑸줉?쇰줈 "李멸퀬 ?먮즺" ?뱀뀡??遺숈씤??
-     *
-     * <ul>
-     * <li>留덉빱媛 ?대? ?덉?留?"李멸퀬 ?먮즺" 紐⑸줉???녿뒗 寃쎌슦(=?ㅼ??ㅽ듃?덉씠???꾨씫)瑜?蹂댁셿</li>
-     * <li>留덉빱媛 ?녿뜑?쇰룄 evidence媛 ?덉쑝硫??곸쐞 1~3媛쒕? ?몄텧(怨쇰룄??湲몄씠 諛⑹?)</li>
-     * <li>UI媛 留덉빱瑜?蹂꾨룄濡??뚮뜑留곹븯?붾씪???щ엺??吏곸젒 ?뺤씤 媛?ν븳 理쒖냼 異쒖쿂 留듯븨???쒓났</li>
-     * </ul>
+     * 참조 목록 보완 호출에 검색 질의가 없으면 null을 전달한다.
      */
     private static String appendEvidenceReferencesIfNeeded(
             String answer,
@@ -8427,11 +8091,18 @@ public class ChatWorkflow {
         }
     }
 
+    /**
+     * 답변의 인용 표식에 대응하는 웹·벡터 근거의 참조 목록을 보완한다.
+     * 기존 참조 부록이 있으면 유지하고, 공식 출처를 요구한 질의는 후보를 먼저 제한한다.
+     * 사용할 URL을 정제·중복 제거하며, 인용 표식이 맞지 않으면 상위 근거로 보완한다.
+     */
     private static String appendEvidenceReferencesIfNeeded(
             String answer,
             java.util.List<dev.langchain4j.rag.content.Content> webDocs,
             java.util.List<dev.langchain4j.rag.content.Content> vectorDocs,
             String referenceQuery) {
+
+        if (ChatWorkflowOutputContract.suppressesExpansion(referenceQuery)) return answer;
 
         if (answer == null || answer.isBlank()) {
             return answer;
@@ -8475,6 +8146,21 @@ public class ChatWorkflow {
             used.add(m.group(1) + m.group(2));
         }
 
+        java.util.Map<Integer, String> explicitWebUrls = new java.util.HashMap<>();
+        java.util.Set<String> citedWeb = java.util.Set.of();
+        if (hasWeb && !used.isEmpty()) {
+            java.util.List<RagEvidenceMetadata> webBindings = new java.util.ArrayList<>();
+            for (int i = 0; i < referenceWebDocs.size(); i++) {
+                int idx = i + 1;
+                String url = sanitizeEvidenceReferenceUrl(extractUrlOrFallback(referenceWebDocs.get(i), idx, false));
+                if (url == null || url.isBlank()) continue;
+                explicitWebUrls.put(idx, url);
+                webBindings.add(new RagEvidenceMetadata("W" + idx, "WEB", null, url,
+                        null, null, null, idx, null, null));
+            }
+            citedWeb = FinalAnswerPostProcessor.citedWebMarkers(trimmed, referenceQuery, webBindings);
+        }
+
         int maxLines = used.isEmpty() ? 3 : 12;
         java.util.List<String> lines = new java.util.ArrayList<>();
         java.util.Set<String> seenUrls = new java.util.LinkedHashSet<>();
@@ -8484,12 +8170,14 @@ public class ChatWorkflow {
             for (int i = 0; i < referenceWebDocs.size() && lines.size() < maxLines; i++) {
                 int idx = i + 1;
                 String marker = "W" + idx;
-                if (!used.isEmpty() && !used.contains(marker)) {
+                if (!used.isEmpty() && !citedWeb.contains(marker)) {
                     continue;
                 }
 
                 dev.langchain4j.rag.content.Content d = referenceWebDocs.get(i);
-                String url = sanitizeEvidenceReferenceUrl(extractUrlOrFallback(d, idx, false));
+                String url = used.isEmpty()
+                        ? sanitizeEvidenceReferenceUrl(extractUrlOrFallback(d, idx, false))
+                        : explicitWebUrls.get(idx);
                 if (url == null || url.isBlank() || !seenUrls.add(url)) {
                     continue;
                 }
@@ -8531,10 +8219,10 @@ public class ChatWorkflow {
             }
         }
 
-        // If markers exist but nothing matched (index mismatch etc.), show the top
-        // source as a fail-soft reference.
+        // An unmatched explicit WEB citation must not promote an unrelated source.
+        // Preserve the no-marker WEB default and the existing vector-only fallback.
         if (lines.isEmpty()) {
-            if (hasWeb) {
+            if (hasWeb && used.isEmpty()) {
                 dev.langchain4j.rag.content.Content d = referenceWebDocs.get(0);
                 String url = sanitizeEvidenceReferenceUrl(extractUrlOrFallback(d, 1, false));
                 if (url != null && !url.isBlank()) {
@@ -8546,7 +8234,7 @@ public class ChatWorkflow {
                             ? ("- [W1] " + url)
                             : ("- [W1] " + title + " - " + url));
                 }
-            } else if (hasVec) {
+            } else if (!hasWeb && hasVec) {
                 dev.langchain4j.rag.content.Content d = referenceVectorDocs.get(0);
                 String url = sanitizeEvidenceReferenceUrl(extractUrlOrFallback(d, 1, true));
                 if (url != null && !url.isBlank()) {
@@ -8577,6 +8265,10 @@ public class ChatWorkflow {
         return RagEvidenceAttributionService.sanitizePublicUrl(raw);
     }
 
+    /**
+     * 세션 식별자를 문자열로 바꾸어 앞뒤 공백을 제거하고, 숫자로만 이루어졌으면 Long으로 변환한다.
+     * null 또는 숫자가 아닌 입력은 null을 반환한다. 숫자 범위 검사는 Long.valueOf에 맡긴다.
+     */
     private static Long parseNumericSessionId(Object raw) {
         if (raw == null)
             return null;
@@ -8593,15 +8285,15 @@ public class ChatWorkflow {
         return "";
     }
 
-    // (??젣) loadMemoryContext(/* ... */) - MemoryHandler濡??쇱썝??
+    // 단일 질문 호출도 공통 채팅 처리 경로에 위임한다.
 
-    /* ????????????????????????? BACKWARD-COMPAT ????????????????????????? */
+
 
     /**
-     * (?명솚?? ?몃? 而⑦뀓?ㅽ듃 ?놁씠 ?ъ슜?섎뜕 湲곗〈 ?쒓렇?덉쿂
+     * 질문 하나로 채팅을 시작한다. 요청 모델을 비워 기존 선택 경로에 맡긴다.
      */
 
-    /* ---------- ?몄쓽 one-shot ---------- */
+
     public ChatResult ask(String userMsg) {
         // Internal convenience entry-point: do not force the DTO's default model.
         // Let routing/config pick the best available default.
@@ -8663,7 +8355,7 @@ public class ChatWorkflow {
         }
     }
 
-    // 寃利??щ? 寃곗젙 ?ы띁
+    // 요청에서 검증 여부를 생략했을 때만 설정 기본값을 사용한다.
     // MERGE_HOOK:PROJ_AGENT::ORCH_VERIFY_STAGE_POLICY
     private boolean effectiveVerificationEnabled(Boolean flag) {
         return flag == null ? verificationEnabled : Boolean.TRUE.equals(flag);
@@ -8778,6 +8470,19 @@ public class ChatWorkflow {
         String rendered = renderedBody.strip();
         return rendered.equals(verifiedBody.strip()) || rendered.equals(
                 new OutputSanitizer().sanitize(verifiedBody).content().strip());
+    }
+
+    private static RagEvidenceMetadata soleWebPassageInVerifierInput(String context, String memory,
+            Map<String, ClaimVerifierService.WebPassage> webPassages, List<RagEvidenceMetadata> evidence) {
+        if (!StringUtils.hasText(context) || StringUtils.hasText(memory)
+                || webPassages.size() != 1 || evidence.size() != 1) return null;
+        RagEvidenceMetadata item = evidence.get(0);
+        if (item == null || !"WEB".equals(item.kind()) || item.attachment() != null) return null;
+        var passage = webPassages.get(item.marker());
+        if (passage == null || !Objects.equals(item.source(), passage.url())
+                || !StringUtils.hasText(passage.excerpt())) return null;
+        String row = "[" + item.marker() + "] " + passage.url() + "\n" + passage.excerpt();
+        return row.equals(context.strip()) ? item : null;
     }
 
     private static List<RagEvidenceMetadata> retainVerifiedSubsetCitations(String body,
@@ -9006,7 +8711,7 @@ public class ChatWorkflow {
     }
 
     private boolean verificationStageEnabled(ChatRequestDto req, OrchestrationSignals sig) {
-        Boolean flag = (req != null ? req.getUseVerification() : null); // null 媛??
+        Boolean flag = (req != null ? req.getUseVerification() : null); // 검증 옵션 생략과 명시적 비활성화를 구분
         boolean enabled = effectiveVerificationEnabled(flag);
         if (!enabled) {
             return false;
@@ -9891,7 +9596,7 @@ public class ChatWorkflow {
                                 dto.getMaxTokens(),
                                 callTimeoutBudgetSeconds,null,observedContext);
             } catch (IllegalStateException guard) {
-                // Fail-soft: ProviderGuard(?? OpenAI ???놁쓬)濡??숈쟻 ?ъ깮?깆씠 ?ㅽ뙣?섎㈃ ?먮낯 紐⑤뜽 ?좎?
+                // 단일 시도나 재실행 금지 조건은 예외로 전달하고, 그 밖에는 기존 모델을 유지한다.
                 log.warn("[ChatWorkflow] dynamic model rebuild blocked: reason={} originalModelHash={} originalModelLength={}",
                         SafeRedactor.safeMessage(guard.getMessage(), 180), SafeRedactor.hashValue(resolved), resolved == null ? 0 : resolved.length());
                 if (strictSingleAttempt
@@ -9946,7 +9651,7 @@ public class ChatWorkflow {
 
         // Retry budget: prevent pathological timeout accumulation.
         final long startedAtMs = System.currentTimeMillis();
-        boolean ep = false; // ?꾩떆 蹂?? final ?ы븷???ㅻ쪟 諛⑹?
+        boolean ep = false; // 현재 요청에 근거가 있는지 읽어 재시도 판단에 사용
         try {
             Object p = TraceStore.get("chat.evidence.present");
             Object c = TraceStore.get("chat.evidence.count");
@@ -10039,8 +9744,7 @@ public class ChatWorkflow {
             } catch (LlmFastBailoutException budgetExhausted) {
                 throw budgetExhausted;
             } catch (Exception e) {
-                // Model-not-found / endpoint mismatch??鍮꾩씪?쒖쟻 ??利됱떆 fail-fast (+ endpoint-compat
-                // failover)
+                // 요청 예산·응답 대기 만료와 재실행 금지 오류를 먼저 구분한 뒤 모델·호출 주소 오류를 처리한다.
                 TraceStore.put("llm.call.contextLimitTokens", null);
                 TraceStore.put("llm.call.contextLimitSource", null);
                 TraceStore.put("llm.call.memoryIncluded", null);
@@ -10108,9 +9812,9 @@ public class ChatWorkflow {
                     String attempted = safeTraceString("llm.endpoint.compat.attempted");
                     String userMsg = OpenAiEndpointCompatibility.userFacingEndpointMismatch(resolved);
                     if (attempted != null && !attempted.isBlank()) {
-                        userMsg = userMsg + "\n- ?쒕룄: " + attempted;
+                        userMsg = userMsg + ChatWorkflowMessages.ATTEMPT_LABEL + attempted;
                     }
-                    userMsg = userMsg + "\n- 愿由ъ옄: " + LogCorrelation.suffix().trim();
+                    userMsg = userMsg + ChatWorkflowMessages.ADMIN_LABEL + LogCorrelation.suffix().trim();
 
                     throw new LlmConfigurationException(
                             "MODEL_ENDPOINT_MISMATCH",
@@ -10128,7 +9832,7 @@ public class ChatWorkflow {
                     log.warn("[LLM] non-retryable (model not found). modelHash={} detail={}{}",
                             SafeRedactor.hashValue(resolved), SafeRedactor.safeMessage(summary, 180), LogCorrelation.suffix());
                     String userMsg = OpenAiEndpointCompatibility.userFacingModelNotFound(resolved)
-                            + "\n- 愿由ъ옄: " + LogCorrelation.suffix().trim();
+                            + ChatWorkflowMessages.ADMIN_LABEL + LogCorrelation.suffix().trim();
                     throw new LlmConfigurationException(
                             "MODEL_NOT_FOUND",
                             userMsg,
@@ -10140,7 +9844,7 @@ public class ChatWorkflow {
                 last = e;
                 log.warn("[LLM] attempt {}/{} failed: {}", attempt + 1, llmMaxAttempts + 1, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(e)), String.valueOf(e).length()));
 
-                // Self-heal: unsupported param 媛먯? ??max_tokens / temperature ?? ?덉쟾 ?뚮씪誘명꽣濡?1???ъ떆??
+                // 단일 시도 제한이 없고 아직 보정하지 않았으면 지원하지 않는 인자 보정을 한 번 시도한다.
                 boolean unsupportedMaxTokens = OpenAiTokenParamCompat.isUnsupportedMaxTokens(e);
                 boolean unsupportedSampling = OpenAiTokenParamCompat.isUnsupportedSampling(e);
                 if (!strictSingleAttempt && !selfHealed && (unsupportedMaxTokens || unsupportedSampling)) {
@@ -10155,7 +9859,7 @@ public class ChatWorkflow {
                             throw new IllegalStateException("dynamicChatModelFactory is null");
                         }
 
-                        // ?덉쟾 ?뚮씪誘명꽣濡??щ퉴?? temperature/topP/maxTokens 紐⑤몢 null(?쒕쾭 湲곕낯媛??ъ슜)
+                        // 생성 인자를 생략해 공급자의 기본 설정을 사용한다.
                         markCreativeSamplingUnproven("provider-default");
                         ChatModel healed = dynamicChatModelFactory.lcWithTimeout(
                                 healModelId, null, null, null, null, null, callTimeoutBudgetSeconds);
@@ -10365,6 +10069,18 @@ public class ChatWorkflow {
                 && unsupported.doubleValue() >= 0.85;
     }
 
+    // Only the selected prompt contributes evidence counts. Keep provider and cancellation diagnostics intact.
+    private static Map<String, Object> promptEvidenceSnapshot() {
+        var previous = new java.util.LinkedHashMap<>(TraceStore.getByPrefix("rag.evidence.promotion."));
+        for (String key : List.of("rag.lineage.retrievedCount", "rag.lineage.promptEvidenceCount",
+                "prompt.webCount", "prompt.citableEvidenceCount", "prompt.searchEvidenceRenderedCount",
+                "prompt.citableEvidenceRenderedCount", "promptBuilder.evidenceEmpty", "rag.evidence.candidates",
+                "rag.evidence.public")) {
+            previous.put(key, TraceStore.get(key));
+        }
+        return previous;
+    }
+
     private PublicDraftRecovery recoverPublicDraft(ChatRunExecutionContext run, String query,
             PromptContext ctx, QueryDomain domain, Map<String, Object> metaHints,
             List<ChatMessage> originalMessages, int instructionIndex,
@@ -10376,9 +10092,15 @@ public class ChatWorkflow {
         long searchBudget = Math.min(2_500L, optionalWorkBudgetMillis());
         if (searchBudget < 400L) return null;
         TimeBudget previous = TimeBudgetContext.scopedBudget();
+        var original = promptEvidenceSnapshot();
+        var traceContext = com.example.lms.trace.TraceContext.current();
+        Object originalPromoted = traceContext.getFlag("rag.evidence.promotedCount");
+        boolean selected = false;
         try {
             TraceStore.put("chat.search.autoDecision.draftGapSearch", true);
-            var docs = filterPromptEligibleSelfAsk(retrievePublicGap(query, searchBudget, "search after draft evidence gap"));
+            var retrieved = retrievePublicGap(query, searchBudget, "search after draft evidence gap");
+            int newHits = retrieved == null ? 0 : retrieved.size();
+            var docs = filterPromptEligibleSelfAsk(retrieved);
             docs = filterRequestScopedOfficialPromptWebDocs(request, metaHints, query, docs, "draft_recovery");
             if (docs == null || docs.isEmpty() || run.isCancellationRequested()) return null;
             var promotion = ragEvidenceAttributionService.promoteForPromptDetailed(query, docs, ctx.rag(),
@@ -10402,7 +10124,17 @@ public class ChatWorkflow {
             ChatRunExecutionContext.reportRagStage("answer_generation_started", "answer generation with additional evidence");
             String replacement = callWithRetryReportingSuccess(model, messages, finalReq, success::set,
                     true, ctx.targetTokenBudgetOut(), mainDecision);
-            if (isDefinitiveFailure(replacement) || success.get() == null) return null;
+            if (isDefinitiveFailure(replacement) || success.get() == null || run.isCancellationRequested()
+                    || run.foldHasPublished() || run.publicHasPublished()) return null;
+            int web = docs.size();
+            int rag = ctx.rag() == null ? 0 : ctx.rag().size();
+            int local = ctx.localDocs() == null ? 0 : ctx.localDocs().size();
+            long priorHits = Math.max(0L, observedCount(original.get("rag.lineage.retrievedCount")));
+            TraceStore.put("rag.lineage.retrievedCount", (int) Math.min(Integer.MAX_VALUE, priorHits + newHits));
+            TraceStore.put("rag.lineage.promptEvidenceCount", web + rag + local);
+            TraceStore.put("prompt.webCount", web);
+            TraceStore.put("prompt.citableEvidenceCount", TraceStore.get("prompt.citableEvidenceRenderedCount"));
+            selected = true;
             return new PublicDraftRecovery(replacement, docs, evidence, promotion, success.get());
         } catch (CancellationException cancelled) {
             throw cancelled;
@@ -10410,6 +10142,12 @@ public class ChatWorkflow {
             ChatWorkflowTraceSuppressions.traceSuppressed("search.draftRecovery", unavailable);
             return null;
         } finally {
+            if (!selected) {
+                TraceStore.getByPrefix("rag.evidence.promotion.").keySet().stream()
+                        .filter(key -> !original.containsKey(key)).forEach(key -> TraceStore.put(key, null));
+                original.forEach(TraceStore::put);
+                traceContext.setFlag("rag.evidence.promotedCount", originalPromoted);
+            }
             if (previous == null) TimeBudgetContext.clear();
             else TimeBudgetContext.set(previous);
         }
@@ -10858,6 +10596,7 @@ public class ChatWorkflow {
     enum EvidenceReleaseState {
         NOT_APPLICABLE,
         EVIDENCE_PRESENT,
+        OPTIONAL_RAG_SKIPPED,
         CONFIRMED_EMPTY,
         METADATA_INCOMPLETE
     }
@@ -11345,7 +11084,7 @@ public class ChatWorkflow {
                 : (promotionResult.vectorCitableLocatorCount() > 0 || promotionResult.localCitableLocatorCount() > 0)
                         ? (emptyStatus ? LaneOutcome.CONFIRMED_EMPTY : LaneOutcome.EVIDENCE_AVAILABLE)
                 : LaneOutcome.UNKNOWN;
-        return new RetrievalLaneReceipts(web, vector, LaneOutcome.NOT_REQUESTED);
+        return new RetrievalLaneReceipts(web, vector, LaneOutcome.NOT_REQUESTED, false);
     }
 
     enum LaneOutcome {
@@ -11360,7 +11099,12 @@ public class ChatWorkflow {
         UNKNOWN
     }
 
-    record RetrievalLaneReceipts(LaneOutcome web, LaneOutcome vector, LaneOutcome local) {
+    record RetrievalLaneReceipts(LaneOutcome web, LaneOutcome vector, LaneOutcome local,
+            boolean optionalVectorSkipConfirmed) {
+        RetrievalLaneReceipts(LaneOutcome web, LaneOutcome vector, LaneOutcome local) {
+            this(web, vector, local, vector == LaneOutcome.NOT_REQUESTED);
+        }
+
         static RetrievalLaneReceipts unknown() {
             return new RetrievalLaneReceipts(LaneOutcome.UNKNOWN, LaneOutcome.UNKNOWN, LaneOutcome.UNKNOWN);
         }
@@ -11396,6 +11140,10 @@ public class ChatWorkflow {
                 && !safeContract.effectiveWeb()
                 && !safeContract.effectiveRag())) {
             return EvidenceReleaseState.NOT_APPLICABLE;
+        }
+        if (!evidenceScopeBound && !lateUnattributedEvidenceAdded
+                && hasPromotedWebAfterOptionalRagSkip(safeContract, receipts, promotionResult, finalEvidence)) {
+            return EvidenceReleaseState.OPTIONAL_RAG_SKIPPED;
         }
         boolean webEmptyTerminal = receipts.web() == LaneOutcome.CONFIRMED_EMPTY;
         boolean ragEmptyTerminal = receipts.ragConfirmedEmpty();
@@ -11448,6 +11196,30 @@ public class ChatWorkflow {
         return EvidenceReleaseState.METADATA_INCOMPLETE;
     }
 
+    private static boolean hasPromotedWebAfterOptionalRagSkip(RetrievalReleaseContract contract,
+            RetrievalLaneReceipts receipts, RagEvidenceAttributionService.PromotionResult promotion,
+            List<RagEvidenceMetadata> evidence) {
+        if (contract == null || !contract.webRequested() || !contract.effectiveWeb()
+                || !contract.ragRequested() || !contract.effectiveRag() || contract.ragRequired()
+                || receipts == null || receipts.web() != LaneOutcome.EVIDENCE_AVAILABLE
+                || receipts.vector() != LaneOutcome.NOT_REQUESTED || receipts.local() != LaneOutcome.NOT_REQUESTED
+                || !receipts.optionalVectorSkipConfirmed()
+                || promotion == null || promotion.status() != RagEvidenceAttributionService.PromotionStatus.PROMOTED
+                || promotion.webCitableLocatorCount() <= 0 || promotion.vectorCitableLocatorCount() != 0
+                || promotion.localCitableLocatorCount() != 0 || evidence == null || evidence.isEmpty()) return false;
+        return promotion.evidence().stream().allMatch(item -> item != null && "WEB".equals(item.kind())
+                && item.attachment() == null)
+                && evidence.stream().allMatch(item -> item != null && promotion.evidence().contains(item));
+    }
+
+    private static boolean hasMatchingSuppliedWebEvidence(List<Content> supplied, List<RagEvidenceMetadata> evidence) {
+        if (supplied == null || supplied.isEmpty() || evidence.isEmpty()) return false;
+        var suppliedUrls = supplied.stream().map(RagEvidenceAttributionService::publicContentSourceUrl)
+                .filter(StringUtils::hasText).collect(java.util.stream.Collectors.toSet());
+        return evidence.stream().allMatch(item -> item != null && "WEB".equals(item.kind())
+                && item.source() != null && suppliedUrls.contains(item.source()));
+    }
+
     static RetrievalLaneReceipts currentRetrievalLaneReceipts(
             ChatRequestDto request,
             RetrievalReleaseContract contract,
@@ -11490,7 +11262,33 @@ public class ChatWorkflow {
                 else if (attachmentsRequested) local = LaneOutcome.MISSING;
             }
         }
-        return new RetrievalLaneReceipts(web, vector, local);
+        boolean optionalVectorSkipConfirmed = request != null && contract.ragRequested()
+                && contract.effectiveRag() && !contract.ragRequired()
+                && vector == LaneOutcome.NOT_REQUESTED && local == LaneOutcome.NOT_REQUESTED
+                && !"evidence_only".equalsIgnoreCase(Objects.toString(request.getRagAnswerPolicy(), "").strip())
+                && !DocumentScopeQuestionPolicy.isDocumentScopeBound(request.getMessage(), 0)
+                && observedOptionalVectorPolicySkip();
+        return new RetrievalLaneReceipts(web, vector, local, optionalVectorSkipConfirmed);
+    }
+
+    private static boolean observedOptionalVectorPolicySkip() {
+        Map<String, Object> context = TraceStore.context();
+        if (!(context.get("vector.retrieval.executions.v1") instanceof List<?> rows) || rows.size() != 1
+                || !(rows.get(0) instanceof Map<?, ?> row)
+                || !(context.get("vector.retrieval.bindings.v1") instanceof Map<?, ?> bindings)
+                || bindings.size() != 1 || row.get("executionId") == null
+                || !(bindings.get(row.get("executionId")) instanceof Map<?, ?> binding)
+                || !(context.get("vector.retrieval.ownerId") instanceof String owner) || owner.isBlank()) return false;
+        Object requestId = context.get("requestId");
+        if (!(requestId instanceof String id) || id.isBlank()) requestId = context.get("x-request-id");
+        String requestHash = requestId instanceof String id && !id.isBlank() ? SafeRedactor.hashValue(id) : null;
+        return owner.equals(binding.get("ownerId")) && owner.equals(row.get("ownerId"))
+                && Objects.equals(requestHash, binding.get("requestIdHash"))
+                && Objects.equals(requestHash, row.get("requestIdHash"))
+                && Objects.equals(binding.get("retrievalExecutionIdHash"), row.get("retrievalExecutionIdHash"))
+                && "NOT_RUN".equals(row.get("outcome")) && "web_evidence_ready".equals(row.get("skipReason"))
+                && Integer.valueOf(0).equals(row.get("storeAttempts"))
+                && Integer.valueOf(0).equals(row.get("storeResponses"));
     }
 
     private static LaneOutcome vectorLaneOutcome() {
@@ -12028,6 +11826,20 @@ public class ChatWorkflow {
                 || state == EvidenceReleaseState.EVIDENCE_PRESENT) {
             return base;
         }
+        if (state == EvidenceReleaseState.OPTIONAL_RAG_SKIPPED) {
+            if (!evidenceScopeBound && base.releaseAllowed() && "APPROVE".equals(base.releaseStatus())
+                    && "verification_accepted".equals(base.reasonCode())
+                    && hasPromotedWebAfterOptionalRagSkip(contract, receipts, promotionResult, finalEvidence)) {
+                List<RagEvidenceMetadata> bound = optionalRagSkipCitations(base, promotionResult, finalEvidence);
+                if (!bound.isEmpty()) {
+                    return new FinalVerificationReleaseDecision(base.content(),
+                            evidenceReleaseRequired ? base.releaseStatus() : "UNVERIFIED",
+                            evidenceReleaseRequired ? base.reasonCode() : "evidence_unverified_release",
+                            true, false, false, bound);
+                }
+            }
+            state = EvidenceReleaseState.METADATA_INCOMPLETE;
+        }
         // 문서·첨부 범위 한정 또는 evidence_only 정책: 근거 없는 일반 답변 대체를 막고
         // 실행 실패/검증 미통과/자료 부족을 구분해 안내한다. evidence_needed 명시 지시는
         // 아래 기존 분기가 우선한다.
@@ -12072,6 +11884,20 @@ public class ChatWorkflow {
         return new FinalVerificationReleaseDecision(
                 adaptiveContent, "UNVERIFIED", "evidence_unverified_release", true, false, false);
     }
+
+    private static List<RagEvidenceMetadata> optionalRagSkipCitations(FinalVerificationReleaseDecision base,
+            RagEvidenceAttributionService.PromotionResult promotion, List<RagEvidenceMetadata> finalEvidence) {
+        if (!StringUtils.hasText(base.content())) return List.of();
+        var priorBindings = base.releasedEvidence();
+        // Recognize other Markdown heading levels only in the citation view.
+        String citationView = OPTIONAL_RAG_SOURCE_HEADING.matcher(base.content()).replaceAll("$1### $2");
+        var cited = filterCitedEvidence(citationView, null, finalEvidence);
+        if (!priorBindings.isEmpty()) return cited.stream().filter(priorBindings::contains).toList();
+        return promotion.webCitableLocatorCount() == 1 && promotion.evidence().size() == 1 ? cited : List.of();
+    }
+
+    private static final Pattern OPTIONAL_RAG_SOURCE_HEADING = Pattern.compile(
+            "(?im)^( {0,3})#{1,6}[ \\t]+(sources|evidence|references|citations)[ \\t]*$");
 
     private static String applySearchFailureUncertaintyNotice(String content, RetrievalLaneReceipts receipts) {
         if (content == null || content.isBlank() || receipts == null) return content;
@@ -13183,11 +13009,15 @@ public class ChatWorkflow {
     private static final Pattern ARCHIVED_RELEASE_MARKER = Pattern.compile(
             "(?iu)(?:^|[^a-z])(?:archived|archive|deprecated|legacy|historical|eol|end[-_ ]of[-_ ]life|superseded|보관됨|지원\\s*종료)(?:[^a-z]|$)");
 
-    private static List<RagEvidenceMetadata> filterCitedEvidence(String draft, List<RagEvidenceMetadata> evidence) {
+    private static List<RagEvidenceMetadata> filterCitedEvidence(String draft, String question, List<RagEvidenceMetadata> evidence) {
         if (draft == null || draft.isBlank() || evidence == null || evidence.isEmpty()) return List.of();
+        Set<String> citedWeb = FinalAnswerPostProcessor.citedWebMarkers(draft, question, evidence);
+        Set<String> citedOther = evidence.stream().anyMatch(item -> item != null && !"WEB".equals(item.kind()))
+                ? RagEvidenceAttributionService.bodyCitationMarkers(draft) : Set.of();
         return evidence.stream()
                 .filter(item -> item != null && item.marker() != null && !item.marker().isBlank()
-                        && draft.contains("[" + item.marker() + "]"))
+                        && ("WEB".equals(item.kind()) ? citedWeb.contains(item.marker())
+                                : citedOther.contains(item.marker())))
                 .toList();
     }
 
@@ -13209,7 +13039,7 @@ public class ChatWorkflow {
                 || isHighRiskQueryText(question) || draft == null || !usableGroundedWebDraft(draft, evidence)
                 || promotion == null || promotion.status() != RagEvidenceAttributionService.PromotionStatus.PROMOTED
                 || attribution == null || evidence.stream().noneMatch(item -> "WEB".equals(item.kind()))) return base;
-        List<RagEvidenceMetadata> usedEvidence = filterCitedEvidence(draft, evidence);
+        List<RagEvidenceMetadata> usedEvidence = filterCitedEvidence(draft, question, evidence);
         if (usedEvidence.isEmpty() || usedEvidence.stream().noneMatch(item -> "WEB".equals(item.kind()))) return base;
         boolean volatileClaim = (question != null && VOLATILE_CURRENT_CLAIM_QUERY.matcher(question).find())
                 || VOLATILE_CURRENT_CLAIM_DRAFT.matcher(draft).find();
@@ -13217,7 +13047,8 @@ public class ChatWorkflow {
                 || usedEvidence.stream().anyMatch(ChatWorkflow::isArchivedOrStaleEvidenceItem))) {
             return base;
         }
-        return new FinalVerificationReleaseDecision(attribution.appendFinalEvidenceAppendix(draft, usedEvidence),
+        return new FinalVerificationReleaseDecision(ChatWorkflowOutputContract.suppressesExpansion(question)
+                        ? draft : attribution.appendFinalEvidenceAppendix(draft, usedEvidence),
                 "UNVERIFIED", "grounded_web_unverified_release", true, false, false, usedEvidence);
     }
 
@@ -15763,11 +15594,11 @@ public class ChatWorkflow {
             VisionMode visionMode,
             GuardProfile guardProfile,
             MemoryMode memoryMode) {
-        // [FUTURE_TECH FIX] ?ㅼ젙??OFF硫?ASSISTANT ?듬? ?κ린媛뺥솕 ?먯껜瑜?湲덉?
+        // [FUTURE_TECH FIX] 답변 강화가 꺼져 있으면 강화 기록을 만들지 않는다.
         if (!enableAssistantReinforcement) {
             return null;
         }
-        // [FUTURE_TECH FIX] 理쒖떊/誘몄텧???쒗뭹 吏덉쓽??猷⑤㉧/?좎텧 ?듬????κ린 硫붾え由ъ뿉 ?ㅼ뿼?섎뒗 寃껋쓣 諛⑹?
+        // 최신 기술 보호가 켜져 있으면 해당 질의를 장기 기억 강화에서 제외한다.
         if (latestTechEnabled && isLatestTechQuery(query)) {
             log.info("[FutureTech] Skipping memory reinforcement to prevent rumor contamination.");
             return null;
@@ -15776,26 +15607,22 @@ public class ChatWorkflow {
             log.debug("[MemoryMode] {} -> write disabled, skip reinforcement for sessionHash={}", memoryMode, SafeRedactor.hashValue(String.valueOf(sessionKey)));
             return null;
         }
-        if (!StringUtils.hasText(answer) || "?뺣낫 ?놁쓬".equals(answer.trim())) {
+        if (!StringUtils.hasText(answer) || ChatWorkflowMessages.isNoInformationMarker(answer)) {
             return null;
         }
         if (visionMode == VisionMode.FREE) {
-            // ?쒖꽑2(PRO_FREE) 紐⑤뱶: 硫붾え由?媛뺥솕/??μ쓣 ?섑뻾?섏? ?딆뒿?덈떎.
+            // FREE 답변은 메모리 강화 기록에서 제외한다.
             return null;
         }
         /*
-         * 湲곗〈?먮뒗 怨좎젙??媛먯뇿 媛以묒튂(?? 0.18)瑜??곸슜?덉뒿?덈떎. ?댁젣??
-         * MLCalibrationUtil???듯빐 ?숈쟻?쇰줈 蹂댁젙??媛믪쓣 ?ъ슜?⑸땲??
-         * ?꾩옱 援ы쁽?먯꽌??吏덈Ц 臾몄옄??湲몄씠瑜?嫄곕━ d 濡?媛꾩＜?섏뿬
-         * 蹂댁젙媛믪쓣 怨꾩궛?⑸땲?? ?ㅼ젣 ?섍꼍?먯꽌??吏덉쓽??以묒슂?꾨굹 ?ㅻⅨ
-         * 嫄곕━ 痢≪젙媛믪쓣 ?낅젰?섏뿬 ?붿슧 ?뺢탳??媛以묒튂瑜??살쓣 ???덉뒿?덈떎.
+         * 질문 문자열 길이를 거리 입력 d로 사용해 MLCalibrationUtil 보정 점수를 계산한다.
          */
         double d = (query != null ? query.length() : 0);
         boolean add = true;
         double score = com.example.lms.util.MLCalibrationUtil.finalCorrection(
                 d, mlAlpha, mlBeta, mlGamma, mlD0, mlMu, mlLambda, add);
 
-        // ML 蹂댁젙媛믨낵 而⑦뀓?ㅽ듃 ?ㅼ퐫???덉땐(0.5:0.5)
+        // 보정 점수와 문맥 점수를 같은 비율로 합친 뒤 0과 1 사이로 제한한다.
         double normalizedScore = Math.max(0.0, Math.min(1.0, 0.5 * score + 0.5 * contextualScore));
 
         MemoryGateProfile profile = decideMemoryGateProfile(visionMode, guardProfile);
@@ -15819,7 +15646,7 @@ public class ChatWorkflow {
             memorySvc.reinforceWithSnippet(sessionKey, query, answer, "ASSISTANT", write.score(), write.gateProfile(),
                     memoryMode);
         } catch (Throwable t) {
-            log.debug("[Memory] reinforceWithSnippet ?ㅽ뙣: {}", String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(t)), String.valueOf(t).length()));
+            log.debug(ChatWorkflowMessages.MEMORY_FAILED_LOG, String.format("errorHash=%s errorLength=%d", SafeRedactor.hashValue(String.valueOf(t)), String.valueOf(t).length()));
         }
     }
 
@@ -15829,8 +15656,8 @@ public class ChatWorkflow {
             double contextualScore,
             com.example.lms.strategy.StrategySelectorService.Strategy chosen,
             MemoryMode memoryMode) {
-        // 湲곕낯 寃쎈줈: VisionMode/GuardProfile ?뺣낫瑜??????놁쑝誘濡?
-        // 蹂댁닔?곸씤 STRICT / STRICT 議고빀?쇰줈 硫붾え由?寃뚯씠???꾨줈?뚯씪???곸슜?쒕떎.
+        // 응답 방식과 보호 수준을 받지 않는 호출에는 두 기준 모두 STRICT를 적용한다.
+
         reinforceAssistantAnswerWithProfile(sessionKey, query, answer, contextualScore, chosen,
                 VisionMode.STRICT, GuardProfile.STRICT, memoryMode);
     }
@@ -15844,21 +15671,21 @@ public class ChatWorkflow {
         reinforceAssistantAnswer(sessionKey, query, answer, contextualScore, chosen, MemoryMode.FULL);
     }
 
-    /** ?몄뀡 ???뺢퇋???좏떥 */
+    /** 숫자 식별자는 chat- 키로 바꾸고, 식별자가 없으면 새 세션 키를 만든다. */
     private static String extractSessionKey(ChatRequestDto req) {
-        return Optional.ofNullable(req.getSessionId())
+        return Optional.ofNullable(req == null ? null : req.getSessionId())
                 .map(String::valueOf)
                 .map(s -> s.startsWith("chat-") ? s : (s.matches("\\d+") ? "chat-" + s : s))
                 .orElse(UUID.randomUUID().toString());
     }
 
-    // 湲곗〈 ?몄텧遺(3-?몄옄)????섏쐞?명솚???꾪븳 ?ㅻ쾭濡쒕뱶
+    // 세 인자 호출에 기본 문맥 점수와 메모리 모드를 적용한다.
     private void reinforceAssistantAnswer(String sessionKey, String query, String answer) {
-        // 湲곕낯媛? 而⑦뀓?ㅽ듃 ?먯닔 0.5, ?꾨왂 ?뺣낫???꾩쭅 ?놁쑝誘濡?null
+        // 문맥 점수 0.5, 전략 미지정, 메모리 모드 FULL
         reinforceAssistantAnswer(sessionKey, query, answer, 0.5, null, MemoryMode.FULL);
     }
 
-    /** ?꾩냽 吏덈Ц(?붾줈?? 媛먯?: 留덉?留??듬? 議댁옱 + ?⑦꽩 湲곕컲 */
+    /** 직전 답변이 있을 때만 짧은 설명 보충·예시 요청을 후속 질문으로 판정한다. */
     private static boolean isFollowUpQuery(String q, String lastAnswer) {
         if (q == null || q.isBlank())
             return false;
@@ -15936,9 +15763,19 @@ public class ChatWorkflow {
         }
     }
 
+    private static int appendEvidenceDocs(
+            List<EvidenceAwareGuard.EvidenceDoc> out, List<Content> web, List<Content> vectors) {
+        return ChatWorkflowEvidenceDocs.append(out, web, vectors, ChatWorkflow::toEvidenceDoc);
+    }
+
+    private static EvidenceAwareGuard.EvidenceDoc toEvidenceDoc(Content content, int index, boolean vector) {
+        return ChatWorkflowEvidenceDocs.convert(content, index, vector,
+                ChatWorkflow::extractUrlOrFallback, ChatWorkflow::safeTitle, ChatWorkflow::safeSnippet);
+    }
+
     private static String safeTitle(dev.langchain4j.rag.content.Content c) {
         if (c == null)
-            return "(?쒕ぉ ?놁쓬)";
+            return ChatWorkflowMessages.UNTITLED;
         try {
             var seg = c.textSegment();
             if (seg != null) {
@@ -15983,7 +15820,7 @@ public class ChatWorkflow {
             if (s != null && !s.isBlank())
                 return truncate(s, 80);
         } catch (Exception ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("content.safeTitleFallback", ignore); }
-        return "(?쒕ぉ ?놁쓬)";
+        return ChatWorkflowMessages.UNTITLED;
     }
 
     private static String safeSnippet(dev.langchain4j.rag.content.Content c) {
@@ -16240,7 +16077,7 @@ public class ChatWorkflow {
         StringBuilder sb = new StringBuilder();
 
         if (web != null && !web.isEmpty()) {
-            sb.append("??寃??寃곌낵:\n");
+            sb.append(ChatWorkflowMessages.WEB_EVIDENCE_LABEL);
             int limit = Math.min(5, web.size());
             for (int i = 0; i < limit; i++) {
                 sb.append("[W").append(i + 1).append("] ")
@@ -16253,7 +16090,7 @@ public class ChatWorkflow {
             if (sb.length() > 0) {
                 sb.append("\n");
             }
-            sb.append("踰≫꽣 寃??寃곌낵:\n");
+            sb.append(ChatWorkflowMessages.VECTOR_EVIDENCE_LABEL);
             int limit = Math.min(3, vector.size());
             for (int i = 0; i < limit; i++) {
                 sb.append("[V").append(i + 1).append("] ")
@@ -16265,10 +16102,11 @@ public class ChatWorkflow {
         return sb.toString();
     }
 
-    // ??硫붿꽌?? LLM ?놁씠??珥덉븞??留뚮뱾 ???덈뒗 ?덉쟾???泥?(媛꾨떒 ?대━?ㅽ떛/?뱀뀡 ?쒗뵆由?
+
 
     /**
-     * (UAW: Bypass Routing) LLM ?앹꽦 ?ㅽ뙣/?ㅽ뵂 ?? 利앷굅媛 ?덉쑝硫?deterministic composer濡??고쉶.
+     * (UAW: Bypass Routing) 생성 결과를 쓸 수 없을 때 현재 요청과 허용된 이력을 먼저 확인한다.
+     * 가능한 경우 확보한 근거를 조립해 대체 답변을 만든다.
      */
     private String composeEvidenceFallback(String query,
             java.util.List<Content> topDocs,
@@ -16301,20 +16139,14 @@ public class ChatWorkflow {
 
         if (topDocs != null) {
             for (var c : topDocs) {
-                String url = extractUrlOrFallback(c, idx, false);
-                String title = safeTitle(c);
-                String snippet = safeSnippet(c);
-                rescueDocs.add(new EvidenceAwareGuard.EvidenceDoc(url, title, snippet));
+                rescueDocs.add(toEvidenceDoc(c, idx, false));
                 if (idx++ >= 6)
                     break;
             }
         }
         if (vectorDocs != null) {
             for (var c : vectorDocs) {
-                String url = extractUrlOrFallback(c, idx, true);
-                String title = safeTitle(c);
-                String snippet = safeSnippet(c);
-                rescueDocs.add(new EvidenceAwareGuard.EvidenceDoc(url, title, snippet));
+                rescueDocs.add(toEvidenceDoc(c, idx, true));
                 if (idx++ >= 10)
                     break;
             }
@@ -17279,6 +17111,9 @@ public class ChatWorkflow {
     private static final Pattern HISTORY_CALCULATION_INTENT = Pattern.compile(
             "(?iu)\\b(?:calculate|compute|work\\s+out)\\b"
                     + "|(?:계산|산출)\\s*(?:해\\s*(?:줘|주세요|주십시오)|하(?:라|세요|십시오)|해[.?!]?\\s*$)");
+    private static final Pattern HISTORY_SUMMARY_INTENT = Pattern.compile(
+            "(?:^|\\s)(?:\ud575\uc2ec|\uc694\uc810|\uc694\uc9c0|\uc8fc\uc694\\s*\ub0b4\uc6a9)\\s*\ub9cc\\s*"
+                    + "(?:\ub2e4\uc2dc\\s*)?(?:\uc694\uc57d|\uc815\ub9ac)\\s*\ud574\\s*(?:\uc918\uc694?|\uc8fc\\s*\uc138\uc694|\uc8fc\uc2ed\uc2dc\uc624)[\\s.!?\u3002\uff01\uff1f]*$");
     private static final Pattern REPORTED_HISTORY_WORDING = Pattern.compile(
             "(?iu)\\b(?:what\\s+did\\s+i\\s+(?:just\\s+)?(?:say|ask|send)"
                     + "|did\\s+i\\s+ask\\s+you\\s+to)\\b[^.!?]*"
@@ -17293,11 +17128,12 @@ public class ChatWorkflow {
         if (query != null && PRIOR_ANSWER_SOURCE_RECAP.matcher(query.strip()).matches()) {
             return null;
         }
-        // Corrections and calculations use history as input to the model.
+        // Corrections, calculations, and summaries use history as input to the model.
         if (query != null) {
             String unquoted = QUOTED_HISTORY_WORDING.matcher(query).replaceAll(" ");
             String currentWording = REPORTED_HISTORY_WORDING.matcher(unquoted).replaceAll(" ");
             if (HISTORY_CALCULATION_INTENT.matcher(currentWording).find()
+                    || HISTORY_SUMMARY_INTENT.matcher(currentWording).find()
                     || requestsAttributedVerificationRepair(currentWording)) {
                 return null;
             }
@@ -19891,9 +19727,9 @@ public class ChatWorkflow {
     }
 
     private String webOnlyDraft(String query, String ctx) {
-        var title = "?붿빟 珥덉븞(LLM-OFF)";
+        var title = ChatWorkflowMessages.WEB_DRAFT_TITLE;
         var bullet = (ctx == null || ctx.isBlank()) ? "- context none" : "- context summary available";
-        return title + "\n" + bullet + "\n- 吏덉쓽: " + query;
+        return title + "\n" + bullet + ChatWorkflowMessages.QUERY_LABEL + query;
     }
 
     private List<ChatMessage> buildPostOrchestrationPromptMessages(String stage, String system, String user) {
@@ -19901,7 +19737,18 @@ public class ChatWorkflow {
                 .systemInstruction(system == null ? "" : system)
                 .userQuery(user == null ? "" : user)
                 .build();
-        String built = promptBuilder.build(ctx);
+        // An auxiliary prompt cannot replace the evidence receipt of the selected answer.
+        Object evidenceEmpty = TraceStore.get("promptBuilder.evidenceEmpty");
+        Object searchRows = TraceStore.get("prompt.searchEvidenceRenderedCount");
+        Object citableRows = TraceStore.get("prompt.citableEvidenceRenderedCount");
+        String built;
+        try {
+            built = promptBuilder.build(ctx);
+        } finally {
+            TraceStore.put("promptBuilder.evidenceEmpty", evidenceEmpty);
+            TraceStore.put("prompt.searchEvidenceRenderedCount", searchRows);
+            TraceStore.put("prompt.citableEvidenceRenderedCount", citableRows);
+        }
         try {
             TraceStore.put("prompt.postOrchestration.usesPromptBuilder", true);
             TraceStore.put("prompt.postOrchestration.stage", SafeRedactor.traceLabelOrFallback(stage, "unknown"));
@@ -19922,8 +19769,8 @@ public class ChatWorkflow {
     }
 
     /**
-     * [Dual-Vision] View2 Free-Idea 珥덉븞 ?앹꽦
-     * STRICT ?듬? ?댄썑, ??꾪뿕 ?꾨찓?몄뿉?쒕쭔 ?몄텧
+     * [Dual-Vision] 기존 답변의 사실관계를 유지하도록 요청하며 별도 아이디어 초안을 만든다.
+     * 실행 허용 여부는 호출부에서 판단한다.
      */
     private String generateFreeIdeaDraft(
             String userQuery,
@@ -19932,10 +19779,10 @@ public class ChatWorkflow {
             ModelRouter modelRouter,
             com.example.lms.service.verbosity.VerbosityProfile vp,
             String requestedModel) {
-        // Free-Idea??紐⑤뜽 ?좏깮 (?⑤룄 ??
+        // FREE_IDEA 모델 경로에 분량 프로필의 목표 토큰 수(기본 2048)를 전달한다.
         ChatModel creativeModel = modelRouter.route(
                 "FREE_IDEA",
-                "LOW", // 由ъ뒪????쾶 媛뺤젣
+                "LOW", // 이 모델 선택 호출에 전달할 위험도
                 "deep",
                 vp != null ? vp.targetTokenBudgetOut() : 2048,
                 requestedModel);
@@ -20025,16 +19872,7 @@ public class ChatWorkflow {
 
         String clippedCtx = truncate(ctxText, 1800);
 
-        StringBuilder system = new StringBuilder("""
-                ?덈뒗 '??踰덉㎏ ?쒖젏(View2)'?먯꽌 ?듯븯???꾨줈?앹뀡 ?먯씠?꾪듃?대떎.
-
-                - ?꾨옒 'STRICT ANSWER'??洹쇨굅 湲곕컲 1李??듬??대떎.
-                - ?덈뒗 洹??듬???諛뷀깢?쇰줈 **?먯깋??媛???꾩씠?붿뼱/?쒕굹由ъ삤**瑜??쒖븞?쒕떎.
-                - ?? ?ъ떎泥섎읆 ?⑥젙?섏? 留먭퀬, 遺덊솗?ㅽ븯硫?遺덊솗?ㅽ븯?ㅺ퀬 ?쒖떆?쒕떎.
-                - ?꾪뿕/?섎즺/踰뺣쪧/湲덉쟾 ??怨좎쐞???곸뿭?먯꽌???덉쟾??踰붿쐞?먯꽌 ?쇰컲濡좎쑝濡쒕쭔 留먰븯怨?
-                  ?꾨Ц 議곗뼵???泥댄븯吏 ?딅뒗?ㅺ퀬 紐낆떆?쒕떎.
-                - 異쒕젰? ?쒓뎅?대줈.
-                """);
+        StringBuilder system = new StringBuilder(ChatWorkflowMessages.IDEA_SYSTEM);
 
         if (promptAssetService != null) {
             String traitSys = promptAssetService.renderTraits(cfg.traits());
@@ -20125,7 +19963,8 @@ public class ChatWorkflow {
 
         // Output length policy helps a bit for OpenAI-like models.
         try {
-            String outputPolicy = buildOutputLengthPolicy(resolvedModel, vp.hint(), AnswerMode.ALL_ROUNDER,
+            String outputPolicy = ChatWorkflowOutputContract.suppressesExpansion(userQuery) ? ""
+                    : buildOutputLengthPolicy(resolvedModel, vp.hint(), AnswerMode.ALL_ROUNDER,
                     vp.targetTokenBudgetOut());
             if (StringUtils.hasText(outputPolicy)) {
                 appendSystemBlock(system, outputPolicy);
@@ -20140,16 +19979,7 @@ public class ChatWorkflow {
             }
         } catch (Exception ignore) { ChatWorkflowTraceSuppressions.traceSuppressed("prompt.privacyBoundaryAppend", ignore); }
 
-        String user = """
-                ?ъ슜??吏덈Ц:
-                %s
-
-                ?꾨옒??1李??⑹꽦 寃곌낵?대떎. 以묐났???쒓굅?섍퀬, 洹쇨굅 湲곕컲 遺遺꾩쓣 ?곗꽑?섎ŉ,
-                媛??異붿젙? 紐낇솗??援щ텇?댁꽌 理쒖쥌 ?듬????묒꽦?대씪.
-
-                [MERGED ANSWER]
-                %s
-                """.formatted(userQuery, mergedAnswer);
+        String user = ChatWorkflowMessages.FINAL_USER.formatted(userQuery, mergedAnswer);
         List<ChatMessage> msgs = buildPostOrchestrationPromptMessages(
                 "projection.final", system.toString(), user);
 
@@ -20167,12 +19997,12 @@ public class ChatWorkflow {
     }
 
     /**
-     * [Dual-Vision] VisionMode / GuardProfile 湲곕컲 硫붾え由?寃뚯씠???꾨줈?뚯씪 寃곗젙
+     * [Dual-Vision] 응답 방식과 보호 수준으로 메모리 기록의 심사 기준을 정한다.
      */
     private MemoryGateProfile decideMemoryGateProfile(VisionMode visionMode, GuardProfile guardProfile) {
         if (visionMode == VisionMode.FREE) {
-            // FREE 紐⑤뱶?먯꽌???먯튃?곸쑝濡?硫붾え由???μ쓣 ?섏? ?딅뒗??
-            // 留뚯빟 ??ν븳?ㅻ㈃ 媛???꾪솕???꾨줈?뚯씪???ъ슜?쒕떎.
+            // FREE의 RELAXED는 심사 기준이며, 그 자체가 기록을 허용하지는 않는다.
+            // 실제 강화 기록은 prepareFinalizedAssistantWrite의 정책 판정을 따른다.
             return MemoryGateProfile.RELAXED;
         }
 
@@ -20214,19 +20044,10 @@ public class ChatWorkflow {
         return false;
     }
 
-    /**
-     * LLM/Guard媛 留뚮뱾?대궦 理쒖쥌 ?띿뒪?멸?
-     * ?ъ떎??"?뺣낫 ?놁쓬/?먮즺 遺議? 瑜섏쓽 ?ㅽ뙣 ?쒗뵆由우씤吏 ?먮퀎?쒕떎.
-     *
-     * - 愿??: ?κ린 硫붾え由???? ?꾩옱 Evidence濡쒕씪???듯빐???섎뒗吏 ?щ?瑜?媛瑜대뒗 湲곗?.
-     */
+
 
     /**
-     * InfoFailurePatterns? ?숈씪??湲곗??쇰줈
-     * "?뺣낫 ?놁쓬/利앷굅 遺議?瑜??뚰뵾???듬???媛뺥븯寃??먯젙.
-     *
-     * EvidenceAwareGuard, PromptBuilder??洹쒖튃怨??섎??곸쑝濡??쇱튂?쒖폒
-     * Guard/Prompt/Service ?덉씠?닿? ?숈씪??failure 媛쒕뀗???ъ슜?섍쾶 ?쒕떎.
+     * 짧은 정보 부족 응답의 판별을 공통 {@code InfoFailurePatterns}에 위임한다.
      */
     private boolean isDefinitiveFailure(String text) {
         return InfoFailurePatterns.looksLikeFailure(text);
@@ -20260,145 +20081,20 @@ public class ChatWorkflow {
         return "misc";
     }
 
+    private static StandardPromptBuilder.InstructionResult buildInstructionPolicy(
+            com.example.lms.prompt.PromptBuilder builder, PromptContext context) {
+        return builder instanceof StandardPromptBuilder standard
+                ? standard.buildInstructionsWithPolicy(context)
+                : new StandardPromptBuilder.InstructionResult(builder.buildInstructions(context), false);
+    }
+
     /**
-     * GPT-5/o-series泥섎읆 transport-level ?좏겙 ?쒗븳 ?뚮씪誘명꽣媛 臾댁떆/嫄곕??????덈뒗 紐⑤뜽?먯꽌,
-     * ?꾨＼?꾪듃 ?뺤콉?쇰줈 異쒕젰 湲몄씠/援ъ“瑜?媛뺤젣?쒕떎.
-     *
-     * <p>
-     * AnswerMode/verbosityHint蹂꾨줈 ?뱀뀡 ?덉궛????珥섏킌?섍쾶 李⑤벑 ?곸슜?쒕떎.
+     * 답변 유형, 분량 설정과 목표 토큰 수를 반영해 프롬프트용 길이 안내를 만든다.
+     * 모델에 전달하는 안내 문구이며 실제 생성 한도를 보장하지 않는다.
      */
     private static String buildOutputLengthPolicy(String modelName,
-            String verbosityHint,
-            AnswerMode answerMode,
-            Integer targetTokensOut) {
-        final int tok = (targetTokensOut == null || targetTokensOut <= 0) ? 1024 : targetTokensOut;
-        final String vh = (verbosityHint == null || verbosityHint.isBlank()) ? "standard"
-                : verbosityHint.trim().toLowerCase(Locale.ROOT);
-        final AnswerMode am = (answerMode == null) ? AnswerMode.ALL_ROUNDER : answerMode;
-
-        final boolean isOSeries = OpenAiTokenParamCompat.isOSeriesModel(modelName);
-        final boolean isGpt5 = OpenAiTokenParamCompat.isGpt5Family(modelName);
-        final String modelTag = isOSeries ? "o-series" : (isGpt5 ? "gpt-5.*" : "openai");
-
-        // --- Base preset by verbosityHint ---
-        int hardCharCap;
-        int summaryMinLines;
-        int summaryMaxLines;
-        int coreMinLines;
-        int coreMaxLines;
-        int evidenceBullets;
-        int explainBullets;
-        int nextBullets;
-
-        switch (vh) {
-            case "brief" -> {
-                hardCharCap = 1300;
-                summaryMinLines = 2;
-                summaryMaxLines = 3;
-                coreMinLines = 4;
-                coreMaxLines = 7;
-                evidenceBullets = 3;
-                explainBullets = 4;
-                nextBullets = 2;
-            }
-            case "deep" -> {
-                hardCharCap = 2700;
-                summaryMinLines = 3;
-                summaryMaxLines = 5;
-                coreMinLines = 8;
-                coreMaxLines = 14;
-                evidenceBullets = 7;
-                explainBullets = 10;
-                nextBullets = 4;
-            }
-            case "ultra" -> {
-                hardCharCap = 3600;
-                summaryMinLines = 3;
-                summaryMaxLines = 6;
-                coreMinLines = 10;
-                coreMaxLines = 18;
-                evidenceBullets = 9;
-                explainBullets = 14;
-                nextBullets = 5;
-            }
-            default -> { // standard
-                hardCharCap = 1900;
-                summaryMinLines = 2;
-                summaryMaxLines = 4;
-                coreMinLines = 6;
-                coreMaxLines = 10;
-                evidenceBullets = 5;
-                explainBullets = 7;
-                nextBullets = 3;
-            }
-        }
-
-        // Token budget -> char cap scaling (Korean chars per token is variable; keep
-        // conservative)
-        int scaledCharCap = (int) Math.round(tok * 1.8);
-        if (scaledCharCap < 900)
-            scaledCharCap = 900;
-        // Prefer the stricter of the two caps.
-        hardCharCap = Math.min(hardCharCap, scaledCharCap);
-
-        // --- AnswerMode adjustments ---
-        switch (am) {
-            case FACT -> {
-                evidenceBullets = Math.min(12, evidenceBullets + 2);
-                explainBullets = Math.max(3, explainBullets - 1);
-            }
-            case BALANCED -> {
-                evidenceBullets = Math.min(12, evidenceBullets + 1);
-            }
-            case CREATIVE -> {
-                evidenceBullets = Math.max(1, evidenceBullets - 2);
-                explainBullets = Math.min(18, explainBullets + 2);
-                nextBullets = Math.min(8, nextBullets + 1);
-            }
-            default -> {
-                // ALL_ROUNDER: no changes
-            }
-        }
-
-        // --- o-series adjustments (more aggressive compression; these models tend to
-        // be verbose) ---
-        if (isOSeries) {
-            hardCharCap = (int) Math.round(hardCharCap * 0.85);
-            explainBullets = Math.max(3, explainBullets - 2);
-            coreMaxLines = Math.max(coreMinLines, coreMaxLines - 2);
-        }
-
-        // Final clamps
-        if (hardCharCap < 800)
-            hardCharCap = 800;
-        if (evidenceBullets < 0)
-            evidenceBullets = 0;
-
-        String extraRules = "";
-        if (am == AnswerMode.FACT) {
-            extraRules = "- FACT 紐⑤뱶: ?듭떖 二쇱옣?먮뒗 媛?ν븳 ??[W#]/[V#] 洹쇨굅 留덉빱瑜?遺숈씠怨? 洹쇨굅媛 ?쏀븯硫?'異붿젙/?뺤씤 ?꾩슂'濡?紐낆떆.\n";
-        } else if (am == AnswerMode.CREATIVE) {
-            extraRules = "- CREATIVE 紐⑤뱶: 異붿륫/?꾩씠?붿뼱??'(異붿륫)' ?먮뒗 '(?꾩씠?붿뼱)'濡??쇰꺼留? 怨쇱옣/?ν솴??湲덉?.\n";
-        }
-
-        return """
-                ### OUTPUT LENGTH POLICY (prompt-enforced)
-                - model-group: %s
-                - profile: verbosity=%s, answerMode=%s, targetTokensOut=%d
-                - Hard cap: ~%d Korean characters. If you exceed, compress aggressively.
-                - Keep the same section order. If short on space: preserve '?붿빟' and '洹쇨굅' first.
-                - Do NOT output internal chain-of-thought. Output final answer only.
-                - Section budgets (tight):
-                  1) ?붿빟: %d~%d以?
-                  2) ?듭떖 ?듬?: %d~%d以?
-                  3) 洹쇨굅(Evidence): 理쒕? %d媛?bullet (媛?bullet 1以?
-                  4) 異붽? ?ㅻ챸/鍮꾧탳: 理쒕? %d媛?bullet
-                  5) ?ㅼ쓬 ?④퀎: 理쒕? %d媛?bullet
-                - Avoid filler. No long preambles. No repetition.
-                %s
-                """.formatted(modelTag, vh, am.name(), tok,
-                hardCharCap, summaryMinLines, summaryMaxLines, coreMinLines, coreMaxLines,
-                evidenceBullets, explainBullets, nextBullets, extraRules);
+            String verbosityHint, AnswerMode answerMode, Integer targetTokensOut) {
+        return ChatWorkflowOutputLengthPolicy.build(modelName, verbosityHint, answerMode, targetTokensOut);
     }
 
 

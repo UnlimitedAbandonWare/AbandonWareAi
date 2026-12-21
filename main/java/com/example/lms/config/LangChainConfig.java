@@ -60,7 +60,7 @@ import com.acme.aicore.domain.ports.WebSearchProvider;
 
 // Use SLF4J Logger directly instead of Lombok 
 
-import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore; // fallback??
+import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore; // 인메모리 대체 저장소
 // Added for Upstash vector store integration
 @Configuration
 @EnableConfigurationProperties(PineconeProps.class)
@@ -91,7 +91,7 @@ public class LangChainConfig {
         this.sesRepo = sesRepo;
     }
 
-    /* ?????????? OpenAI / Pinecone ???살씁???????????? */
+    /* OpenAI 및 Pinecone 설정 */
     // Resolve the OpenAI/Groq API key from configuration or environment. Use
     // the `openai.api.key` property when provided and fall back to the
     // OPENAI_API_KEY or GROQ_API_KEY environment variables otherwise.
@@ -175,7 +175,7 @@ public class LangChainConfig {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private VectorIngestProtectionService ingestProtectionService;
 
-    /* ?????????? Self-Ask ?濡ろ떟?????筌먲퐢六??????????? */
+    /* Self-Ask 검색 상한 */
     @Value("${search.selfask.max-depth:2}")
     private int selfAskMaxDepth;
     @Value("${search.selfask.web-top-k:8}")
@@ -188,8 +188,8 @@ public class LangChainConfig {
         return id -> new PersistentChatMemory(id.toString(), msgRepo, sesRepo);
     }
 
-    /* ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??1. LLM / ??ш끽維?????誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??*/
-    // [REMOVED] chatModel ???? LlmConfig.java?????@Primary???嶺뚮Ĳ?됭린??    // BeanDefinitionOverrideException ?袁⑸젻泳?????ш낄援??濚욌꼬?댄꺇???嶺뚮Ĳ?됭린???癰귙끋源?
+    /* 채팅 및 임베딩 모델 */
+    // 채팅 모델 기본 빈은 LlmConfig에서 관리한다.
     /*
      * @Bean
      * 
@@ -211,7 +211,7 @@ public class LangChainConfig {
      */
 
     /**
-     * ??⑤베毓???釉뚰????(RECOMMENDATION) ??ш끽維?????ㅼ굣筌?癲ル슢?꾤땟???????
+     * 추천에 사용할 채팅 모델의 대체 빈이다.
      */
     @Bean("moeChatModel")
     @ConditionalOnMissingBean(ChatModel.class)
@@ -292,12 +292,12 @@ public class LangChainConfig {
                 break;
 
             case "none":
-                // ??ш끽維??web-only RAG 癲ル슢?꾤땟???(??ш끽維????????濚밸Ŧ遊??
+                // 임베딩을 비활성화한 경우 지정한 차원의 NoopEmbeddingModel을 사용한다.
                 delegate = new com.example.lms.llm.NoopEmbeddingModel(embeddingDimensions);
                 break;
 
             case "ollama":
-                // ??れ삀???筌? ?棺??짆?쏆춾?Ollama /api/embed
+                // Ollama를 선택한 경우 등록된 Ollama 임베딩 모델을 사용한다.
                 delegate = ollamaEmbeddingModel;
                 break;
             case "hf":
@@ -426,13 +426,13 @@ public class LangChainConfig {
     }
 
     /*
-     * ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??1b. Upstash Vector Store (READ-ONLY) ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??     *
-     * The Upstash vector store adapter wraps the Upstash REST API and
-     * implements the {@link EmbeddingStore} interface. It is used as
-     * the read path for vector queries while writing operations are
-     * delegated to the Pinecone store. When Upstash is not configured
-     * (blank rest URL or API key) the adapter gracefully returns empty
-     * results.
+     * Upstash 벡터 저장소 연결
+     * Upstash 어댑터는 REST API를 통해 벡터 저장소를 사용한다.
+     * Upstash를 사용할 수 있으면 벡터 검색에 사용한다.
+     * 벡터 쓰기에는 아래 조건으로 선택한 저장소를 사용한다.
+     * 어댑터는 연결 설정이 없으면 빈 결과를 반환한다.
+     * 라우팅 저장소의 보조 검색은 아래 구현에서 처리한다.
+     *
      */
     // UpstashVectorStoreAdapter bean. When not configured (blank URL/API key),
     // the adapter degrades to empty results safely.
@@ -523,8 +523,8 @@ public class LangChainConfig {
                         : vectorStoreChoice.trim().toLowerCase(java.util.Locale.ROOT);
                 boolean preferUpstash = "upstash".equals(choice);
                 if (upstash != null && upstash.isConfigured() && upstash.isWriteEnabled()) {
-                    // Pinecone 雅?퍔瑗????=InMemory fallback)????됯뭅??癲ル슢?뤸뤃????ㅼ굣筌뤿뱶??upstash?????ャ뀕????濡ろ뜑???
-                    // writer??upstash??????????????ш끽維????類?뺨??щ빝影?놁씀? ?????嚥▲꺃?????筌뤾퍓???
+                    // Upstash 설정과 쓰기 권한이 모두 유효해야 한다.
+                    // Upstash를 선택했거나 후보가 인메모리 저장소면 Upstash를 쓰기 저장소로 사용한다.
                     if (preferUpstash || candidate instanceof InMemoryEmbeddingStore) {
                         return upstash;
                     }
@@ -557,7 +557,7 @@ public class LangChainConfig {
             }
 
             private void mirrorToUpstashFailSoft(String id, Embedding embedding, TextSegment embedded) {
-                // writer ????瓘琉??쎛 upstash癲?濚욌꼬?댄꺇??upsert ?袁⑸젻泳?
+                // 쓰기 저장소가 Upstash이면 같은 자료를 다시 저장하지 않는다.
                 if (writer == upstash)
                     return;
                 if (id == null || id.isBlank())
@@ -667,7 +667,7 @@ public class LangChainConfig {
             public String add(Embedding embedding, TextSegment embedded) {
                 TextSegment stamped = stampForWriter(embedding, embedded);
                 String id = writer.add(embedding, stamped);
-                // Upstash???筌?fail-soft??雅?퍔瑗띰㎖??壤?(???獄??
+                // 선택한 저장소에 쓴 뒤 Upstash 보조 저장을 시도하고 오류는 격리한다.
                 mirrorToUpstashFailSoft(id, embedding, stamped);
                 return id;
             }
@@ -930,7 +930,7 @@ public class LangChainConfig {
                         return upstash != null && upstash.isConfigured() ? guardedWriter.search(request) : result;
                     }
 
-                    // emb_fp 癲ル슢?????좊읈? ??? ??ш끽維곲?legacy)?????Writer ?濡ろ뜏??????Β?띾쭡
+                    // 지문 설정이 있고 상위 최대 8건에 지문이 하나도 없으면 쓰기 저장소를 검색해 결과가 있을 때만 우선한다.
                     if (embeddingFingerprint != null
                             && looksLikeLegacyFingerprint(result)) {
                         EmbeddingSearchResult<TextSegment> writerRes = guardedWriter.search(request);
@@ -986,13 +986,13 @@ public class LangChainConfig {
         return new RoutedEmbeddingStore();
     }
 
-    /* ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??2. ???살씁?????ャ뀖????誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??*/
+    /* 한국어 분석기 */
     @Bean
     public Analyzer koreanAnalyzer() {
         return new KoreanAnalyzer();
     }
 
-    /* ??誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??3. ???域밸Ŧ肉ヨキ?域밸Ŧ留?????誘딆궠已??誘딆궠已??誘딆궠已??誘딆궠已??*/
+    /* 웹 검색 결과 조회 */
     @Bean
     public WebSearchRetriever webSearchRetriever(
             com.example.lms.search.provider.WebSearchProvider webSearchProvider,
@@ -1014,7 +1014,7 @@ public class LangChainConfig {
                 educationClassifier);
     }
 
-    // (???ャ뀕?? ???ャ뀖??ChatModel - ??れ삀???chatModel????影?얠맽 ?釉뚰??? ????볥윞 Primary??????닳뵣 ??
+    // 등록된 ChatModel이 없는 경우 유틸리티 모델을 등록한다.
     @Bean("utilityChatModel")
     @ConditionalOnMissingBean(ChatModel.class)
     public ChatModel utilityChatModel(
@@ -1050,7 +1050,7 @@ public class LangChainConfig {
         return new ReciprocalRankFuser();
     }
 
-    // ???? Add: com.acme.aicore.adapters.search.CachedWebSearch bean (out-of-package)
+    // 보조 검색 공급자를 연결하는 CachedWebSearch 빈
     @Bean
     public CachedWebSearch cachedWebSearch(java.util.List<WebSearchProvider> providers) {
         if (providers == null || providers.isEmpty()) {
@@ -1143,10 +1143,10 @@ public class LangChainConfig {
         return new com.example.lms.health.LlmHealthIndicator(env);
     }
 
-    // ???レ탴??LangChainRAGService ??@Service ???濚밸Ŧ援욃ㅇ??筌뤾퍓???
-    // 濚욌꼬?댄꺇??????獄쏅똻??????紐꺿봼????ш낄援????嚥▲꺃彛?@Bean ?嶺뚮Ĳ?됭린????癰귙끋源??筌뤾퍓???
+    // LangChainRAGService는 서비스 컴포넌트로 등록된다.
+    // 이 설정에서 같은 서비스를 다시 등록하지 않는다.
 
     // NOTE:
-    // - HybridRetriever ??@Component ???濚밸Ŧ援욃ㅇ??筌뤾퍓??? (?????@Bean 癲ル슢???????? 癲ル슢???삳빝??
-    // - RetrievalHandler ??RetrieverChainConfig ????節뉗땡?@Bean ???⑥????癰궽블뀬??筌뤾퍓???
+    // - HybridRetriever는 컴포넌트 스캔으로 등록한다.
+    // - RetrievalHandler 빈은 RetrieverChainConfig에서 등록한다.
 }

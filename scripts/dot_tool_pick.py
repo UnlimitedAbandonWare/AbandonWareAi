@@ -3459,10 +3459,10 @@ def _uaw_reweight(root: Path, scored, cached_only: bool = False):
         return scored, None
     try:
         import uaw_dynamic_skill_bridge as uaw
-        cache = uaw.load_fresh_cache(root) if cached_only else None
-        if cached_only and cache is None:
-            return scored, None
         keys = [(e.get("skill") or e["id"]) for _, _, e in scored]
+        cache = uaw.load_fresh_cache(root, skill_names=keys, allow_full=True) if cached_only else None
+        if cached_only and (cache is None or cache.get("errors")):
+            return scored, None
         dyn = uaw.rank_skills(keys, root=root, precomputed=cache)
         probs = dyn.get("scores") or {}
         if not probs:
@@ -3505,8 +3505,8 @@ def _uaw_field(root: Path, keys, chosen: Optional[str] = None,
     info = None
     try:
         import uaw_dynamic_skill_bridge as uaw
-        cache = uaw.load_fresh_cache(root) if cached_only else None
-        if cached_only and cache is None:
+        cache = uaw.load_fresh_cache(root, skill_names=keys, allow_full=True) if cached_only else None
+        if cached_only and (cache is None or cache.get("errors")):
             return None
         info = uaw.dynamic_field(keys, root=root, precomputed=cache)
     except Exception:
@@ -3574,6 +3574,28 @@ def _vibe_router_fallback(root: Path, ask: str, router_cmd: str, reason: str) ->
         return meta
 
 
+def _analysis_candidates(root, ask, text, scored):
+    """Resolve mixed requests using the index, preserving explicit command routes."""
+    if not re.search(r"에이전트|스킬|세션", text):
+        return scored, None
+    if re.search(r"게임\s*스킬|지시서\s*만|랭킹.{0,12}(?:제외|금지|지\s*(?:마|말|않))", text):
+        scored = [item for item in scored if item[2]["id"] != "uaw-bridge"]
+    if (any(e["id"] != "session-friction-audit" for _, _, e in scored)
+            or not re.search(r"로그(?!인)|성능|계량|실패|마찰|효율", text)):
+        return scored, None
+    if scored and not re.search(r"브라우저|채팅|지시서\s*만|지\s*(?:마|말|않)|제외|금지", text):
+        return scored, None
+    resolved = _vibe_router_fallback(root, ask, "", "session-analysis")
+    if resolved.get("primary") == "demo1-session-friction-audit":
+        if not scored:
+            scored = [(-1, i, e) for i, e in enumerate(TRIGGERS)
+                      if e["id"] == "session-friction-audit"]
+        return scored, _router_fallback_route(root, resolved)
+    if re.search(r"지시서\s*만|지\s*(?:마|말|않)|제외|금지", text):
+        return [], None
+    return scored, None
+
+
 def pick(root: Path, ask: str, for_agent: Optional[str] = None,
          uaw_cached_only: bool = True) -> dict:
     # [WHY 2026-11-10] fail-soft: 비문자열 ask는 빈 ask로 강등해 no-match
@@ -3595,6 +3617,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
             scored.append((-score, order, entry))
     commit_denied = bool(_GIT_COMMIT_DENIED.search(text))
     scored = _git_candidates(scored, text, commit_denied)
+    scored, audit_route = _analysis_candidates(root, ask, text, scored)
     scored.sort(key=lambda item: (item[0], item[1]))
     if not scored:
         # [WHY 2026-11-10] Zero-Miss Fallback: agent_tool_find 2차 탐색으로
@@ -3767,6 +3790,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
         "priority": priority,
         "frequencyRank": freq_rank,
         "skill": skill_info,
+        **(audit_route["public"] if audit_route else {}),
         "primaryCommand": primary_cmd,
         "routeMode": _route_mode(primary_cmd, entry),
         "fallbacks": [_resolve_ask_cmd(f, ask)

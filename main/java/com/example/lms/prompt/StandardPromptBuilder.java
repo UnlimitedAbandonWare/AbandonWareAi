@@ -788,6 +788,13 @@ public class StandardPromptBuilder implements PromptBuilder {
 
     @Override
     public String buildInstructions(PromptContext ctx) {
+        return buildInstructionsWithPolicy(ctx).text();
+    }
+
+    /** Records which optional guidance was included without inspecting translated headings. */
+    public record InstructionResult(String text, boolean currentFeatureRecommendationsApplied) {}
+
+    public InstructionResult buildInstructionsWithPolicy(PromptContext ctx) {
         if (ctx != null && ctx.conversationScope() == com.example.lms.service.ChatConversationContext.Scope.G2) {
             StringBuilder g2 = new StringBuilder("""
                     ### EVEN G2 ANSWER
@@ -798,7 +805,7 @@ public class StandardPromptBuilder implements PromptBuilder {
             g2.append(java.util.Objects.toString(ctx.focusAnswerInstruction(), "")).append('\n');
             appendInteractionPolicyBlocks(g2, ctx);
             appendConversationFrameBlock(g2, ctx);
-            return g2.toString();
+            return new InstructionResult(g2.toString(), false);
         }
         String currentDate = LocalDate.now(ZoneId.of("Asia/Seoul")).toString();
         boolean hasSnippets = hasAnySnippets(ctx);
@@ -1161,6 +1168,7 @@ public class StandardPromptBuilder implements PromptBuilder {
 
         sb.append(sectionSpecBlock);
 
+        boolean currentFeatureRecommendationsApplied = false;
         if (adaptiveDepth && !retrievalOffDirectMode && !futureTech && citableEvidenceAvailable
                 && ctx.conversationScope() == com.example.lms.service.ChatConversationContext.Scope.DEFAULT
                 && (ctx.queryDomain() == null || ctx.queryDomain().isLowRisk())
@@ -1170,6 +1178,7 @@ public class StandardPromptBuilder implements PromptBuilder {
                 && NoEvidenceChatFallback.isFeatureSelectionRequest(safeQuery)
                 && ctx.evidence().stream().anyMatch(item -> item != null && "WEB".equals(item.kind())
                         && item.marker() != null && !item.marker().isBlank() && item.source() != null)) {
+            currentFeatureRecommendationsApplied = true;
             sb.append("""
 
                     ### CURRENT FEATURE RECOMMENDATIONS
@@ -1201,7 +1210,7 @@ public class StandardPromptBuilder implements PromptBuilder {
             appendBareDocumentInstructions(sb, ctx, safeQuery);
             appendActiveConstraintDirectives(sb);
         }
-        return sb.toString();
+        return new InstructionResult(sb.toString(), currentFeatureRecommendationsApplied);
     }
 
     private static void appendActiveConstraintDirectives(StringBuilder sb) {

@@ -178,6 +178,67 @@ class SkillRoutingCasesTest(unittest.TestCase):
         self.assertEqual(len(seen), len(set(seen)))
         self.assertEqual(expected, set(seen))
 
+    def test_projection_reserves_space_for_all_missing_references(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / ".agents/skills/INDEX.md"
+            index.parent.mkdir(parents=True)
+            sources = [f"scripts/{'x' * 115}/fixture-{i}.py" for i in range(12)]
+            paired = [f"scripts/{'y' * 115}/fixture-{i}.json" for i in range(12)]
+            routes = [f"  - kind: script/tool\n    canonicalId: fixture-{i}\n"
+                      f"    source: {source}\n    pairedArtifact: {artifact}\n"
+                      for i, (source, artifact) in enumerate(zip(sources, paired))]
+            index.write_text("```yaml\nroutes:\n" + "".join(routes) + "```\n", encoding="utf-8")
+            seen = []
+            page = 0
+            while page is not None:
+                result = router.project_routes(root, page=page, max_bytes=2000)
+                self.assertLessEqual(len(router.projection_json(result).encode("utf-8")), 2000)
+                self.assertEqual(result["missingPathsScope"], "page")
+                self.assertEqual(result["missingPaths"], sorted(
+                    row[key] for row in result["routes"] for key in ("source", "pairedArtifact")))
+                for row in result["routes"]:
+                    self.assertIsNone(row["sha256"])
+                    self.assertIsNone(row["pairedSha256"])
+                    seen.append(row["source"])
+                page = result["nextPage"]
+            self.assertEqual(seen, sources)
+
+    def test_projection_path_comments_preserve_quoted_fragments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            index = root / ".agents/skills/INDEX.md"
+            index.parent.mkdir(parents=True)
+            script = root / "scripts/live.py"
+            script.parent.mkdir()
+            script.write_bytes(b"fixture")
+            artifact = root / "scripts/suites.json"
+            artifact.write_text('{"id":"suite # label"}', encoding="utf-8")
+            index.write_text(
+                '```yaml\nroutes:\n'
+                '  - kind: script/tool\n    canonicalId: live\n'
+                '    source: "scripts/live.py"  # present\n'
+                "    pairedArtifact: 'scripts/suites.json#suite # label'\t# present\n"
+                "    trigger: 'find #tag'\n"
+                '  - kind: script/tool\n    canonicalId: archived\n'
+                "    source: 'scripts/quoted.py'  # archived\n"
+                '    pairedArtifact: scripts/plain.json#future  # archived\n```\n', encoding="utf-8")
+
+            result = router.project_routes(root, max_bytes=2000)
+            self.assertLessEqual(len(router.projection_json(result).encode("utf-8")), 2000)
+            live, archived = result["routes"]
+            self.assertEqual(live["source"], "scripts/live.py")
+            self.assertEqual(live["sha256"], hashlib.sha256(b"fixture").hexdigest())
+            self.assertEqual(live["pairedArtifact"], "scripts/suites.json#suite # label")
+            self.assertEqual(live["pairedSha256"], hashlib.sha256(artifact.read_bytes()).hexdigest())
+            self.assertEqual(live["trigger"], "find #tag")
+            self.assertEqual(archived["source"], "scripts/quoted.py")
+            self.assertEqual(archived["pairedArtifact"], "scripts/plain.json#future")
+            self.assertEqual(result["missingPaths"], ["scripts/plain.json#future", "scripts/quoted.py"])
+            artifact.write_text('{"id":"other"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "route-fragment-missing"):
+                router.project_routes(root, max_bytes=2000)
+
     def test_projection_cache_rechecks_same_size_bytes_and_identity(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

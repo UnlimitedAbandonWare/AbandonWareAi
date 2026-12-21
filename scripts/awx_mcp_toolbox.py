@@ -171,6 +171,14 @@ JPA_REPOSITORY_EXTENDS_RE = re.compile(
     r"(?m)\bextends\s+(?:[\w.]+\.)?(?:Jpa|Crud|PagingAndSorting)Repository\s*<"
 )
 SAFE_AUDIT_FIELDS = (
+    "event",
+    "client",
+    "server",
+    "capability",
+    "callId",
+    "attempt",
+    "observedAt",
+    "ok",
     "requestId",
     "sessionId",
     "nodeRole",
@@ -1281,6 +1289,7 @@ def main() -> int:
         return 1 if failed else 0
 
     started = time.monotonic()
+    handler_input = None
     try:
         payload = load_payload(args.input_json)
         requested_tool = args.tool.strip()
@@ -1321,7 +1330,9 @@ def main() -> int:
         }
         if tool not in handlers:
             raise ValueError(f"unknown_tool:{tool}")
+        handler_input = payload
         result = handlers[tool](payload)
+        handler_input = None
         finalize(tool, payload, result, started)
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
         return 0
@@ -1334,7 +1345,14 @@ def main() -> int:
             "failReason": exc.__class__.__name__,
             "message": safe_message(str(exc), 240),
         }
-        finalize(args.tool, {}, result, started)
+        if handler_input is not None:
+            try:
+                finalize(tool, handler_input, result, started)
+            except (OSError, ValueError, TypeError):
+                # An unavailable optional log must not replace the handler error.
+                finalize(args.tool, {}, result, started)
+        else:
+            finalize(args.tool, {}, result, started)
         print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
         return 1
 
@@ -1358,6 +1376,7 @@ def load_payload(raw_arg: str) -> dict[str, Any]:
 
 
 def finalize(tool: str, payload: dict[str, Any], result: dict[str, Any], started: float) -> None:
+    observed_ok = result.get("ok")
     result.setdefault("schemaVersion", SCHEMA_VERSION)
     result.setdefault("ok", True)
     result.setdefault("toolName", tool)
@@ -1370,13 +1389,26 @@ def finalize(tool: str, payload: dict[str, Any], result: dict[str, Any], started
     result.setdefault("decision", "ok" if result.get("ok", True) else "failed")
     result.setdefault("failReason", "")
     verify_log = payload.get("verify_log")
+    audit_log = payload.get("audit_log")
+    if not (isinstance(verify_log, str) and verify_log.strip() or isinstance(audit_log, str) and audit_log.strip()):
+        return
+    capability = payload.get("capability")
+    attempt = payload.get("attempt", 1)
+    call_id = payload.get("callId")
+    client = payload.get("client")
+    audit = dict(result, event="call", server="awx_mcp_toolbox", toolName=TOOL_ALIASES.get(tool, tool),
+                 client=client if client in ("codex", "devin", "sol", "grok") else "",
+                 ok=observed_ok if type(observed_ok) is bool else None,
+                 capability=capability if isinstance(capability, str) and re.fullmatch(r"[a-z_]{1,48}", capability) else "",
+                 callId=stable_hash(call_id) if isinstance(call_id, str) and call_id else os.urandom(16).hex(),
+                 attempt=attempt if type(attempt) is int and attempt > 0 else 1,
+                 observedAt=dt.datetime.now(dt.timezone.utc).isoformat())
     if isinstance(verify_log, str) and verify_log.strip():
         verify_log_path = resolve_path(verify_log)
         result.setdefault("verifyLog", str(verify_log_path))
-        append_verify_log(verify_log_path, result)
-    audit_log = payload.get("audit_log")
+        append_verify_log(verify_log_path, audit)
     if isinstance(audit_log, str) and audit_log.strip():
-        append_audit(Path(audit_log), result)
+        append_audit(Path(audit_log), audit)
 
 
 def deployment_public_base_url() -> str:

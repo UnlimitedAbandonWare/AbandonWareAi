@@ -25,6 +25,24 @@ class BraveSearchQuotaResponseTest {
     }
 
     @Test
+    void idlePollsCannotStartOrReviveASingleLaneCooldown() {
+        var service = new BraveSearchService(
+                new BraveSearchProperties(true, ENDPOINT, "", 1, 8, 0L, 0, 2000));
+        var previousPoll = (java.util.concurrent.atomic.AtomicLong)
+                ReflectionTestUtils.getField(service, "lastCooldownCheckEpochMs");
+        for (long deadline : new long[]{0L, System.currentTimeMillis() - 5000L}) {
+            service.cooldownUntilEpochMs().set(deadline);
+            assertEquals(0L, service.cooldownRemainingMs());
+            previousPoll.set(System.currentTimeMillis() - 2000L);
+            assertEquals(0L, service.cooldownRemainingMs());
+            assertFalse(service.isCoolingDown());
+        }
+        service.recordLaneCooldown("legacy", System.currentTimeMillis() + 10000L);
+        assertTrue(service.cooldownRemainingMs() > 0L);
+        assertTrue(service.isCoolingDown());
+    }
+
+    @Test
     void explicitMonthlyExhaustionWithoutHeadersStopsTheFreeLaneOnly() {
         var service = service();
         var wire = respondWith429(service, "QUOTA_LIMITED");

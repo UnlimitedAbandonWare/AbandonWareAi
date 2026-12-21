@@ -93,6 +93,157 @@ class CentralExecCoordinatorTests(unittest.TestCase):
         self.assertNotEqual(current['id'], previous['id'])
         self.assertEqual(current['state'], 'pending')
 
+    def expired_registration_completion(self):
+        root = Path(self.store)
+        source = root / "main/resources/changed.txt"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b"completed edit")
+        path = source.relative_to(root).as_posix()
+        full_scope = [path, "scripts/other.py"]
+        now = coord.utc_now()
+        claim = dict(coord._entry("writer", None, 300, now - timedelta(hours=3), "job"),
+                     id="ce-writer", generation=2, runId="done-run", registrationAttemptId="attempt-one",
+                     paths=full_scope, preimages={path: "1" * 64, full_scope[1]: None})
+        expired = dict(coord._entry("other", None, 300, now - timedelta(hours=3)),
+                       paths=["a/expired.py"])
+        store = coord.Store(root / "coord")
+        with store.mutex():
+            store.save({"claims": [claim, expired], "verifyQueue": [], "portAuth": None})
+        args = Namespace(worker="writer", path=[path], note="", completed_edit=True,
+                         claim_gen=2, claim_acquired_at=claim["acquiredAt"], run_id="done-run",
+                         task_id="job", registration_attempt_id="attempt-one", claim_path=full_scope,
+                         expected_postimages=json.dumps({path: hashlib.sha256(source.read_bytes()).hexdigest()}))
+        return store, root, claim, args
+
+    def test_expired_exact_done_registration_can_enqueue_then_release(self):
+        store, root, claim, args = self.expired_registration_completion()
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                patch.object(coord, "_notify_vision"):
+            result, code = coord.cmd_enqueue_verify(store, args)
+            self.assertEqual((code, result["status"]), (0, "enqueued"), result)
+            ticket = result["ticket"]
+            self.assertEqual(ticket["paths"], args.path)
+            self.assertEqual(ticket["completion"]["registrationAttemptId"], "attempt-one")
+            self.assertEqual(ticket["completion"]["claimPaths"], claim["paths"])
+            self.assertEqual(store.load()["claims"], [claim])
+            again, again_code = coord.cmd_enqueue_verify(store, args)
+            self.assertEqual((again_code, again["ticket"]["id"]), (0, ticket["id"]))
+            release_args = Namespace(**(vars(args) | {"path": claim["paths"]}))
+            released, release_code = coord.cmd_release_edit(store, release_args)
+            self.assertEqual((release_code, released["released"], released["remaining"]),
+                             (0, claim["paths"], []))
+        self.assertEqual(store.load()["claims"], [])
+        self.assertEqual(store.load()["verifyQueue"], [ticket])
+
+    def test_unproven_done_registration_does_not_enqueue_or_block_reaping(self):
+        overrides = ({"registration_attempt_id": None}, {"registration_attempt_id": "another-attempt"},
+                     {"claim_gen": 1}, {"run_id": "wrong-run"}, {"task_id": "wrong-job"},
+                     {"claim_acquired_at": "2026-01-01T00:00:00+00:00"}, {"claim_path": []},
+                     {"claim_path": ["main/resources/changed.txt"]}, {"expected_postimages": "{}"})
+        for fields in overrides:
+            with self.subTest(fields=fields):
+                store, root, _, args = self.expired_registration_completion()
+                with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                        patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"):
+                    reply, code = coord.cmd_enqueue_verify(store, Namespace(**(vars(args) | fields)))
+                self.assertEqual((code, reply["status"]), (3, "denied"))
+                self.assertEqual(store.load()["verifyQueue"], [])
+                self.assertEqual(store.load()["claims"], [])
+
+    def test_done_registration_ticket_leaves_original_expiry_reapable(self):
+        store, root, _, args = self.expired_registration_completion()
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                patch.object(coord, "_notify_vision"):
+            result, code = coord.cmd_enqueue_verify(store, args)
+            self.assertEqual((code, result["status"]), (0, "enqueued"), result)
+            result_claim, claim_code = coord.cmd_claim_edit(store, Namespace(
+                worker="successor", pid=None, path=args.path, ttl_sec=300))
+        self.assertEqual((claim_code, result_claim["reaped"]["claimsReaped"]), (0, 1))
+        self.assertEqual(store.load()["claims"], [result_claim["claim"]])
+        self.assertEqual(store.load()["verifyQueue"], [result["ticket"]])
+
+    def test_completed_ticket_and_exact_release_commit_before_successor(self):
+        store, root, claim, args = self.expired_registration_completion()
+        args.release_on_enqueue = True
+        expected_receipt = {
+            "worker": "writer", "run_id": "done-run", "claimGen": 2,
+            "acquiredAt": claim["acquiredAt"], "taskId": "job",
+            "registrationAttemptId": "attempt-one", "paths": claim["paths"],
+        }
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                patch.object(coord, "_notify_vision"), patch.object(store, "save", wraps=store.save) as saves:
+            result, code = coord.cmd_enqueue_verify(store, args)
+            self.assertEqual((code, result["status"]), (0, "enqueued"), result)
+            self.assertEqual(saves.call_count, 1)
+            persisted = store.load()
+            self.assertEqual(persisted["claims"], [])
+            self.assertEqual(persisted["verifyQueue"], [result["ticket"]])
+            self.assertEqual(result["ticket"]["releaseReceipt"], expected_receipt)
+            successor, claim_code = coord.cmd_claim_edit(store, Namespace(
+                worker="writer", pid=None, path=args.path, ttl_sec=300, task_id="successor-job",
+                registration_attempt_id="attempt-two"))
+            self.assertEqual(claim_code, 0)
+            self.assertEqual(successor["reaped"]["claimsReaped"], 0)
+            before_retry = store.state_path.read_bytes()
+            self.assertEqual(coord.cmd_enqueue_verify(store, args)[1], 3)
+            self.assertEqual(store.state_path.read_bytes(), before_retry)
+
+    def test_atomic_release_can_attach_receipt_to_existing_valid_ticket(self):
+        store, root, claim, args = self.expired_registration_completion()
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                patch.object(coord, "_notify_vision"):
+            first, code = coord.cmd_enqueue_verify(store, args)
+            self.assertEqual((code, first["status"]), (0, "enqueued"))
+            self.assertNotIn("releaseReceipt", first["ticket"])
+            self.assertEqual(store.load()["claims"], [claim])
+            args.release_on_enqueue = True
+            second, code = coord.cmd_enqueue_verify(store, args)
+        self.assertEqual((code, second["ticket"]["id"]), (0, first["ticket"]["id"]))
+        self.assertEqual(second["ticket"]["releaseReceipt"]["paths"], claim["paths"])
+        self.assertEqual(store.load()["claims"], [])
+        self.assertEqual(store.load()["verifyQueue"], [second["ticket"]])
+
+    def test_atomic_release_refuses_denied_or_ignored_completion(self):
+        store, root, claim, args = self.expired_registration_completion()
+        args.release_on_enqueue = True
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"):
+            denied, code = coord.cmd_enqueue_verify(store, Namespace(
+                **(vars(args) | {"registration_attempt_id": "different-attempt"})))
+            self.assertEqual((code, denied["status"]), (3, "denied"))
+            self.assertEqual(store.load()["claims"], [claim])
+            with store.mutex():
+                doc = store.load()
+                doc["claims"][0]["preimages"].update(json.loads(args.expected_postimages))
+                store.save(doc)
+            ignored, code = coord.cmd_enqueue_verify(store, args)
+        self.assertEqual((code, ignored["status"]), (0, "ignored"))
+        self.assertEqual(store.load()["claims"][0]["registrationAttemptId"], "attempt-one")
+        self.assertEqual(store.load()["verifyQueue"], [])
+
+    def test_atomic_release_requires_tagged_completed_edit(self):
+        advisory = self.run_cli("enqueue-verify", "--worker", "writer", "--release-on-enqueue")
+        self.assertEqual(advisory.returncode, 3)
+        self.assertEqual(self.body(advisory)["reason"], "completion-release-requires-completed-edit")
+        store, root, claim, args = self.expired_registration_completion()
+        with store.mutex():
+            doc = store.load()
+            doc["claims"][0].pop("registrationAttemptId")
+            store.save(doc)
+        claim.pop("registrationAttemptId")
+        args.registration_attempt_id = None
+        args.release_on_enqueue = True
+        with patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"):
+            denied, code = coord.cmd_enqueue_verify(store, args)
+        self.assertEqual((code, denied["reason"]), (3, "completion-release-binding-unproven"))
+        self.assertEqual(store.load()["claims"], [claim])
+        self.assertEqual(store.load()["verifyQueue"], [])
+
     def test_claim_edit_disjoint_workers(self):
         a = self.run_cli("claim-edit", "--worker", "w1",
                          "--path", "scripts/foo.py")
@@ -176,6 +327,56 @@ class CentralExecCoordinatorTests(unittest.TestCase):
         retry = self.run_cli("acquire-port-auth", "--worker", "c2",
                              "--role", "coordinator")
         self.assertEqual(retry.returncode, 0, retry.stdout)
+
+    def test_port_auth_conflict_only_saves_actual_reaping(self):
+        store = coord.Store(self.store)
+        now = coord.utc_now()
+        holder = coord._entry("holder", None, 300, now)
+        expired = dict(coord._entry("expired", None, -60, now), paths=["a/expired.py"])
+        args = Namespace(role="coordinator", worker="requester", pid=None, ttl_sec=300, fence_writers=False)
+        with store.mutex():
+            store.save({"claims": [], "portAuth": holder, "verifyQueue": []})
+        before = store.state_path.read_bytes()
+        with patch.object(store, "save", wraps=store.save) as save:
+            reply, code = coord.cmd_acquire_port_auth(store, args)
+            self.assertEqual((code, reply["reason"], reply["holder"]), (7, "port-auth-held", holder))
+            save.assert_not_called()
+        self.assertEqual(store.state_path.read_bytes(), before)
+
+        with store.mutex():
+            state = store.load()
+            state["claims"].append(expired)
+            store.save(state)
+        with patch.object(store, "save", wraps=store.save) as save:
+            reply, code = coord.cmd_acquire_port_auth(store, args)
+            self.assertEqual((code, reply["reason"], reply["holder"]), (7, "port-auth-held", holder))
+            save.assert_called_once()
+        state = store.load()
+        self.assertEqual((state["claims"], state["portAuth"], state["verifyQueue"]), ([], holder, []))
+
+    def test_reconcile_overlap_conflict_saves_actual_reaping(self):
+        store = coord.Store(self.store)
+        now = coord.utc_now()
+        file_path = "main/resources/synthetic-verify.txt"
+        current = dict(coord._entry("active-owner", None, 300, now), paths=[file_path])
+        expired = dict(coord._entry("expired", None, -60, now), paths=["a/expired.py"])
+        auth = coord._entry("expired-auth", None, -60, now)
+        ticket = {"id": "vq-overlap", "worker": "previous-owner", "state": "pending",
+                  "paths": [file_path], "postimages": {file_path: "a" * 64}}
+        args = Namespace(role="coordinator", worker=None, ticket=ticket["id"], replacement=None)
+        with store.mutex():
+            store.save({"claims": [current, expired], "portAuth": auth, "verifyQueue": [ticket]})
+
+        with patch.object(store, "save", wraps=store.save) as save:
+            reply, code = coord.cmd_reconcile_verify(store, args)
+            self.assertEqual((code, reply["reason"]), (7, "active-claim-overlaps-ticket"))
+            save.assert_called_once()
+            state = store.load()
+            self.assertEqual((state["claims"], state["portAuth"], state["verifyQueue"]), ([current], None, [ticket]))
+            save.reset_mock()
+            reply, code = coord.cmd_reconcile_verify(store, args)
+            self.assertEqual((code, reply["reason"]), (7, "active-claim-overlaps-ticket"))
+            save.assert_not_called()
 
     def test_enqueue_verify_ticket(self):
         enq = self.run_cli("enqueue-verify", "--worker", "w1",
@@ -415,6 +616,159 @@ class CentralExecCoordinatorTests(unittest.TestCase):
             )
             obs = coord.fleet_run_lookup(Path(td) / "devin-fleet")
             self.assertEqual(obs({"runId": "20261209-100000-nested-111111"}), "DONE")
+
+    def test_registration_binding_requires_original_claim_and_exact_release(self):
+        store = coord.Store(self.store)
+        paths = ["a/one.py", "a/two.py"]
+        claim_args = Namespace(worker="writer", path=paths, pid=None, ttl_sec=300,
+                               task_id="job", registration_attempt_id="attempt-1")
+        with patch.object(coord, "_claim_preimages", return_value={p: "a" * 64 for p in paths}), \
+                patch.object(coord, "_notify_vision"):
+            result, code = coord.cmd_claim_edit(store, claim_args)
+        self.assertEqual(code, 0)
+        original = result["claim"]
+        release_args = dict(worker="writer", run_id="exact-run", task_id="job", path=paths,
+                            claim_gen=original["generation"], claim_acquired_at=original["acquiredAt"],
+                            registration_attempt_id="attempt-1")
+
+        def bind(claim, run_id="exact-run"):
+            return coord.bind_delegated_edit_run_outcome(
+                self.store, "writer", ["A/Two.py", "a/one.py"], claim, run_id,
+                registration_attempt_id="attempt-1")
+
+        def release(**overrides):
+            return coord.cmd_release_edit(store, Namespace(**(release_args | overrides)))
+
+        with patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                patch.object(coord, "_notify_vision"):
+            before = store.state_path.read_bytes()
+            self.assertEqual(release()[0]["reason"], "claim-run-id-mismatch")
+            for fields in ({"generation": None}, {"taskId": "other-job"},
+                           {"registrationAttemptId": "attempt-2"}, {"paths": [paths[0]]},
+                           {"preimages": {p: "b" * 64 for p in paths}}):
+                with self.subTest(fields=fields):
+                    self.assertFalse(bind(original | fields)["ok"])
+            self.assertEqual(store.state_path.read_bytes(), before)
+            self.assertEqual(bind(original)["claim"]["runId"], "exact-run")
+            bound = store.state_path.read_bytes()
+            self.assertEqual(bind(original)["status"], "bound")
+            self.assertFalse(bind(original, "different-run")["ok"])
+            for fields in ({"claim_gen": None}, {"run_id": None}, {"task_id": None},
+                           {"claim_acquired_at": None}, {"path": [paths[0]]},
+                           {"registration_attempt_id": "attempt-2"}):
+                with self.subTest(fields=fields):
+                    self.assertEqual(release(**fields)[1], 3)
+            self.assertEqual(store.state_path.read_bytes(), bound)
+            receipt, code = release()
+            self.assertEqual((code, receipt["released"], receipt["remaining"]), (0, paths, []))
+            self.assertEqual(release()[0]["reason"], "claim-not-found-or-expired")
+        self.assertEqual(store.load()["claims"], [])
+
+    def test_late_receipt_cannot_bind_to_reacquired_name(self):
+        store = coord.Store(self.store)
+        path = "a/source.py"
+        args = Namespace(worker="writer", path=[path], pid=None, ttl_sec=0,
+                         task_id="job", registration_attempt_id="attempt-1")
+        with patch.object(coord, "_claim_preimages", return_value={path: None}), \
+                patch.object(coord, "_notify_vision"):
+            first, _ = coord.cmd_claim_edit(store, args)
+            original = first["claim"]
+            self.assertEqual(coord.cmd_claim_edit(store, args)[1], 7)
+            result = coord.inspect_and_reap_stale(store)
+            self.assertEqual(result["heldAmbiguous"][0]["reason"], "registration_run_unbound")
+            released, code = coord.cmd_release_edit(store, Namespace(
+                **vars(args), claim_gen=original["generation"], claim_acquired_at=original["acquiredAt"]))
+            self.assertEqual((code, released["released"]), (0, [path]))
+            args.registration_attempt_id = "attempt-2"
+            second, code = coord.cmd_claim_edit(store, args)
+        self.assertEqual(code, 0)
+        self.assertEqual(second["claim"]["generation"], original["generation"])
+        late = coord.bind_delegated_edit_run_outcome(
+            self.store, "writer", [path], original, "late-run", registration_attempt_id="attempt-1")
+        self.assertEqual(late["reason"], "claim-acquisition-mismatch")
+        self.assertNotIn("runId", store.load()["claims"][0])
+
+    def test_denied_bind_persists_expired_unbound_claim_and_port_reap(self):
+        store = coord.Store(self.store)
+        now = coord.utc_now()
+        dead = coord._entry("expired", None, -5, now)
+        with store.mutex():
+            store.save({"claims": [{**dead, "paths": ["a/expired.py"]}],
+                        "portAuth": dead, "verifyQueue": [{"id": "pending"}]})
+        reply, code = coord.cmd_bind_edit_run(store, Namespace(
+            worker="expired", path=["a/expired.py"], run_id="late-run", claim_gen=1,
+            claim_acquired_at=dead["acquiredAt"]))
+        self.assertEqual((code, reply["reason"]), (3, "claim-not-found-or-expired"))
+        state = store.load()
+        self.assertEqual(state["claims"], [])
+        self.assertIsNone(state["portAuth"])
+        self.assertEqual(state["verifyQueue"], [{"id": "pending"}])
+
+    def test_takeover_release_requires_exact_scope_and_stopped_pid_owner(self):
+        store = coord.Store(self.store)
+        paths = ["a/one.py", "a/two.py"]
+        with patch.object(coord, "_notify_vision"):
+            result, code = coord.cmd_claim_edit(store, Namespace(
+                worker="worker", path=paths, pid=os.getpid(), ttl_sec=300))
+        self.assertEqual(code, 0)
+        claim = result["claim"]
+        args = Namespace(worker="worker", path=[paths[0]], claim_gen=claim["generation"],
+                         claim_acquired_at=claim["acquiredAt"], require_full_scope=True,
+                         require_owner_stopped=True)
+        before = store.state_path.read_bytes()
+        self.assertEqual(coord.cmd_release_edit(store, args)[0]["reason"], "claim-paths-mismatch")
+        args.path = paths
+        self.assertEqual(coord.cmd_release_edit(store, args)[0]["reason"], "claim-owner-stop-unproven")
+        self.assertEqual(store.state_path.read_bytes(), before)
+        with patch.object(coord, "pid_state", return_value=("exited", None)), patch.object(coord, "_notify_vision"):
+            released, code = coord.cmd_release_edit(store, args)
+        self.assertEqual((code, released["released"], released["remaining"]), (0, paths, []))
+
+    def test_native_conflicts_skip_unrelated_reads_and_only_save_real_reap(self):
+        root = Path(self.store)
+        store = coord.Store(root / "store")
+        fleet = root / "data" / "devin-fleet"
+        run_id = "fixture-native-run"
+        record = fleet.parent / "devin-sub" / run_id / "sub-run.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{"state":"RUNNING","terminal":false}', encoding="utf-8")
+        fleet.mkdir()
+        for i in range(200):
+            (fleet / f"{i}.fleet-progress.json").write_text('{"jobs":{}}', encoding="utf-8")
+        for i in range(5):
+            fallback = fleet / "sol62-fallback" / "wave" / str(i) / "result.json"
+            fallback.parent.mkdir(parents=True)
+            fallback.write_text('{"status":"DONE"}', encoding="utf-8")
+        block = "a/blocked.py"
+        args = Namespace(worker="holder", path=[block], pid=None, ttl_sec=300, run_id=run_id)
+        with patch.object(coord, "DEFAULT_FLEET_DIR", fleet), patch.object(coord, "SCRIPT_DIR", root / "scripts"), \
+                patch.object(coord, "_notify_vision"), patch.object(coord, "_claim_preimages", return_value={}), \
+                patch.object(coord, "_read_run_manifest", wraps=coord._read_run_manifest) as reads, \
+                patch.object(store, "save", wraps=store.save) as saves:
+            self.assertEqual(coord.cmd_claim_edit(store, args)[1], 0)
+            before = store.state_path.read_bytes()
+            other = Namespace(worker="other", path=[block], pid=None, ttl_sec=300)
+            saves.reset_mock()
+            for _ in range(20):
+                reply, code = coord.cmd_claim_edit(store, other)
+                self.assertEqual((code, reply["reason"]), (7, "source-target-overlap"))
+            self.assertEqual(saves.call_count, 0)
+            self.assertFalse(any(call.args[0].is_relative_to(fleet) and call.args[0].is_file()
+                                 for call in reads.call_args_list))
+            self.assertEqual(store.state_path.read_bytes(), before)
+            with store.mutex():
+                state = store.load()
+                state["portAuth"] = coord._entry("expired", None, -10, coord.utc_now())
+                state["verifyQueue"] = [{"id": "pending"}]
+                store.save(state)
+            saves.reset_mock()
+            self.assertEqual(coord.cmd_claim_edit(store, other)[1], 7)
+            self.assertEqual(saves.call_count, 1)
+            state = store.load()
+            self.assertIsNone(state["portAuth"])
+            self.assertEqual(state["verifyQueue"], [{"id": "pending"}])
+            other.path = ["a/independent.py"]
+            self.assertEqual(coord.cmd_claim_edit(store, other)[1], 0)
 
 
 if __name__ == "__main__":

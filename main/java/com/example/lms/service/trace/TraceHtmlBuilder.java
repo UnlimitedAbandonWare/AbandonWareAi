@@ -257,7 +257,7 @@ public class TraceHtmlBuilder {
             sb.append("<details class='trace-fold' open>");
             sb.append("<summary><strong>Web Trace</strong>");
             sb.append(" <span class='text-muted small'>provider=").append(escape(safeValue(rawTrace.provider)))
-                    .append(" 쨌 total=").append(escape(fmtMs(rawTrace.totalMs))).append("</span>");
+                    .append(" \u00b7 total=").append(escape(fmtMs(rawTrace.totalMs))).append("</span>");
             sb.append("</summary>");
 
             sb.append("<div class='trace-kv'>");
@@ -1065,14 +1065,14 @@ public class TraceHtmlBuilder {
             sb.append(applied ? "applied" : "not-applied");
         }
         if (skipReason != null && !skipReason.isBlank() && (decision == null || !decision.contains(skipReason))) {
-            sb.append(" 쨌 reason=").append(escape(skipReason));
+            sb.append(" \u00b7 reason=").append(escape(skipReason));
         }
         Object cnt = extraMeta.get("web.naver.planHintBoostOnly.count");
         if (cnt != null)
-            sb.append(" 쨌 count=").append(escape(String.valueOf(cnt)));
+            sb.append(" \u00b7 count=").append(escape(String.valueOf(cnt)));
         Object sc = extraMeta.get("web.naver.planHintBoostOnly.skipped.count");
         if (sc != null)
-            sb.append(" 쨌 skipped=").append(escape(String.valueOf(sc)));
+            sb.append(" \u00b7 skipped=").append(escape(String.valueOf(sc)));
         sb.append("</summary>");
 
         // --- main key/value block ---
@@ -1444,11 +1444,11 @@ public class TraceHtmlBuilder {
         sb.append("<summary>");
         sb.append("events=").append(events.size());
         if (missingCount > 0)
-            sb.append(" 쨌 missing=").append(missingCount);
+            sb.append(" \u00b7 missing=").append(missingCount);
         if (generatedCount > 0)
-            sb.append(" 쨌 generated=").append(generatedCount);
+            sb.append(" \u00b7 generated=").append(generatedCount);
         if (mdcBridgeCount > 0)
-            sb.append(" 쨌 mdcBridge=").append(mdcBridgeCount);
+            sb.append(" \u00b7 mdcBridge=").append(mdcBridgeCount);
         sb.append("</summary>");
 
         sb.append("<table class='trace-table small'>");
@@ -1700,10 +1700,10 @@ public class TraceHtmlBuilder {
             for (java.util.Map.Entry<String, Integer> en : byEvent.entrySet()) {
                 if (shownKinds++ >= 4)
                     break;
-                sb.append(" 쨌 ").append(escape(en.getKey())).append("=").append(en.getValue());
+                sb.append(" \u00b7 ").append(escape(en.getKey())).append("=").append(en.getValue());
             }
             if (byEvent.size() > 4) {
-                sb.append(" 쨌 ...");
+                sb.append(" \u00b7 ...");
             }
         }
         sb.append("</summary>");

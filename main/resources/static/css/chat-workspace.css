@@ -1016,6 +1016,9 @@
     .chat-app.chat-workspace .composer :is(#sendBtn,#stopBtn) { padding-inline: 8px; }
 }
 @media (max-height: 560px) {
+    /* Keep room for model rows when the chooser controls fill the viewport. */
+    .chat-app.chat-workspace dialog#modelBrowser { overflow-y: auto; }
+    .chat-app.chat-workspace dialog#modelBrowser .model-browser-panel { max-height: none; }
     .chat-app.chat-workspace .chat-empty-state { align-self: stretch; justify-content: flex-start; padding-block: 10px; }
     .chat-app.chat-workspace .welcome-symbol { display: none; }
     .chat-app.chat-workspace .quick-prompts { margin-top: 10px; }

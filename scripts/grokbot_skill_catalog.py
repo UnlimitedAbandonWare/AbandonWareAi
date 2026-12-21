@@ -5,11 +5,8 @@ GrokBot recipe / skill catalog (read-only, $0 local).
 
 Indexes the live GrokBot handover pack (HANDOVER.md + recipe files) so an
 agent can pull just the one recipe that matches an intent instead of
-loading the whole pack. The pack location resolves through
-PACK_DIR_CANDIDATES — first existing directory wins; live home is
-`agent-prompts/devin-agy-grokbot-upgrade-20261002/handover` (the legacy
-`.agents/skills/demo1-agy-directive-writer/references/grokbot-current/`
-pack was retired 2026-11).
+loading the whole pack. The active pack is
+`agent-prompts/devin-agy-grokbot-upgrade-20261002/handover`.
 
 Usage:
   python -B scripts/grokbot_skill_catalog.py list            # table of recipes
@@ -20,46 +17,41 @@ Usage:
 import argparse
 import json
 import os
+from pathlib import Path
 import re
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-# [WHY 2026-11-26] 레거시 grokbot-current 팩 폐기(archive) — 라이브 팩은
-# agent-prompts/devin-agy-grokbot-upgrade-20261002/handover 이다.
-# 후보를 순서대로 확인해 첫 존재 dir를 쓰고, 모두 없으면 첫 후보를 돌려줘
-# 빈 카탈로그로 fail-soft 한다.
-PACK_DIR_CANDIDATES = (
-    os.path.join(ROOT, "agent-prompts", "devin-agy-grokbot-upgrade-20261002",
-                 "handover"),
-    os.path.join(ROOT, ".agents", "skills", "demo1-agy-directive-writer",
-                 "references", "grokbot-current"),
-    os.path.join(ROOT, ".agents", "skills", "demo1-agy-directive-writer",
-                 "references"),
-)
-
-
-def _resolve_pack_dir(candidates=PACK_DIR_CANDIDATES):
-    for cand in candidates:
-        if os.path.isdir(cand):
-            return cand
-    return candidates[0]
-
-
-PACK_DIR = _resolve_pack_dir()
-HANDOVER = os.path.join(PACK_DIR, "HANDOVER.md")
-# [WHY 2026-11-11] uaw-dynamic-skill-bridge: 레시피 정적 점수에 볼츠만 동적
-# 가중치를 결합하는 계수 (p * 후보수 * 계수 → 균등 분포 시 계수만큼 가산).
-UAW_BLEND = 3.0
+PACK_DIR = os.path.join(ROOT, "agent-prompts", "devin-agy-grokbot-upgrade-20261002",
+                        "handover")
+MANUAL_LINK = re.compile(
+    r"\[Manual\]\((\.\./\.\./\.\./\.agents/skills/([a-z0-9-]+)/SKILL\.md)\)")
 
 
 def _uaw_weights(names):
-    """UAW 브릿지에서 스킬/레시피별 볼츠만 확률을 가져온다 (fail-soft -> {})."""
+    """Read usable UAW weights from one snapshot, with a static fallback."""
     try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        directory = os.path.dirname(os.path.abspath(__file__))
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
         import uaw_dynamic_skill_bridge as uaw
-        r = uaw.rank_skills(list(names), root=ROOT)
-        return {n: (v or {}).get("p", 0.0)
-                for n, v in (r.get("scores") or {}).items()}
+        cache = uaw.load_fresh_cache(ROOT, skill_names=names, allow_full=True)
+        if cache is None or cache.get("errors"):
+            return {}
+        r = uaw.rank_skills(list(names), root=ROOT, precomputed=cache)
+        if r.get("degraded"):
+            return {}
+        scores = r.get("scores") or {}
+        if not all(scores.get(n, {}).get("uses", 0) > 0
+                   and type(scores[n].get("p")) in (int, float)
+                   and 0 <= scores[n]["p"] <= 1 for n in names):
+            return {}
+        # Keep the circuit order when the open recipe still has a larger probability.
+        if any(scores[n].get("circuitOpen") for n in names):
+            ordered = sorted(names, key=lambda n: (bool(scores[n].get("circuitOpen")),
+                                                   -scores[n]["p"], n))
+            return {n: 1 - i / len(ordered) for i, n in enumerate(ordered)}
+        return {n: scores[n]["p"] for n in names}
     except Exception:
         return {}
 
@@ -112,23 +104,28 @@ def _sections(body):
     return secs
 
 
-def _triggers(handover_text):
-    """HANDOVER.md request-type table: `| "user says" | action | recipe.md |`."""
-    trig = {}
+def _request_rows(handover_text):
+    """Read request phrases, descriptions and destinations from the pack table."""
     for line in handover_text.splitlines():
         if not line.strip().startswith("|") or ".md" not in line:
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if len(cells) < 3:
+        if len(cells) != 3 or not cells[0] or cells[0].startswith("---"):
             continue
-        target = cells[-1]
-        for fname in re.findall(r"[\w.-]+\.md", target):
-            trig.setdefault(fname, [])
-            for q in re.findall(r"[\"“]([^\"”]+)[\"”]", cells[0]):
-                trig[fname].append(q)
-            if not trig[fname] and cells[0] and not cells[0].startswith("---"):
-                trig[fname].append(cells[0])
-    return trig
+        yield re.findall(r'["“]([^"”]+)["”]', cells[0]) or [cells[0]], cells[1], cells[2]
+
+
+def _manual_referral(pack, link, phrases, description):
+    relative, name = link.groups()
+    root = Path(ROOT).resolve()
+    skills_root = root / ".agents" / "skills"
+    path = (Path(pack) / relative).resolve()
+    if path != skills_root / name / "SKILL.md":
+        return None
+    return {"name": name, "file": path.relative_to(root).as_posix(),
+            "path": str(path), "title": name, "description": description,
+            "triggers": phrases, "sections": [], "manual": True,
+            "missing": not path.is_file()}
 
 
 def parse_recipe(path, triggers=None):
@@ -154,16 +151,23 @@ def parse_recipe(path, triggers=None):
 
 
 def load_catalog(pack_dir=None):
-    """Load every recipe (*.md except HANDOVER.md) in the pack.
-
-    Recipes the HANDOVER.md routing table still points at but whose files
-    are absent are kept as `missing` stubs so match()/list can report
-    "retired" instead of hiding the route."""
+    """Load live recipes and verified manual referrals; inventory missing targets."""
     pack = pack_dir or PACK_DIR
-    triggers = _triggers(_read(os.path.join(pack, "HANDOVER.md")))
-    recipes = []
     if not os.path.isdir(pack):
-        return recipes
+        return []
+    frontmatter, handover = _frontmatter(_read(os.path.join(pack, "HANDOVER.md")))
+    context_terms = frontmatter.get("context-terms", "").lower().split()
+    triggers, recipes = {}, []
+    for phrases, description, target in _request_rows(handover):
+        link = MANUAL_LINK.fullmatch(target)
+        if link:
+            referral = _manual_referral(pack, link, phrases, description)
+            if referral is not None:
+                recipes.append(referral)
+            continue
+        destination = re.fullmatch(r"([\w.-]+\.md)(?:\s+§\w+)?", target)
+        if destination:
+            triggers.setdefault(destination[1], []).extend(phrases)
     seen = set()
     for fname in sorted(os.listdir(pack)):
         if not fname.endswith(".md") or fname == "HANDOVER.md":
@@ -184,13 +188,21 @@ def load_catalog(pack_dir=None):
             "sections": [],
             "missing": True,
         })
+    for recipe in recipes:
+        if context_terms:
+            recipe["contextTerms"] = context_terms
     return recipes
 
 
 def match(query, catalog=None, limit=1):
     """Score recipes for a free-text intent; returns ranked list (best first)."""
-    catalog = list(catalog) if catalog is not None else load_catalog()
-    q_terms = [t for t in re.split(r"\s+", (query or "").lower()) if t]
+    catalog = [r for r in (catalog if catalog is not None else load_catalog())
+               if not r.get("missing")]
+    context = {term for rec in catalog for term in rec.get("contextTerms", ())}
+    q_terms = [term for term in (query or "").lower().split() if term not in context]
+    ql = " ".join(q_terms)
+    if not ql:
+        return []
     # Shared descriptions list supported agents/CLIs, not distinct task intent.
     # Keep distinctive description keywords and existing title/trigger evidence.
     description_matches = {
@@ -204,7 +216,6 @@ def match(query, catalog=None, limit=1):
         hay_desc = rec["description"].lower()
         hay_head = " ".join(s["heading"] for s in rec["sections"]).lower()
         score = 0
-        ql = (query or "").lower().strip()
         if ql and ql in hay_trig:
             score += 6
         for t in q_terms:
@@ -218,14 +229,15 @@ def match(query, catalog=None, limit=1):
                 score += 1
         if score:
             scored.append((score, rec))
-    # [WHY 2026-11-11] 세션 안정성·성공 확률이 높은 스킬 레시피 우선 랭킹:
-    # UAW 볼츠만 동적 가중치를 정적 점수에 결합한다 (fail-soft 시 정적만).
-    weights = _uaw_weights([r["name"] for _, r in scored])
-    if weights:
-        n = len(scored)
-        scored = [(s + weights.get(r["name"], 0.0) * n * UAW_BLEND, r)
-                  for s, r in scored]
-    scored.sort(key=lambda x: (-x[0], x[1]["name"]))
+    # A missing or incomplete snapshot cannot break a keyword tie.
+    weights = {}
+    if len({score for score, _ in scored}) < len(scored):
+        names = [rec["name"] for _, rec in scored]
+        evidence = _uaw_weights(names)
+        if all(type(evidence.get(n)) in (int, float) and 0 <= evidence[n] <= 1
+               for n in names):
+            weights = evidence
+    scored.sort(key=lambda x: (-x[0], -weights.get(x[1]["name"], 0), x[1]["name"]))
     return [r for _, r in scored[:limit]]
 
 
@@ -236,6 +248,9 @@ def format_recipe(rec, full=False):
         lines.append(f"use: {rec['description']}")
     if rec["triggers"]:
         lines.append("user says: " + " | ".join(rec["triggers"][:3]))
+    if rec.get("manual") and not rec.get("missing"):
+        lines.append("Manual skill: " + rec["file"])
+        return "\n".join(lines)
     lines.append("steps:")
     for s in rec["sections"][: (12 if full else 6)]:
         lines.append(f"  - {s['heading']}" + (f" — {s['preview'][:100]}" if s["preview"] else ""))
@@ -257,7 +272,8 @@ def main(argv=None):
     catalog = load_catalog()
     if args.command == "list":
         # [WHY 2026-11-11] UAW 동적 가중치로 세션 안정성 높은 레시피를 위로.
-        weights = _uaw_weights([r["name"] for r in catalog])
+        names = [r["name"] for r in catalog if not r.get("missing")]
+        weights = _uaw_weights(names) if names else {}
         if weights:
             for r in catalog:
                 r["uawScore"] = weights.get(r["name"], 0.0)
@@ -265,6 +281,7 @@ def main(argv=None):
         if args.as_json:
             print(json.dumps([{**{k: r[k] for k in ("name", "file", "title", "triggers")},
                                **({"uawScore": r["uawScore"]} if "uawScore" in r else {}),
+                               **({"manual": True} if r.get("manual") else {}),
                                **({"missing": True} if r.get("missing") else {})}
                               for r in catalog], ensure_ascii=False, indent=1))
             return 0
@@ -273,7 +290,7 @@ def main(argv=None):
         print(f"# GrokBot recipe catalog ({len(catalog)} recipes{suffix})")
         for r in catalog:
             trig = r["triggers"][0][:42] if r["triggers"] else ""
-            mark = " [retired]" if r.get("missing") else ""
+            mark = " [retired]" if r.get("missing") else " [manual]" if r.get("manual") else ""
             print(f"- {r['name']:<32} {trig:<44} {r['file']}{mark}")
         return 0
 

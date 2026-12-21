@@ -116,6 +116,46 @@ class ChatApiControllerEvidenceIntegrityTest {
         assertEquals(facts, restored.executionTrace().facts());
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 2L, 1_000_000_000L})
+    void renderedCountIsAuthoritativeEvenWithoutPromotionAlias(long rendered) {
+        var input = lineageInput();
+        input.put("prompt.citableEvidenceRenderedCount", rendered);
+        var facts = ChatApiController.captureTerminalPublicAnswerTrace(
+                input, List.of(), false, "fixture", true, 40, null).facts();
+        assertEquals(rendered, facts.get("rag.lineage.promptCitableCount"));
+        assertEquals(rendered, facts.get("prompt.citableEvidenceCount"));
+        assertFalse(input.containsKey("prompt.citableEvidenceCount"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void compactCountSurvivesLongEvidenceAndOptionalStages(int count) {
+        var meta = lineageInput();
+        meta.put("prompt.citableEvidenceCount", count);
+        meta.put("prompt.citableEvidenceRenderedCount", count);
+        meta.put("plan.stageLedger", java.util.Collections.nCopies(32, Map.of(
+                "stage", "rerank.crossEncoder.onnx", "status", "skipped_when_inactive",
+                "durationMs", 3500000, "count", 1000000, "detail", "no_retrieval_marker")));
+        var rows = List.of(
+                new RagEvidenceMetadata("W1", "WEB", "문".repeat(500), "https://docs.example.org/a" + "a".repeat(283),
+                        null, null, null, 1, 0.9, "test"),
+                new RagEvidenceMetadata("W2", "WEB", "문".repeat(500), "https://docs.example.org/b" + "b".repeat(283),
+                        null, null, null, 2, 0.8, "test"));
+        var trace = ChatApiController.captureTerminalPublicAnswerTrace(meta, rows, false, "fixture", true, 40, null);
+        meta.put(AnswerExecutionTrace.KEY, trace);
+        var history = mock(ChatHistoryService.class);
+        when(history.appendMessageReturningId(eq(7L), eq("system"), anyString())).thenReturn(81L);
+        assertEquals(81L, ChatTraceSnapshotPointerPersister.persist(7L, 80L, "fixture", "SSE",
+                "/api/chat/stream", meta, null, null, history,
+                LoggerFactory.getLogger(ChatApiControllerEvidenceIntegrityTest.class), false, rows));
+        var pointer = ArgumentCaptor.forClass(String.class);
+        verify(history).appendMessageReturningId(eq(7L), eq("system"), pointer.capture());
+        var saved = ChatTraceMetaMessageRestorer.parseSnapshotPointer(pointer.getValue(), 81L).orElseThrow();
+        assertEquals(trace.facts(), saved.executionTrace().facts());
+        assertEquals((long) count, saved.diagnostics().get("prompt.citableEvidenceCount"));
+    }
+
     @Test
     void observedZeroKeepsAnExplicitReleaseHoldAfterPromotion() {
         TraceStore.clear();
@@ -396,6 +436,23 @@ class ChatApiControllerEvidenceIntegrityTest {
 
     static ChatResult result(List<RagEvidenceMetadata> evidence) {
         return ChatResult.of(BODY, "fixture", true, java.util.Set.of(), evidence);
+    }
+
+    @Test
+    void publicPresentationRetainsOnlyUniqueSameDocumentWebSections() {
+        var row = source("W1", "guide");
+        var meta = new java.util.HashMap<String, Object>(Map.of(
+                "finalAnswer.releaseStatus", "APPROVE", "finalAnswer.releaseAllowed", true));
+        String valid = "See [W1](" + row.source() + "#overview).";
+        assertEquals(valid, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "Explain alpha", valid, List.of(row)));
+        for (String suffix : List.of("?edit=1#overview", "#/other", "#!page", "#%2Fother", "/other")) {
+            String invalid = "See [W1](" + row.source() + suffix + ").";
+            assertFalse(ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                    meta, "Explain alpha", invalid, List.of(row)).contains("[W1]"), suffix);
+        }
+        assertFalse(ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "Explain alpha", valid, List.of(row, source("W1", "other"))).contains("[W1]"));
     }
 
     static RagEvidenceMetadata source(String marker, String suffix) {

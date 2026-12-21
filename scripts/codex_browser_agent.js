@@ -314,8 +314,173 @@ function defaultDeps() {
 }
 
 // ---------- fault suite (0 generations, synthetic stream fixture) ----------
+function installFaultDomObserver(markers) {
+  const selector = '[data-message-role="assistant"],.message.assistant';
+  const watched = selector + ',.chat-failure-notice,[role="alert"],[role="status"],[aria-live]';
+  const t = () => performance.timeOrigin + performance.now();
+  const observation = { submittedAt: null, firstVisibleAt: null, errorVisibleAt: null,
+    stopEnabledAt: null, stopClickedAt: null, stoppedAt: null, composerRestoredAt: null,
+    initialStillVisible: false, lateMarkers: [] };
+  window.__awxFaultObservation = observation;
+
+  const visible = el => Boolean(el?.getClientRects().length && getComputedStyle(el).visibility === 'visible');
+  function scanForLate(text) {
+    for (const marker of markers.late) {
+      if (text?.includes(marker) && !observation.lateMarkers.includes(marker)) observation.lateMarkers.push(marker);
+    }
+  }
+  function sample(records) {
+    if (observation.submittedAt === null) return;
+    for (const record of records) {
+      const target = record.target.nodeType === 3 ? record.target.parentElement : record.target;
+      // A text node can be detached before this callback. Only the synthetic
+      // markers are retained, never the removed text or notification body.
+      if (record.type === 'characterData') scanForLate(record.oldValue);
+      const inOutput = target?.closest?.(watched);
+      for (const node of [...(record.addedNodes || []), ...(record.removedNodes || [])]) {
+        if (inOutput || node.matches?.(watched)) scanForLate(node.textContent);
+        else for (const output of node.querySelectorAll?.(watched) || []) scanForLate(output.textContent);
+      }
+    }
+    const assistants = [...document.querySelectorAll(selector)];
+    for (const assistant of assistants) scanForLate(assistant.textContent);
+    const rendered = assistants.filter(visible);
+    const stop = document.querySelector('#stopBtn');
+    observation.initialStillVisible = rendered.some(el => el.innerText.includes(markers.initial));
+    if (observation.initialStillVisible) observation.firstVisibleAt ??= t();
+    if (visible(stop) && !stop.disabled) observation.stopEnabledAt ??= t();
+    if (rendered.some(el => el.dataset.state === 'error' && el.innerText.trim())
+        && visible(document.querySelector('.chat-failure-notice'))) observation.errorVisibleAt ??= t();
+    if (rendered.some(el => el.dataset.streamCancelState === 'stopped')) observation.stoppedAt ??= t();
+    const input = document.querySelector('#messageInput');
+    if ((observation.errorVisibleAt || observation.stoppedAt) && visible(input) && !input.disabled
+        && (!visible(stop) || stop.disabled)) observation.composerRestoredAt ??= t();
+  }
+  const observer = new MutationObserver(sample);
+  observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true,
+    characterData: true, characterDataOldValue: true });
+  document.addEventListener('click', event => {
+    if (event.target.closest('#sendBtn')) observation.submittedAt ??= t();
+    if (event.target.closest('#stopBtn')) observation.stopClickedAt ??= t();
+  }, true);
+}
+
+function watchFaultTransport(page, origin) {
+  const watched = new Map();
+  const transport = { streams: [], readyAcks: [], cancels: [] };
+  const now = () => performance.timeOrigin + performance.now();
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.origin !== origin || req.method() !== 'POST') return;
+    let field;
+    if (url.pathname === '/api/chat/stream') field = 'streams';
+    else if (url.pathname === '/api/chat/cancel' || url.pathname === '/api/chat/ack') {
+      let payload;
+      try { payload = req.postDataJSON(); } catch { return; }
+      if (Number(payload?.sessionId) !== 424242 || payload.runToken !== 'synthetic-run') return;
+      if (url.pathname === '/api/chat/cancel') field = 'cancels';
+      else if (payload.phase === 'ready') field = 'readyAcks';
+    }
+    if (!field) return;
+    const row = { requestedAt: now(), status: null, completedAt: null, failure: null };
+    watched.set(req, { field, row });
+    transport[field].push(row);
+  });
+  page.on('response', res => {
+    const entry = watched.get(res.request());
+    if (!entry) return;
+    entry.row.status = res.status();
+    if (entry.field === 'cancels') {
+      entry.row.confirmed = res.json().then(body => body?.cancelled === true, () => false);
+    }
+    if (entry.field === 'streams') entry.row.sse = /^text\/event-stream\b/i.test(res.headers()['content-type'] || '');
+  });
+  page.on('requestfinished', req => {
+    const row = watched.get(req)?.row;
+    if (row) {
+      const { startTime, responseEnd } = req.timing();
+      row.completedAt = responseEnd >= 0 && startTime > 0 ? startTime + responseEnd : now();
+    }
+  });
+  page.on('requestfailed', req => {
+    const row = watched.get(req)?.row;
+    if (!row) return;
+    const error = req.failure()?.errorText;
+    row.failure = /^net::ERR_[A-Z_]+$/.test(error) ? error : 'request_failed';
+    row.completedAt = now();
+  });
+  return transport;
+}
+
+function faultLifecycleReasons(scenario, dom, transport, fixture) {
+  const reasons = [];
+  const [stream] = transport.streams;
+  const [serverStream] = fixture.streams;
+  const cancelled = scenario === 'cancel-late';
+  if (transport.streams.length !== 1 || fixture.streams.length !== 1) reasons.push('stream_request_count');
+  if (stream?.status !== 200 || serverStream?.status !== 200) reasons.push('stream_http_status');
+  if (!stream?.sse) reasons.push('stream_response_not_sse');
+  if (!stream?.completedAt || !serverStream?.closedAt) reasons.push('stream_termination_not_observed');
+  if (stream?.failure && !(stream.failure === 'net::ERR_ABORTED' && (dom.errorVisibleAt || dom.stoppedAt)))
+    reasons.push('unexpected_stream_transport_failure:' + stream.failure);
+  const frames = serverStream?.frames.map(frame => frame.type).join(',');
+  const expected = cancelled ? 'session,token' : 'error';
+  const wroteLate = serverStream?.late?.disposition === 'written-to-stream';
+  if (serverStream?.late?.disposition !== (wroteLate ? 'written-to-stream' : 'closed-before-late'))
+    reasons.push('late_fixture_attempt_not_observed');
+  if (frames !== expected + (wroteLate ? (cancelled ? ',final' : ',token,final') : ''))
+    reasons.push('fixture_sse_frame_order');
+  if (!dom.submittedAt || !dom.composerRestoredAt) reasons.push('composer_restoration_not_observed');
+  if (dom.lateMarkers.length) reasons.push('late_content_observed:' + dom.lateMarkers.length);
+  if (!cancelled && !dom.errorVisibleAt) reasons.push('no_error_surface');
+  if (cancelled) {
+    const [ack] = transport.readyAcks;
+    const [cancel] = transport.cancels;
+    if (transport.readyAcks.length !== 1 || ack?.status !== 200 || ack.failure
+        || transport.cancels.length !== 1 || cancel?.status !== 200 || !cancel.completedAt || cancel.failure
+        || cancel?.confirmed !== true || fixture.cancels.length !== 1) reasons.push('fixture_cancel_not_observed');
+    const ordered = [dom.submittedAt, dom.firstVisibleAt, dom.stopClickedAt, cancel?.requestedAt,
+      cancel?.completedAt, dom.stoppedAt,
+      dom.composerRestoredAt];
+    if (!dom.stopEnabledAt || dom.stopEnabledAt > dom.stopClickedAt || !dom.initialStillVisible
+        || !ack?.completedAt || ack.completedAt > dom.stopClickedAt
+        || ordered.some((value, i) => !value || (i > 0 && value < ordered[i - 1])))
+      reasons.push('cancel_ui_lifecycle_incomplete');
+  }
+  return reasons;
+}
+
+async function exerciseFault(page, fixture, origin, scenario, offline, transport) {
+  const { FAULT_MARKERS: markers } = require('./chat_ui_browser_fault_fixture.js');
+  await page.goto(origin + '/chat-ui', { waitUntil: 'domcontentloaded' });
+  const input = page.locator('#messageInput');
+  await input.waitFor({ timeout: 15000 });
+  if (offline) {
+    await page.waitForFunction(() => document.querySelector('#modelSelect')?.dataset.awxSettingsReady === 'ready',
+      null, { timeout: 5000 });
+  }
+  await page.evaluate(installFaultDomObserver, { initial: markers.initial,
+    late: [markers.errorLateToken, markers.errorLateFinal, markers.cancelLateFinal] });
+  await input.fill('browser-agent fault probe');
+  await page.locator('#sendBtn').click();
+  const waitForDom = (field) => page.waitForFunction(key => window.__awxFaultObservation[key], field, { timeout: 5000 });
+  if (scenario === 'cancel-late') {
+    await waitForDom('firstVisibleAt');
+    if (!transport.readyAcks.some(ack => ack.completedAt)) {
+      await page.waitForEvent('requestfinished', { timeout: 5000,
+        predicate: () => transport.readyAcks.some(ack => ack.completedAt) });
+    }
+    await page.locator('#stopBtn').click({ timeout: 5000 });
+  }
+  await waitForDom('composerRestoredAt');
+  await fixture.waitForObservation();
+  if (!transport.streams.every(stream => stream.completedAt)) {
+    await Promise.race(['requestfinished', 'requestfailed'].map(event => page.waitForEvent(event, { timeout: 5000,
+      predicate: () => transport.streams.every(stream => stream.completedAt) })));
+  }
+}
+
 async function faultSuiteDriver(suite, opts) {
-  const { createFaultFixture } = require('./chat_ui_browser_fault_fixture.js');
   let chromium;
   let automationVersion = 'NOT_OBSERVED';
   for (const module of ['playwright', 'playwright-core', path.join(ROOT, 'var/input-verify/node_modules/playwright-core')]) {
@@ -323,100 +488,71 @@ async function faultSuiteDriver(suite, opts) {
     catch { /* installed candidates only */ }
   }
   if (!chromium) return { verdict: 'NOT_RUN', reasons: ['PLAYWRIGHT_MISSING'], cells: [] };
-  const targetPort = Number(new URL(opts.base).port) || 18180;
   const browser = await chromium.launch({ channel: opts.offlineSynthetic ? 'chrome' : 'msedge',
     headless: true, args: ['--disable-gpu'], timeout: 15000 });
   const browserVersion = browser.version();
+  const scenarios = suite.scenarios || ['error-late'];
   const cells = [];
   try {
-    for (const scenario of suite.scenarios || ['error-late']) {
-      const fixture = createFaultFixture({ targetPort, scenario, lateDelayMs: 75 });
-      await new Promise(r => fixture.listen(0, '127.0.0.1', r));
-      const port = fixture.address().port;
-      let ctx, page;
-      const fixtureFailures = [], pageErrors = [];
-      let phase = 'context';
-      try {
-        ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
-        const offline = opts.offlineSynthetic
-          ? await routeOffline(ctx, 'http://127.0.0.1:' + port, scenario, fixtureFailures) : null;
-        page = await ctx.newPage();
-        page.on('pageerror', e => pageErrors.push(String(e).split('\n')[0].slice(0, 120)));
-        const t0 = Date.now();
-        phase = 'navigate';
-        await page.goto('http://127.0.0.1:' + port + '/chat-ui', { waitUntil: 'domcontentloaded' });
-        phase = 'input';
-        await page.locator('#messageInput').waitFor({ timeout: 15000 });
-        if (opts.offlineSynthetic) {
-          await page.waitForFunction(() => document.querySelector('#modelSelect')?.dataset.awxSettingsReady === 'ready',
-            null, { timeout: 5000 });
-        }
-        await page.locator('#messageInput').fill('browser-agent fault probe');
-        phase = 'send';
-        await page.locator('#sendBtn').click();
-        let lateGrowth = 0;
-        if (scenario === 'cancel-late') {
-          await page.waitForTimeout(400);
-          const stop = page.locator('#stopBtn');
-          await stop.click({ timeout: 5000 });
-          const len = () => page.evaluate(
-            `(()=>[...document.querySelectorAll('[data-message-role="assistant"],.message.assistant')]
-              .map(e=>e.innerText||'').join('').length)()`);
-          const before = await len();
-          await page.waitForTimeout(1600);
-          lateGrowth = Math.max(0, (await len()) - before);
-        } else {
-          await page.waitForTimeout(1800);
-        }
-        const snap = await page.evaluate(`(() => {
-          const t = s => [...document.querySelectorAll(s)].map(e => (e.innerText || '').slice(0, 160));
-          return { assistants: t('[data-message-role="assistant"],.message.assistant'),
-            notices: t('.toast.error,.alert-danger,.notice'),
-            status: (document.querySelector('#modelStatus,#traceStatus') || {}).innerText || '' };
-        })()`);
-        const shot = path.join(opts.shotDir, 'fault-' + scenario + '.png');
-        let screenshotCaptured = false;
-        let screenshotSha256 = null;
-        try {
-          await page.screenshot({ path: shot });
-          const bytes = fs.readFileSync(shot);
-          screenshotCaptured = bytes.length > 0;
-          screenshotSha256 = screenshotCaptured ? sha(bytes) : null;
-        } catch { /* explicit failure reason below */ }
-        const surfaced = snap.notices.length > 0 || snap.assistants.length > 0
-          || /error|오류|실패|cancel|취소|지연/i.test(snap.status);
-        const reasons = pageErrors.concat(fixtureFailures);
-        if (!screenshotCaptured) reasons.push('screenshot_not_captured');
-        if (offline && scenario === 'cancel-late' && (!offline.state.acknowledged || !offline.state.cancelled))
-          reasons.push('fixture_cancel_not_observed');
-        if (!surfaced) reasons.push('no_error_surface');
-        if (lateGrowth > 0) reasons.push('late_tokens_after_stop:' + lateGrowth);
-        cells.push({ scenario, verdict: reasons.length ? 'FAIL' : 'PASS', reasons,
-          observed: true, ms: Date.now() - t0, screenshot: shot, screenshotCaptured, screenshotSha256,
-          dataSource: opts.offlineSynthetic ? 'offline-synthetic' : 'live-loopback-fixture',
-          assets: offline ? [...offline.assets.values()] : [],
-          fixtureLifecycle: offline ? offline.state : null });
-      } catch (e) {
-        const shot = path.join(opts.shotDir, 'fault-' + scenario + '-driver-failure.png');
-        let screenshotCaptured = false, screenshotSha256 = null;
-        try {
-          await page.screenshot({ path: shot, timeout: 5000 });
-          screenshotSha256 = sha(fs.readFileSync(shot)); screenshotCaptured = true;
-        } catch { /* keep failure explicit */ }
-        cells.push({ scenario, verdict: 'FAIL', observed: false, screenshot: shot, screenshotCaptured, screenshotSha256,
-          reasons: ['driver:' + phase + ':' + String(e.message || e).split('\n')[0].slice(0, 120)]
-            .concat(fixtureFailures, pageErrors, screenshotCaptured ? [] : ['screenshot_not_captured']) });
-      } finally {
-        fixture.closeAllConnections();
-        if (ctx) await ctx.close();
-        await new Promise(r => fixture.close(r));
-      }
-    }
+    for (const scenario of scenarios) cells.push(await runFaultCell(browser, scenario, opts));
   } finally {
     await browser.close();
   }
-  return { verdict: observations(cells, (suite.scenarios || ['error-late']).length),
+  return { verdict: observations(cells, scenarios.length),
     cells, generations: 0, browserVersion, automationVersion };
+}
+
+async function runFaultCell(browser, scenario, opts) {
+  const { createFaultFixture } = require('./chat_ui_browser_fault_fixture.js');
+  const targetPort = opts.offlineSynthetic ? null : Number(new URL(opts.base).port) || 18180;
+  const fixture = createFaultFixture({ targetPort, scenario, lateDelayMs: 75 });
+  await new Promise((resolve, reject) => {
+    fixture.once('error', reject);
+    fixture.listen(0, '127.0.0.1', resolve);
+  });
+  const origin = 'http://127.0.0.1:' + fixture.address().port;
+  const fixtureFailures = [], pageErrors = [], reasons = [];
+  const startedAt = performance.now();
+  let ctx, page, offline, transport, dom, screenshotSha256;
+  const screenshot = path.join(opts.shotDir, 'fault-' + scenario + '.png');
+  try {
+    ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
+    if (opts.offlineSynthetic) offline = await routeOffline(ctx, origin, scenario, fixtureFailures);
+    page = await ctx.newPage();
+    page.on('pageerror', error => pageErrors.push(error.name || 'Error'));
+    transport = watchFaultTransport(page, origin);
+    await exerciseFault(page, fixture, origin, scenario, offline, transport);
+    for (const cancel of transport.cancels) cancel.confirmed = await cancel.confirmed;
+  } catch (error) {
+    reasons.push('driver:' + String(error.message || error).split('\n')[0].slice(0, 120));
+  }
+  try {
+    if (page) {
+      dom = await page.evaluate(() => window.__awxFaultObservation);
+      await page.screenshot({ path: screenshot, timeout: 5000 });
+      const bytes = fs.readFileSync(screenshot);
+      if (bytes.length) screenshotSha256 = sha(bytes);
+    }
+  } catch { /* explicit missing artifact below */ }
+  finally {
+    if (ctx) await ctx.close();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+  }
+  if (!screenshotSha256) reasons.push('screenshot_not_captured');
+  const fixtureLifecycle = { ...fixture.observation, acknowledged: offline?.state.acknowledged ?? null,
+    cancelled: offline?.state.cancelled ?? null };
+  if (dom) reasons.push(...faultLifecycleReasons(scenario, dom, transport, fixtureLifecycle));
+  if (offline && scenario === 'cancel-late' && (!offline.state.acknowledged || !offline.state.cancelled))
+    reasons.push('fixture_cancel_not_observed');
+  reasons.push(...fixtureFailures, ...pageErrors.map(name => 'page_error:' + name));
+  const elapsed = (to, from = dom?.submittedAt) => to && from ? Math.round(to - from) : null;
+  const timing = { firstVisibleMs: elapsed(dom?.firstVisibleAt), errorVisibleMs: elapsed(dom?.errorVisibleAt),
+    cancelConfirmedMs: elapsed(dom?.stoppedAt, dom?.stopClickedAt), totalMs: Math.round(performance.now() - startedAt) };
+  return { scenario, verdict: reasons.length ? 'FAIL' : 'PASS', reasons, observed: Boolean(dom?.submittedAt),
+    ms: timing.totalMs, timing, screenshot, screenshotCaptured: Boolean(screenshotSha256), screenshotSha256,
+    dataSource: offline ? 'offline-synthetic' : 'live-loopback-fixture',
+    assets: offline ? [...offline.assets.values()] : [], fixtureLifecycle, dom, transport, pageErrors };
 }
 
 // ---------- suite runners ----------------------------------------------------
@@ -671,7 +807,12 @@ async function chatUiSmoke(argv) {
 // ---------- plan / orchestrate ------------------------------------------------
 async function runAgent(opts, deps) {
   deps = deps || defaultDeps();
-  const cfg = JSON.parse(fs.readFileSync(opts.suites, 'utf8'));
+  let cfg;
+  try { cfg = JSON.parse(fs.readFileSync(opts.suites, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') throw Error('SUITE_CONFIG_MISSING: ' + opts.suites);
+    throw error;
+  }
   const run = opts.run || ('cba-' + Date.now().toString(36));
   const maxGens = opts.offlineSynthetic ? 0
     : Math.min(cfg.maxApiGenerationsPerRun || 25, opts.maxCalls == null ? 25 : opts.maxCalls);
@@ -1062,7 +1203,7 @@ async function main() {
   }
 }
 
-module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline, chatUiSmoke, urlSmoke };
+module.exports = { parseArgs, runAgent, defaultDeps, API_ROUTE, compareHistorical, faultSuiteDriver, routeOffline, chatUiSmoke, urlSmoke, installFaultDomObserver, faultLifecycleReasons };
 if (require.main === module) {
   main().then(code => { process.exitCode = code; })
     .catch(e => { console.error(e.name + ': ' + e.message); process.exitCode = 1; });

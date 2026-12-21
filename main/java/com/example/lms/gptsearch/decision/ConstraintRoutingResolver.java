@@ -387,7 +387,8 @@ public class ConstraintRoutingResolver {
                             + "(?:다른\\s*(?:이야기|얘기|주제)(?:로)?\\s*(?:하자|해\\s*보자|바꾸자)?[.,!\\s]*)", "").strip();
             return afterReset.isEmpty() || isSelfContainedVisitorTurn(afterReset);
         }
-        return SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches()
+        return FollowUpTopicCarryoverHelper.isAnswerCondensation(normalized)
+                || SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches()
                 || CONVERSATION_ONLY.matcher(normalized).matches();
     }
 

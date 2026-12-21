@@ -254,6 +254,8 @@ let lastChatUsageDetail = "usage:unknown";
 let latestStreamQueryRewriteHeartbeat = null;
 let restoredSessionHydrated = false;
 let restoredSessionHydrationGeneration = 0;
+let restoredSessionHydrationPending = null;
+let restoredSessionHydrationBlocked = null;
 let restoredRunResumeInFlight = null;
 const visibleFinalRuns = new WeakMap();
 const assistantStreamTextBuffers = new WeakMap();
@@ -1468,10 +1470,30 @@ async function refreshVisibleTurnTraces() {
     if (!validated) return;
     const byTurn = turnTracesByTurnId(validated.turnTraces);
     const legacyTurns = new Set(validated.messages.filter(message => message.legacyTrace).map(message => message.turnId));
-    for (const bubble of dom.chatMessages.querySelectorAll(".message.assistant[data-turn-id]")) {
+    const assistants = Array.from(dom.chatMessages.querySelectorAll(".message.assistant"));
+    for (const bubble of assistants) {
       if (!bubble.isConnected) continue;
       const turnId = normalizeMessageTurnId(bubble.dataset.turnId);
-      const turnTrace = byTurn.get(turnId);
+      let turnTrace = byTurn.get(turnId);
+      // A verified preference can arrive after final, before the live bubble
+      // has its persisted assistant ID. Bind using the server's exact pointer.
+      if (turnId === null && bubble.dataset.answerTraceSessionId === String(sid)) {
+        const traceTurnId = normalizeMessageTurnId(bubble.dataset.answerTraceTurnId);
+        const matches = traceTurnId === null ? [] : validated.turnTraces.filter(trace =>
+          trace.fields.sessionId === String(sid) && normalizeMessageTurnId(trace.fields.traceTurnId) === traceTurnId);
+        if (matches.length === 1) {
+          const match = matches[0];
+          const sameAssistant = validated.messages.filter(message => message.role === "assistant" && message.turnId === match.turnId);
+          const uniquePointer = validated.turnTraces.filter(trace => trace.turnId === match.turnId || trace.snapshotId === match.snapshotId);
+          if (normalizeMessageTurnId(match.fields.assistantMessageId) === match.turnId &&
+              sameAssistant.length === 1 && uniquePointer.length === 1 &&
+              !assistants.some(other => other !== bubble && (normalizeMessageTurnId(other.dataset.turnId) === match.turnId
+                || normalizeMessageTurnId(other.dataset.answerTraceTurnId) === traceTurnId))) {
+            bubble.dataset.turnId = String(match.turnId);
+            turnTrace = match;
+          }
+        }
+      }
       if (turnTrace) renderRestoredTurnTrace(bubble, turnTrace);
       else if (legacyTurns.has(turnId)) window.AwxChatTraceUi?.upsertLegacySummary?.(bubble, true);
     }
@@ -1521,7 +1543,9 @@ async function selectSessionCandidate(candidateId, canApply) {
     restoredSessionHydrationGeneration += 1;
     restoredSessionHydrated = true;
     localControlOverrideActive = false;
-    if (strictBackendSessionId(state.currentSessionId) !== id && dom.googleSearchRescue) {
+    const switchingSession = strictBackendSessionId(state.currentSessionId) !== id;
+    if (switchingSession) resetExecutionModeToDefault();
+    if (switchingSession && dom.googleSearchRescue) {
       delete dom.googleSearchRescue.dataset.rescueExplicit;
       dom.googleSearchRescue.checked = dom.googleSearchRescue.dataset.rescueInherited === "true";
     }
@@ -1536,11 +1560,13 @@ async function selectSessionCandidate(candidateId, canApply) {
       window.AwxChatTraceUi?.dispose(dom.chatMessages);
       if (typeof dom.chatMessages.replaceChildren === "function") dom.chatMessages.replaceChildren();
       else dom.chatMessages.textContent = "";
-    }
-    const restoredTurnTraces = turnTracesByTurnId(validated.turnTraces);
-    const renderedMessages = validated.messages.map(message => appendRestoredTranscriptMessage(message, id, restoredTurnTraces));
-    if (validated.messages.at(-1)?.role === "user") {
-      showRestoredUnansweredStatus(renderedMessages.at(-1), validated.latestRunState);
+      const renderedMessages = appendRestoredTranscriptMessages(validated.messages, id, validated.turnTraces);
+      if (validated.messages.at(-1)?.role === "user") {
+        showRestoredUnansweredStatus(renderedMessages.at(-1), validated.latestRunState);
+      }
+      const followNewSession = selectionSnapshot.currentSessionId !== id
+        && validated.messages.some(message => message.role === "user");
+      finishRestoredTranscriptScroll(id, followNewSession);
     }
     if (dom.understanding) dom.understanding.checked = false;
     applyRestoredSessionSettings(validated, { source: "session-list", persist: false });
@@ -1868,6 +1894,18 @@ function pendingRestoredModelRouteIsCurrent(pending = pendingRestoredModelRoute)
     && pending.ownerScopeId === currentRestoredRouteOwnerScope();
 }
 
+let lastRestoredModelNotice = null;
+
+function notifyRestoredModelRoute(changed) {
+  if (!changed && chatModelCatalogReady) return;
+  const route = JSON.stringify([restoredSessionHydrationGeneration, currentRestoredRouteOwnerScope(),
+    dom.modelSelect.value, dom.modelSelectionMode?.value]);
+  // The picker reconciles in a microtask, so repeat restores can arrive before it is ready.
+  if (!changed && lastRestoredModelNotice === route) return;
+  lastRestoredModelNotice = route;
+  dom.modelSelect.dispatchEvent?.(new Event("awx:session-model-restored"));
+}
+
 function ensureUnavailableRestoredModelOption(model) {
   const requested = String(model ?? "").trim();
   if (!requested || !dom.modelSelect || typeof document?.createElement !== "function") return null;
@@ -1894,9 +1932,12 @@ function applyPendingRestoredModelRoute(detail = {}) {
   if (detail?.hydrated !== true) return false;
   const option = selectableOptionForValue(dom.modelSelect, pending.model);
   if (option) {
+    const previousModel = dom.modelSelect.value;
+    const previousMode = dom.modelSelectionMode?.value;
     if (pending.mode && dom.modelSelectionMode) dom.modelSelectionMode.value = pending.mode;
     dom.modelSelect.value = pending.model;
     clearPendingRestoredModelRoute();
+    notifyRestoredModelRoute(dom.modelSelect.value !== previousModel || dom.modelSelectionMode?.value !== previousMode);
     syncControlStatus({ persist: false });
     return true;
   }
@@ -1905,6 +1946,7 @@ function applyPendingRestoredModelRoute(detail = {}) {
   if (strict) {
     dom.modelSelect.value = pending.model;
     chatModelCatalogReady = false;
+    syncControlStatus({ persist: false });
   }
   setStatusRailValue(dom.modelStatus, strict
     ? `요청 모델 사용 불가 ${requestedModelLabel(pending.model)}`
@@ -1933,17 +1975,24 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
   if (options.source !== "stored-controls" && dom.executionMode?.dataset) delete dom.executionMode.dataset.executionModeEdited;
   const restoredModel = restoredSessionModel(settings);
   const restoredMode = restoredSelectionMode(settings.modelSelectionMode);
+  const previousMode = dom.modelSelectionMode?.value;
   if (restoredMode && dom.modelSelectionMode) {
     dom.modelSelectionMode.value = restoredMode;
   }
   let modelApplied = false;
   const requestedModel = String(restoredModel || "").trim();
-  if (requestedModel && dom.modelSelect && selectCanUseValue(dom.modelSelect, requestedModel)) {
+  // A verified stored draft retains its placeholder while the settings bridge checks eligibility.
+  const modelSelectable = requestedModel && dom.modelSelect && (options.source === "stored-controls"
+    ? selectCanUseValue(dom.modelSelect, requestedModel)
+    : selectableOptionForValue(dom.modelSelect, requestedModel));
+  if (modelSelectable) {
+    const previousModel = dom.modelSelect.value;
     dom.modelSelect.value = requestedModel;
     modelApplied = true;
     if (pendingRestoredModelRoute?.model === requestedModel && pendingRestoredModelRouteIsCurrent()) {
       clearPendingRestoredModelRoute();
     }
+    notifyRestoredModelRoute(dom.modelSelect.value !== previousModel || dom.modelSelectionMode?.value !== previousMode);
   } else if (requestedModel && dom.modelSelect) {
     rememberPendingRestoredModelRoute(requestedModel, restoredMode, detail?.id ?? state.currentSessionId);
   }
@@ -1965,6 +2014,10 @@ function applyRestoredSessionSettings(detail = {}, options = {}) {
   markControlHydrationReady();
   if (!modelApplied && detail?.modelUsed) {
     setStatusRailValue(dom.modelStatus, `이전 응답 ${modelStatusRailValue(detail.modelUsed)}`);
+  }
+  if (!modelApplied && requestedModel && dom.modelSelect?.dataset.awxModelCatalogHydrated === "true") {
+    applyPendingRestoredModelRoute({ hydrated: true });
+    syncSendButtonState();
   }
   return true;
 }
@@ -2031,29 +2084,55 @@ function showRestoredUnansweredStatus(userMessage, run) {
   userMessage.appendChild(banner);
 }
 
+function isRestoredSessionReplayBlocked(error) {
+  return error?.status === 401 || isHttp403(error) || error?.status === 429;
+}
+
 async function hydrateRestoredSessionTranscript(canApply) {
   if (canApply?.() === false) return false;
   const sid = sessionIdFromPayload({ sessionId: state.currentSessionId }) || restoreCurrentSessionId();
+  const hydrationGeneration = restoredSessionHydrationGeneration;
+  const blocked = restoredSessionHydrationBlocked;
+  if (blocked?.generation === hydrationGeneration && blocked.sessionId === sid) return false;
   const hydrationMessageCount = dom.chatMessages?.children?.length || 0;
   const hasExistingMessages = hydrationMessageCount > 0;
   if (!sid || restoredSessionHydrated) {
-    if (sid) void resumeStoredRunIfNeeded(sid);
+    const pending = restoredSessionHydrationPending;
+    const waitingForTranscript = pending?.generation === restoredSessionHydrationGeneration && pending.sessionId === sid;
+    if (sid && !waitingForTranscript) void resumeStoredRunIfNeeded(sid);
     markControlHydrationReady();
     return false;
   }
   beginChatTransitionDebugTurn(`session:${sid}`, "reload");
-  const hydrationGeneration = restoredSessionHydrationGeneration;
+  const pending = { sessionId: sid, generation: hydrationGeneration };
+  restoredSessionHydrationPending = pending;
   restoredSessionHydrated = true;
+  const expectedRun = activeRunIdentitySnapshot();
+  const ownsTranscript = () => canApply?.() !== false && hydrationGeneration === restoredSessionHydrationGeneration &&
+    normalizeSessionIdValue(state.currentSessionId) === sid &&
+    (dom.chatMessages?.children?.length || 0) === hydrationMessageCount;
+  const ownsActiveRun = () => expectedRun?.sessionId === sid && sameActiveRunIdentity(expectedRun) && !streamCancelRequested;
+  const fetchDetail = () => apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
+  let retriedDetail = false;
+  let replayBlocked = false;
   let hydrationCompleted = false;
   try {
-    const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
-    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
-        normalizeSessionIdValue(state.currentSessionId) !== sid ||
-        (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
+    let response;
+    try {
+      response = await fetchDetail();
+    } catch (error) {
+      const status = error?.status;
+      const transportFailure = status == null && error?.name !== "AbortError" &&
+        (error instanceof TypeError || error?.message === "xhr_network_error");
+      const retryable = transportFailure || [500, 502, 503, 504].includes(status);
+      if (!retryable || !ownsTranscript() || !ownsActiveRun()) throw error;
+      // Keep the one retry under this hydration so timers and visibility events cannot start another.
+      retriedDetail = true;
+      response = await fetchDetail();
+    }
+    if (!ownsTranscript() || (retriedDetail && !ownsActiveRun())) return false;
     const detail = await response.json();
-    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
-        normalizeSessionIdValue(state.currentSessionId) !== sid ||
-        (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
+    if (!ownsTranscript() || (retriedDetail && !ownsActiveRun())) return false;
     if (detail?.found === false) {
       clearSessionModeDiagnostics(sid);
       forgetCurrentSessionId(sid);
@@ -2074,11 +2153,7 @@ async function hydrateRestoredSessionTranscript(canApply) {
       state.latestEvidenceRailOwner = null;
       resetCurrentTurnPresentation();
       clearSelectionEntropyTrace(dom.chatMessages);
-      const renderedMessages = [];
-      const restoredTurnTraces = turnTracesByTurnId(validated.turnTraces);
-      for (const message of messages) {
-        renderedMessages.push(appendRestoredTranscriptMessage(message, sid, restoredTurnTraces));
-      }
+      const renderedMessages = appendRestoredTranscriptMessages(messages, sid, validated.turnTraces);
       applyRestoredTerminalStoppedState(validated, renderedMessages);
       if (messages.at(-1)?.role === "user") {
         showRestoredUnansweredStatus(renderedMessages.at(-1), validated.latestRunState);
@@ -2089,16 +2164,15 @@ async function hydrateRestoredSessionTranscript(canApply) {
     }
     applyRestoredSessionSettings(validated);
     restoreSessionModeBadge(sid, validated);
-    const restoredScroll = !hasExistingMessages && restoreChatScrollAnchor(sid);
+    const restoredScroll = !hasExistingMessages && finishRestoredTranscriptScroll(sid);
     void resumeStoredRunIfNeeded(sid);
     const restoredTranscript = !hasExistingMessages && messages.length > 0;
     if (restoredTranscript && !restoredScroll) focusRestoredComposerIfDocumentOwned();
     hydrationCompleted = true;
     return restoredTranscript;
   } catch (error) {
-    if (canApply?.() === false || hydrationGeneration !== restoredSessionHydrationGeneration ||
-        normalizeSessionIdValue(state.currentSessionId) !== sid ||
-        (dom.chatMessages?.children?.length || 0) !== hydrationMessageCount) return false;
+    if (!ownsTranscript()) return false;
+    replayBlocked = isRestoredSessionReplayBlocked(error) || (expectedRun?.sessionId === sid && streamCancelRequested);
     if (isHttp403(error) || error?.status === 404) {
       clearSessionModeDiagnostics(sid);
       forgetCurrentSessionId(sid);
@@ -2108,9 +2182,11 @@ async function hydrateRestoredSessionTranscript(canApply) {
     setStatusRailValue(dom.traceStatus, "session restore unavailable");
     return false;
   } finally {
+    if (restoredSessionHydrationPending === pending) restoredSessionHydrationPending = null;
     if (!hydrationCompleted && hydrationGeneration === restoredSessionHydrationGeneration
         && normalizeSessionIdValue(state.currentSessionId) === sid) {
       restoredSessionHydrated = false;
+      if (replayBlocked || (retriedDetail && sameActiveRunIdentity(expectedRun))) restoredSessionHydrationBlocked = pending;
     }
     markControlHydrationReady();
   }
@@ -2324,6 +2400,9 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
         }
       }
       if (sameActiveRunIdentity(expectedRun)) {
+        if (isRestoredSessionReplayBlocked(error)) {
+          restoredSessionHydrationBlocked = { sessionId: sid, generation: restoredSessionHydrationGeneration };
+        }
         setStatusRailValue(dom.traceStatus, "exact run resume unavailable");
       }
       return false;
@@ -3472,6 +3551,7 @@ function syncComposerDraftState(options = {}) {
   if (dom.messageInput && /^[\r\n]+$/.test(dom.messageInput.value)) {
     dom.messageInput.value = "";
   }
+  syncQuickPromptUndo();
   syncSendButtonState();
   clearEmptyComposerDraftRail();
   if (options?.preserveTerminalRail !== true) markComposerDraftReady();
@@ -3502,6 +3582,25 @@ const CHAT_SCROLL_ANCHOR_KEY = "chat.scrollAnchor.v1";
 let chatScrollFollowPinned = true;
 let chatScrollExpectedTop = null;
 let chatScrollExpectedAt = 0;
+let chatScrollRestoringHistory = false;
+
+function appendRestoredTranscriptMessages(messages, sessionId, turnTraces) {
+  const traces = turnTracesByTurnId(turnTraces);
+  flushScheduledChatScroll();
+  // Both message appends and evidence mounts request scrolling during replay.
+  chatScrollRestoringHistory = true;
+  try {
+    return messages.map(message => appendRestoredTranscriptMessage(message, sessionId, traces));
+  } finally {
+    chatScrollRestoringHistory = false;
+  }
+}
+
+function finishRestoredTranscriptScroll(sessionId, forceFollow = false) {
+  if (restoreChatScrollAnchor(sessionId)) return true;
+  scrollChatToBottom(forceFollow);
+  return false;
+}
 
 function chatMessagesDistanceToBottom() {
   const el = dom.chatMessages;
@@ -3545,7 +3644,7 @@ function restoreChatScrollAnchor(sessionId) {
       const top = anchor.getBoundingClientRect().top - transcript.getBoundingClientRect().top;
       scrollTop = Math.round(transcript.scrollTop + top - saved.offset);
     }
-    if (!Number.isSafeInteger(scrollTop)) return false;
+    if (!Number.isSafeInteger(scrollTop) || (!anchor && scrollTop < 0)) return false;
     writeChatScrollTop(scrollTop);
     chatScrollFollowPinned = chatMessagesDistanceToBottom() <= CHAT_SCROLL_BOTTOM_TOLERANCE_PX;
     syncLatestAnswerShortcut();
@@ -3588,7 +3687,7 @@ function flushScheduledChatScroll() {
 }
 
 function scrollChatToBottom(force = false, options = {}) {
-  if (!dom.chatMessages) return;
+  if (chatScrollRestoringHistory || !dom.chatMessages) return;
   if (force) chatScrollFollowPinned = true;
   if (options?.stream === true && !force && typeof requestAnimationFrame === "function") {
     if (!chatScrollRafId) {
@@ -4986,26 +5085,38 @@ function evidenceMarker(item) {
   return safeDebugCockpitDetail(evidenceValue(item, ["marker", "citation", "citationMarker", "citation_marker"]));
 }
 
-function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = true) {
+function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = true, { streaming = false } = {}) {
   const markers = new Set();
   const source = String(text || "");
-  if (!/\[[A-Z]\d+]/i.test(source)) return markers;
+  if (!/\[[A-Z]\d+]/.test(source)) return markers;
+  // Match the server's FINAL_EVIDENCE_HEADING on a top-level Markdown token.
+  const appendixHeading = /^ {0,3}### (?:sources|evidence|references|citations)[ \t]*\r?$/im;
   const uniqueRows = new Map();
   for (const item of evidence) {
-    const marker = evidenceMarker(item).toUpperCase();
+    const marker = evidenceMarker(item);
     if (marker) uniqueRows.set(marker, uniqueRows.has(marker) ? null : item);
   }
   const collect = (value) => {
-    for (const match of value.matchAll(/\[([A-Z]\d+)]/gi)) {
-      const marker = match[1].toUpperCase();
+    if (!renderedMarkdown) {
+      const unmatchedCode = value.indexOf("`");
+      if (unmatchedCode >= 0) value = value.slice(0, unmatchedCode);
+    }
+    for (const match of value.matchAll(/\[([A-Z]\d+)]/g)) {
+      if (!renderedMarkdown && (/[!\]]/.test(value.charAt(match.index - 1)) ||
+          /^\s*[:([]/.test(value.slice(match.index + match[0].length)))) continue;
+      const marker = match[1];
       if (uniqueRows.get(marker)) markers.add(marker);
     }
   };
-  if (renderedMarkdown && source.length <= 200000 && typeof window !== "undefined" && window.marked?.lexer) {
+  const mayContainMath = /\$|\\[\[(]/.test(source);
+  const lexAnswer = typeof window !== "undefined" &&
+    (window.ChatAnswerRenderer?.lex || (!mayContainMath && window.marked?.lexer));
+  if (!streaming && source.length <= 200000 && lexAnswer && (renderedMarkdown || !source.includes("<"))) {
     const scan = (part) => {
       if (part.type === "link") {
-        const label = /^(?:\[([A-Z]\d+)\]|([A-Z]\d+))$/i.exec(part.text);
-        const linkedMarker = (label?.[1] || label?.[2])?.toUpperCase();
+        if (!renderedMarkdown) return;
+        const label = /^(?:\[([A-Z]\d+)\]|([A-Z]\d+))$/.exec(part.text);
+        const linkedMarker = label?.[1] || label?.[2];
         const row = uniqueRows.get(linkedMarker);
         if (row) {
           const documentUrl = window.ChatEvidenceGraph?.citationDocumentUrl;
@@ -5014,7 +5125,7 @@ function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = tr
         }
         return;
       }
-      if (["code", "codespan", "image", "html", "escape", "def"].includes(part.type)) return;
+      if (["code", "codespan", "image", "html", "escape", "def", "answerBlockMath", "answerInlineMath"].includes(part.type)) return;
       if (part.tokens) part.tokens.forEach(scan);
       else if (part.items) part.items.forEach(scan);
       else if (part.type === "table") {
@@ -5022,8 +5133,8 @@ function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = tr
       } else if (part.type === "text" && typeof part.text === "string") collect(part.text);
     };
     try {
-      for (const part of window.marked.lexer(source, { gfm: true })) {
-        if (part.type === "heading" && /^sources$/i.test(part.text.trim())) break;
+      for (const part of lexAnswer(source, { gfm: true })) {
+        if (part.type === "heading" && part.depth === 3 && appendixHeading.test(part.raw)) break;
         scan(part);
       }
       return markers;
@@ -5031,8 +5142,8 @@ function citedEvidenceMarkersFromText(text, evidence = [], renderedMarkdown = tr
       markers.clear();
     }
   }
-  // Without a lexer, only count unambiguous prose.
-  if (!/[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(source)) collect(source);
+  // The plain-text fallback accepts only unambiguous prose.
+  if (!mayContainMath && !/[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)/m.test(source) && !appendixHeading.test(source)) collect(source);
   return markers;
 }
 
@@ -5677,18 +5788,27 @@ function cancelScheduledStreamRender(bubble) {
 }
 
 function recordClientStreamMetric(bubble, patch = {}) {
-  const startedAt = Number(bubble?.dataset?.streamStartedAt);
+  const dataset = bubble?.dataset;
+  if (!dataset) return;
+  const startedAt = Number(dataset.streamStartedAt);
   const elapsedMs = Number.isFinite(startedAt) ? Math.max(0, Math.round(nowMs() - startedAt)) : null;
-  if (patch.firstRender && elapsedMs != null && bubble?.dataset && bubble.dataset.firstTokenRenderedMs == null) {
-    bubble.dataset.firstTokenRenderedMs = String(elapsedMs);
+  if (elapsedMs != null && dataset.ariaText?.trim()) {
+    if (patch.firstRender && dataset.firstTokenRenderedMs == null) dataset.firstTokenRenderedMs = String(elapsedMs);
+    if ((patch.firstRender || patch.total) && dataset.streamFirstAnswerMs == null) {
+      dataset.streamFirstAnswerMs = String(elapsedMs);
+      dataset.streamAnswerSeen = "true";
+      if (patch.firstRender) window.AwxChatProgressView?.observeDisplay?.(bubble, "body");
+    }
   }
-  const metrics = Object.assign({
-    firstSseMs: bubble?.dataset?.streamSseStartMs != null ? Number(bubble.dataset.streamSseStartMs) : null,
-    firstTokenRenderedMs: bubble?.dataset?.firstTokenRenderedMs != null ? Number(bubble.dataset.firstTokenRenderedMs) : null,
-    firstAnswerMs: bubble?.dataset?.streamFirstAnswerMs != null ? Number(bubble.dataset.streamFirstAnswerMs) : null,
+  if (patch.total && elapsedMs != null) dataset.streamTotalMs = String(elapsedMs);
+  const metrics = {
+    headersMs: dataset.streamHeadersMs != null ? Number(dataset.streamHeadersMs) : null,
+    firstSseMs: dataset.streamSseStartMs != null ? Number(dataset.streamSseStartMs) : null,
+    firstTokenRenderedMs: dataset.firstTokenRenderedMs != null ? Number(dataset.firstTokenRenderedMs) : null,
+    firstAnswerMs: dataset.streamFirstAnswerMs != null ? Number(dataset.streamFirstAnswerMs) : null,
     chunkCount: patch.chunkCount ?? assistantStreamRenderState.get(bubble)?.chunkCount ?? 0,
-    totalStreamMs: patch.total ? elapsedMs : (globalThis.__awxLastStreamMetrics?.totalStreamMs ?? null)
-  }, patch.total && elapsedMs != null ? { totalStreamMs: elapsedMs } : {});
+    totalStreamMs: dataset.streamTotalMs != null ? Number(dataset.streamTotalMs) : null
+  };
   try {
     globalThis.__awxLastStreamMetrics = metrics;
   } catch { /* Non-writable global in tests stays safe. */ }
@@ -5719,7 +5839,7 @@ function flushScheduledStreamRender(bubble) {
       }
     }
     renderer.renderStreaming(liveBody, accumulated);
-    markAssistantAnswerReady(bubble, accumulated);
+    markAssistantAnswerReady(bubble, deltaSlice);
   } else {
     appendTextWithBreaks(bubble, deltaSlice);
   }
@@ -5737,7 +5857,15 @@ function scheduleStreamRender(bubble) {
   if (!bubble || isAssistantStreamStopped(bubble)) return;
   if (typeof globalThis.requestAnimationFrame === "function" && typeof bubble.querySelector === "function") {
     if (pendingStreamRenderFrames.has(bubble)) return;
-    const frameId = globalThis.requestAnimationFrame(() => flushScheduledStreamRender(bubble));
+    const controller = streamController;
+    const frameId = globalThis.requestAnimationFrame(() => {
+      if (pendingStreamRenderFrames.get(bubble) !== frameId) return;
+      if (controller && !isActiveStreamRenderTarget(bubble, controller)) {
+        pendingStreamRenderFrames.delete(bubble);
+        return;
+      }
+      flushScheduledStreamRender(bubble);
+    });
     pendingStreamRenderFrames.set(bubble, frameId);
   } else {
     flushScheduledStreamRender(bubble);
@@ -5990,7 +6118,8 @@ function renderEvidenceRail(evidence, target, context = {}) {
   if (!(context.citedMarkers instanceof Set)) {
     const body = target?.matches?.(".chat-answer-body") ? target : target?.querySelector?.(".chat-answer-body");
     context = { ...context, citedMarkers: citedEvidenceMarkersFromText(
-      context.answerText || context.text || "", items, Boolean(body?.childElementCount)) };
+      context.answerText || context.text || "", items, Boolean(body?.childElementCount),
+      { streaming: context.answerMode === "streamed" }) };
   }
   const renderableItems = prioritizedEvidenceItems(
     items.filter((item) => isRenderableEvidenceItem(item)),
@@ -6155,7 +6284,11 @@ function renderEvidenceRail(evidence, target, context = {}) {
 }
 
 function streamedAssistantAnswerText(target) {
-  // Streaming writes text nodes and line breaks alongside the evidence rail.
+  if (target?.querySelector?.(":scope > [data-stream-live-body]")) {
+    const renderedLen = assistantStreamRenderState.get(target)?.renderedLen ?? 0;
+    return (assistantStreamTextBuffers.get(target) || "").slice(0, renderedLen);
+  }
+  // Plain streaming appends text nodes and line breaks alongside the rail.
   return Array.from(target?.childNodes || [], node =>
     node.nodeType === 3 ? node.textContent : node.nodeName === "BR" ? "\n" : ""
   ).join("");
@@ -6167,7 +6300,7 @@ function refreshEvidenceRailFromAnswerText(target, context = {}) {
   if (!Array.isArray(items) || !items.length) return null;
   const answerText = streamedAssistantAnswerText(target);
   if (!answerText.trim()) return null;
-  const citedMarkers = citedEvidenceMarkersFromText(answerText, items, false);
+  const citedMarkers = citedEvidenceMarkersFromText(answerText, items, false, { streaming: true });
   const hasReferencedEvidence = items
     .some((item) => Number.isFinite(evidenceAnswerTextIndex(item, answerText)));
   if (!citedMarkers.size && !hasReferencedEvidence) return null;
@@ -7826,7 +7959,10 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     if (bubble) {
       const exactTraceTurn = normalizeMessageTurnId(payload.traceTurnId ?? payload.trace_turn_id
         ?? pipeline.traceTurnId ?? pipeline.trace_turn_id);
-      if (exactTraceTurn !== null) bubble.dataset.answerTraceTurnId = String(exactTraceTurn);
+      if (exactTraceTurn !== null) {
+        bubble.dataset.answerTraceTurnId = String(exactTraceTurn);
+        if (sid && !generationIncomplete && !ephemeral) bubble.dataset.answerTraceSessionId = String(sid);
+      }
     }
     assistantReasoningStates.delete(bubble);
     const finalAnswer = authoritativeFinalAnswerText(payload, bubble);
@@ -7849,11 +7985,6 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       scrollChatToBottom();
       if (selectionEntropyCard) bubble.appendChild(selectionEntropyCard);
       clearAssistantStreamTextBuffer(bubble);
-    }
-    const streamStartedAt = Number(bubble?.dataset?.streamStartedAt);
-    if (Number.isFinite(streamStartedAt) && bubble?.dataset?.ariaText?.trim()
-        && bubble.dataset.streamFirstAnswerMs == null) {
-      bubble.dataset.streamFirstAnswerMs = String(Math.max(0, Math.round(nowMs() - streamStartedAt)));
     }
     recordClientStreamMetric(bubble, { total: true, chunkCount: preservedChunkCount });
     try {
@@ -8521,12 +8652,45 @@ function clearBlankComposerDraft() {
   syncSendButtonState();
 }
 
+let quickPromptUndo = null;
+
+function syncQuickPromptUndo() {
+  if (!quickPromptUndo) return;
+  if (quickPromptUndo.sessionId === state.currentSessionId &&
+      quickPromptUndo.ownerScopeId === currentRestoredRouteOwnerScope() &&
+      quickPromptUndo.replacement === dom.messageInput?.value) return;
+  quickPromptUndo.button.remove();
+  quickPromptUndo = null;
+}
+
 function handleQuickPromptClick(event) {
   const prompt = String(event?.currentTarget?.dataset?.q || "").trim();
-  if (!prompt || !dom.messageInput || dom.messageInput.disabled) return;
-  dom.messageInput.value = prompt;
+  const input = dom.messageInput;
+  if (!prompt || !input || input.disabled) return;
+  syncQuickPromptUndo();
+  const previous = quickPromptUndo?.draft ?? input.value;
+  input.value = prompt;
+  syncQuickPromptUndo();
+  if (!quickPromptUndo && previous.trim() && previous !== prompt) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost";
+    button.dataset.testid = "chat-quick-prompt-undo";
+    button.textContent = "이전 초안 복원";
+    const undo = { button, draft: previous, replacement: prompt, sessionId: state.currentSessionId,
+      ownerScopeId: currentRestoredRouteOwnerScope() };
+    quickPromptUndo = undo;
+    button.addEventListener("click", () => {
+      syncQuickPromptUndo();
+      if (quickPromptUndo !== undo || input.disabled) return;
+      input.value = undo.draft;
+      syncComposerDraftState();
+      input.focus();
+    });
+    input.after(button);
+  }
   syncComposerDraftState();
-  dom.messageInput.focus();
+  input.focus();
 }
 
 const IMAGE_SLASH_COMMAND_PATTERN = /^\/(?:imagine|image|img)\b/i;
@@ -9310,16 +9474,19 @@ async function streamChat(payload, loaderId, options = {}) {
   let lastTransportProgressAt = nowMs();
   let transportHeadersSeen = false;
   const transportIdleMs = () => Math.max(0, Math.round(nowMs() - lastTransportProgressAt));
-  let firstAnswerSeen = payload?.attach === true && assistant?.dataset?.streamAnswerSeen === "true";
-  let streamSseStarted = payload?.attach === true && assistant?.dataset?.streamSseStartMs != null;
+  const firstAnswerSeen = () => assistant?.dataset?.streamAnswerSeen === "true";
   if (assistant?.dataset) {
+    cancelScheduledStreamRender(assistant);
     assistant.dataset.streamStartedAt = String(streamStartedAt);
-    assistant.dataset.streamAnswerSeen = String(firstAnswerSeen);
     if (payload?.attach !== true) {
+      assistant.dataset.streamAnswerSeen = "false";
       assistant.dataset.streamStartedEpochMs = String(Date.now());
+      delete assistant.dataset.streamHeadersMs;
       delete assistant.dataset.streamSseStartMs;
       delete assistant.dataset.streamFirstAnswerMs;
       delete assistant.dataset.firstTokenRenderedMs;
+      delete assistant.dataset.streamTotalMs;
+      recordClientStreamMetric(assistant, { chunkCount: 0 });
     }
   }
   const streamWaitMs = () => {
@@ -9364,7 +9531,7 @@ async function streamChat(payload, loaderId, options = {}) {
     if (activeStreamHeartbeatTimer !== streamHeartbeatTimer || streamController?.signal?.aborted) return;
     if (streamCancelRequested || streamRenderSuppressed || streamAbortRequested()) return;
     const elapsedMs = streamWaitMs();
-    const streamHeartbeatStale = !firstAnswerSeen && elapsedMs >= STREAM_STALE_WAIT_MS;
+    const streamHeartbeatStale = !firstAnswerSeen() && elapsedMs >= STREAM_STALE_WAIT_MS;
     const streamHeartbeatStatus = streamHeartbeatStale ? "model_wait" : payload?.attach ? "attaching" : "streaming";
     const streamHeartbeatDetail = `client-wait:${elapsedMs}ms${streamHeartbeatStale ? " next:stop_or_wait" : ""}`;
     updateOrchestrationSignalBar({
@@ -9454,11 +9621,11 @@ async function streamChat(payload, loaderId, options = {}) {
     }
     transportHeadersSeen = true;
     lastTransportProgressAt = nowMs();
-    streamSseStarted = true;
-    if (assistant?.dataset) {
-      if (assistant.dataset.streamSseStartMs == null) assistant.dataset.streamSseStartMs = String(streamWaitMs());
+    if (assistant?.dataset && currentStreamController === streamController) {
+      if (assistant.dataset.streamHeadersMs == null) assistant.dataset.streamHeadersMs = String(streamWaitMs());
       assistant.dataset.streamHttpStatus = String(response.status);
       assistant.dataset.streamRequestId = String(responseHeader(response, "x-request-id") || "").slice(0, 128);
+      recordClientStreamMetric(assistant);
     }
     reader = response.body.getReader();
     let terminalFailureMeta = null;
@@ -9476,6 +9643,10 @@ async function streamChat(payload, loaderId, options = {}) {
           recordChatTransitionDebug({ kind: "late-event", to: "blocked",
             reasonCode: "inactive-stream-target", lateEventBlocked: true });
           return true;
+        }
+        if (assistant?.dataset && assistant.dataset.streamSseStartMs == null) {
+          assistant.dataset.streamSseStartMs = String(streamWaitMs());
+          recordClientStreamMetric(assistant);
         }
         const statusSignal = eventPayload?.statusSignal || eventPayload?.status_signal || eventPayload?.signal || eventPayload;
         const cancelledStatus = effectiveType === "status" &&
@@ -9510,7 +9681,7 @@ async function streamChat(payload, loaderId, options = {}) {
           updateRagProgress("error", eventPayload);
           terminalEventSeen = true;
           const streamCode = sseFailureCode(eventPayload);
-          const mayBeAdmitted = sessionEventSeen || firstAnswerSeen || activeRunIdentitySnapshot();
+          const mayBeAdmitted = sessionEventSeen || firstAnswerSeen() || activeRunIdentitySnapshot();
           clearActiveRunIdentity();
           terminalFailureMeta = classifyChatFailure(decoded.malformedTerminal
             ? { protocolCode: "malformed_terminal_event" }
@@ -9543,18 +9714,6 @@ async function streamChat(payload, loaderId, options = {}) {
           if (effectiveType === "session" && assistant?.dataset) {
             const requestHash = eventPayload?.traceSignal?.requestIdHash;
             if (/^hash:[a-f0-9]{12,64}$/i.test(requestHash || "")) assistant.dataset.streamRequestHash = requestHash;
-          }
-          // The renderer removes reasoning tags before appending accessible text.
-          // SSE liveness and first visible answer remain separate observations.
-          const visibleAnswer = (effectiveType === "token" || effectiveType === "message" || effectiveType === "final")
-            && String(assistant?.dataset?.ariaText || "").trim().length > 0;
-          if (visibleAnswer && !terminalEventSeen) window.AwxChatProgressView?.observeDisplay?.(assistant, "body");
-          if (visibleAnswer && assistant?.dataset && assistant.dataset.streamFirstAnswerMs == null) {
-            assistant.dataset.streamFirstAnswerMs = String(streamWaitMs());
-          }
-          if (terminalEventSeen || visibleAnswer) {
-            firstAnswerSeen = true;
-            if (assistant?.dataset) assistant.dataset.streamAnswerSeen = "true";
           }
         } else {
           const terminalLatch = isAssistantStreamStopped(assistant)
@@ -9717,9 +9876,9 @@ function syncChatAccessNotice() {
     action.dataset.action = "settings-retry";
     action.textContent = "설정 다시 확인";
     action.addEventListener("click", () => document.dispatchEvent(new CustomEvent("awx:settings-retry")));
-  } else if (!chatModelCatalogReady) {
-    text = "모델 상태 확인이 필요합니다. 모델 탐색에서 선택 가능한 모델을 확인해 주세요.";
-  } else if (settingsReady !== "loading" && (settingsReady === "blocked" || ["pending-unavailable", "model-unlisted"].includes(settingsStatus))) {
+  } else if ((settingsReady !== "loading" && (settingsReady === "blocked" || ["pending-unavailable", "model-unlisted"].includes(settingsStatus)))
+      || (!chatModelCatalogReady && dom.modelSelect?.dataset.awxModelCatalogHydrated === "true"
+        && dom.modelSelect.value && !selectableOptionForValue(dom.modelSelect, dom.modelSelect.value))) {
     text = "선택한 모델을 사용할 수 없습니다. 모델 탐색에서 사용 가능한 모델을 선택해 주세요.";
     action = document.createElement("button");
     action.type = "button";
@@ -9730,6 +9889,8 @@ function syncChatAccessNotice() {
       if (trigger) trigger.click();
       else openChatDrawer(modelBrowser);
     });
+  } else if (!chatModelCatalogReady) {
+    text = "모델 상태 확인이 필요합니다. 모델 탐색에서 선택 가능한 모델을 확인해 주세요.";
   } else if (currentUnconfirmedFence()?.requireCheckFirst === true && matchesUnconfirmedSubmission()) {
     const fenceId = currentUnconfirmedFence().id;
     text = "이전 요청의 서버 접수 여부를 먼저 확인해 주세요. 대화 기록에서 기존 실행을 확인하거나 질문을 수정한 뒤 전송할 수 있습니다.";
@@ -10111,6 +10272,8 @@ window.visualViewport?.addEventListener?.("resize", syncLatestAnswerShortcut);
 document.querySelectorAll(".qa[data-q]").forEach((button) => {
   button.addEventListener("click", handleQuickPromptClick);
 });
+document.addEventListener("brain-state:session", syncQuickPromptUndo);
+document.addEventListener("awx:rescue-owner-verified", syncQuickPromptUndo);
 dom.messageInput?.addEventListener("keydown", handleComposerKeydown);
 dom.messageInput?.addEventListener("input", syncComposerDraftState);
 installComposerDraftPersistence();

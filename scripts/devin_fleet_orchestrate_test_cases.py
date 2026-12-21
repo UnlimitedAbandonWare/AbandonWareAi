@@ -10,6 +10,7 @@ from unittest import mock
 
 import devin_fleet_orchestrate as fleet
 import devin_fleet_parallel_ext as pext
+import central_exec_coordinator as coord
 
 
 RID_A = "20261125-173130-task-one-abcdef"
@@ -22,16 +23,50 @@ def run_cli(argv):
     text = buf.getvalue().strip()
     return code, (json.loads(text) if text else None)
 
+def released_reply(argv):
+    paths = [argv[i+1] for i, flag in enumerate(argv) if flag == "--path"]
+    return {"status": "released", "exit": 0, "released": paths, "remaining": [],
+            "worker": argv[argv.index("--worker")+1]}
+
+
 class StatusTests(unittest.TestCase):
+    def test_completion_proves_full_tagged_scope_for_runtime_subset(self):
+        runtime = "main/java/example.java"
+        paths = [runtime, "scripts/extra.py"]
+        claim = dict(runId=RID_A, paths=paths, generation=3, taskId="worker",
+                     acquiredAt="2026-12-19T00:00:00+00:00", registrationAttemptId="original")
+        worker = dict(run_id=RID_A, claim=claim, registrationAttemptId="original", allowed_paths=paths)
+        result = {"changedFiles": [{"path": runtime, "sha256": "1" * 64}]}
+        selected, args = pext.runtime_completion_request(worker, result, fleet)
+        self.assertEqual(selected, [runtime])
+        self.assertIn("--release-on-enqueue", args)
+        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--claim-path"], paths)
+        self.assertEqual(args[args.index("--registration-attempt-id") + 1], "original")
+        snapshot = dict(worker, claim=dict(claim, runId=None), boundRunId=RID_A)
+        self.assertEqual(pext.runtime_completion_request(snapshot, result, fleet), (selected, args))
+        for change in (dict(registrationAttemptId="other"), dict(allowed_paths=[runtime]), dict(run_id=RID_B)):
+            self.assertIsNone(pext.runtime_completion_request(dict(worker, **change), result, fleet))
+
     def _manifest(self, td, run_ids=(RID_A, RID_B)):
         doc = {"schema": "devin-fleet-orchestrate/v1",
-               "store": r"X:\store",
+               "store": tempfile.mkdtemp(dir=td, prefix="fixture-store-"),
                "workers": [{"index": i, "worker": "f-w%d" % i,
                             "title": "t%d" % i, "access": "edit",
                             "allowed_paths": ["scripts/%d.py" % i],
                             "run_id": r, "terminal": False,
                             "accepted": None, "released": False}
                            for i, r in enumerate(run_ids)]}
+        store = coord.Store(doc["store"])
+        state = store.load()
+        for worker in doc["workers"]:
+            name = worker["worker"]
+            claim = {"worker": name, "id": "ce-" + name, "runId": worker["run_id"],
+                     "generation": 1, "acquiredAt": "2026-12-19T00:00:00+00:00",
+                     "paths": worker["allowed_paths"], "preimages": {worker["allowed_paths"][0]: None}}
+            worker["claim"] = claim
+            state["claims"].append(claim)
+        with store.mutex():
+            store.save(state)
         p = Path(td) / "m.json"
         p.write_text(json.dumps(doc), encoding="utf-8")
         return p
@@ -109,8 +144,87 @@ class StatusTests(unittest.TestCase):
                                  (expected, "model_recovery_unconfirmed"))
 
 class FinalizeTests(unittest.TestCase):
+    def test_tagged_ticket_and_release_survive_lost_reply_without_releasing_successor(self):
+        import hashlib
+        from datetime import timedelta
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifest = StatusTests._manifest(self, td, (RID_A,))
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            w = doc["workers"][0]
+            path = "main/resources/done.txt"
+            paths = [path, "scripts/a.py"]
+            changed = root / path
+            changed.parent.mkdir(parents=True)
+            changed.write_bytes(b"new")
+            w.update(allowed_paths=paths, registrationAttemptId="attempt")
+            w["claim"].update(coord._entry(w["worker"], None, 300, coord.utc_now() - timedelta(hours=3), "job"))
+            w["claim"].update(paths=paths, preimages=dict.fromkeys(paths), registrationAttemptId="attempt")
+            store = coord.Store(doc["store"])
+            with store.mutex():
+                store.save(dict(store.load(), claims=[w["claim"]]))
+            status = {RID_A: self._batch_true()["runs"][0]}
+            result = dict(status="DONE", changedFiles=[dict(path=path, sha256=hashlib.sha256(b"new").hexdigest())])
+            native = dict(status[RID_A], ok=True, result_json=result)
+            previous = json.dumps(doc)
+
+            def post(argv):
+                self.assertEqual(argv[3], "enqueue-verify")
+                self.assertIn("--release-on-enqueue", argv)
+                args = coord.build_parser().parse_args(argv[3:])
+                body, code = args.func(store, args)
+                self.assertEqual(code, 0, body)
+                other = coord.build_parser().parse_args(["claim-edit", "--worker", "new", "--path", path])
+                self.assertEqual(other.func(store, other)[1], 0)
+                return dict(body, exit=code)
+
+            with mock.patch.object(coord, "SCRIPT_DIR", root / "scripts"), mock.patch.object(coord, "_notify_vision"), \
+                    mock.patch.object(coord, "fleet_run_lookup", return_value=lambda _: "DONE"), \
+                    mock.patch.object(fleet, "run_process", side_effect=post) as call, \
+                    mock.patch.object(fleet, "run_devin_sub", return_value=native):
+                for candidate in (doc, json.loads(previous)):
+                    self.assertEqual(fleet._release_terminal_workers(candidate, status, False)[1], [])
+                    finished = candidate["workers"][0]
+                    self.assertTrue(finished["released"] and finished["accepted"])
+                    self.assertEqual(finished["releaseReceipt"]["paths"], paths)
+                    self.assertEqual(finished["verifyTicketId"], store.load()["verifyQueue"][0]["id"])
+                self.assertEqual(call.call_count, 1)
+                self.assertEqual([c["worker"] for c in store.load()["claims"]], ["new"])
+                with mock.patch.object(fleet, "run_devin_sub", return_value=dict(native, run_id=RID_B)):
+                    stale = json.loads(previous)
+                    self.assertEqual(fleet._release_terminal_workers(stale, status, False)[1], ["f-w0"])
+                    self.assertFalse(stale["workers"][0]["accepted"])
+                    self.assertEqual(call.call_count, 1)
+
     def _manifest(self, td):
         return StatusTests._manifest(self, td)
+
+    def test_unproven_binding_never_publishes_or_releases(self):
+        for change in ({"bindHold": True}, {"claim": None}, {"run_id": RID_B}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(fleet, "run_process", return_value={"status": "released"}) as release, \
+                 mock.patch.object(fleet, "run_devin_sub", return_value=self._batch_true()), \
+                 mock.patch.object(pext, "publish_runtime_completion_detail", return_value={"ok": True}) as publish:
+                m = StatusTests._manifest(self, td, (RID_A,))
+                doc = json.loads(m.read_text(encoding="utf-8"))
+                doc["workers"][0].update(change)
+                fleet.write_manifest(m, doc)
+                code, out = run_cli(["finalize", "--manifest", str(m)])
+                self.assertEqual((code, out["allAccepted"], out["stillOpen"]), (1, False, ["f-w0"]))
+                self.assertFalse(out["workers"][0]["accepted"])
+                release.assert_not_called()
+                publish.assert_not_called()
+
+    def test_incomplete_release_evidence_is_not_acceptance(self):
+        for paths, left in (([], []), (["elsewhere"], []), (["scripts/0.py"], ["scripts/1.py"])):
+            reply = dict(status="released", worker="f-w0", released=paths, remaining=left, exit=0)
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(fleet, "run_process", return_value=reply), \
+                 mock.patch.object(fleet, "run_devin_sub", return_value=self._batch_true()):
+                m = StatusTests._manifest(self, td, (RID_A,))
+                code, out = run_cli(["finalize", "--manifest", str(m)])
+                self.assertEqual((code, out["allAccepted"], out["stillOpen"]), (1, False, ["f-w0"]))
+                self.assertFalse(out["workers"][0]["released"])
 
     def test_duplicate_receipt_cannot_accept_or_release_two_scopes(self):
         with tempfile.TemporaryDirectory() as td, \
@@ -153,7 +267,7 @@ class FinalizeTests(unittest.TestCase):
         seen = []
         def fake_proc(argv, timeout=180):
             seen.append(list(argv))
-            return {"status": "released", "exit": 0}
+            return released_reply(argv)
         with mock.patch.object(fleet, "run_process", fake_proc), \
              mock.patch.object(fleet, "run_devin_sub",
                                lambda *a, **k: StatusTests._batch(self)), \
@@ -169,7 +283,7 @@ class FinalizeTests(unittest.TestCase):
             self.assertTrue(all(w["released"] for w in doc["workers"]))
     def test_open_workers_block_verify_but_done_claims_release(self):
         def fake_proc(argv, timeout=180):
-            return {"status": "released", "exit": 0}
+            return released_reply(argv)
 
         running = StatusTests._batch(self, terminal_b=False)
         partially_observed = {"ok": False, "runs": [running["runs"][0], {"run_id": RID_B, "state": "UNKNOWN"}]}
@@ -185,7 +299,7 @@ class FinalizeTests(unittest.TestCase):
     def test_verify_chat_missing_and_ran(self):
         def fake_proc(argv, timeout=180):
             if "release-edit" in argv:
-                return {"status": "released", "exit": 0}
+                return released_reply(argv)
             return {"status": "ok", "exit": 0}
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "absent.py"
@@ -238,8 +352,15 @@ class FinalizeTests(unittest.TestCase):
                     m = self._manifest(td)
                     doc = json.loads(m.read_text(encoding="utf-8"))
                     doc["store"] = str(store)
+                    central = coord.Store(store)
+                    with central.mutex():
+                        central.save(central.load())
                     for worker in doc["workers"]:
                         worker.update(released=True, verifyTicketId="ticket-" + worker["worker"])
+                        claim = worker["claim"]
+                        worker["releaseReceipt"] = dict(worker=worker["worker"], run_id=worker["run_id"],
+                                                        claimGen=1, acquiredAt=claim["acquiredAt"],
+                                                        paths=claim["paths"], taskId=None, registrationAttemptId=None)
                     m.write_text(json.dumps(doc), encoding="utf-8")
                     code, out = run_cli(["finalize", "--manifest", str(m), "--verify-chat"])
                     if store == default_store:

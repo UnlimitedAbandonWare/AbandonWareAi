@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.mockito.Mockito.mock;
 
 class HybridRetrieverSameUrlVersionTest {
@@ -58,6 +59,35 @@ class HybridRetrieverSameUrlVersionTest {
         Content enriched = web(VARIANT, "Current version: 2.", Map.of("provider", "codex_auth"));
         assertEquals(List.of(enriched), merge(plain, enriched));
         assertEquals(List.of(enriched), finalizeByUrl(List.of(plain, enriched)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"minmax", "isotonic", "none"})
+    void retrieveAllKeepsIndependentSourcesWithIdenticalPassages(String calibration) {
+        var left = web(URL, "Same passage", Map.of());
+        var right = web("https://another.example.org/releases", "Same passage", Map.of());
+        var duplicate = web(URL, "Same passage", Map.of("provider", "synthetic"));
+        var retriever = new HybridRetriever(
+                null, null, null, (query, output) -> output.addAll(
+                        query.text().equals("first") ? List.of(left) : List.of(duplicate, right)),
+                new com.example.lms.service.rag.fusion.ReciprocalRankFuser(),
+                null, null, null, mock(HyperparameterService.class), null, null, null, null, null,
+                null, null, null, null, null, null, null, null);
+        ReflectionTestUtils.setField(retriever, "fusionMode", "softmax");
+        ReflectionTestUtils.setField(retriever, "softmaxCalibration", calibration);
+        ReflectionTestUtils.setField(retriever, "fusionTemperature", 1.0);
+        ReflectionTestUtils.setField(retriever, "debugSequential", true);
+        ReflectionTestUtils.setField(retriever, "hybridRequestTimeoutMs", 5_000L);
+        try {
+            var fused = retriever.retrieveAll(List.of("first", "second"), 2);
+            var receipt = assertInstanceOf(Map.class, TraceStore.get("retrieval.fusion.completed.v1"));
+            assertEquals(calibration.equals("none") ? "RRF" : "SOFTMAX", receipt.get("method"));
+            assertEquals(2, receipt.get("nonemptyInputs"));
+            assertEquals(List.of(UrlCanonicalKey.ofContent(left), UrlCanonicalKey.ofContent(right)),
+                    fused.stream().map(UrlCanonicalKey::ofContent).toList());
+        } finally {
+            retriever.shutdownRetrievalExecutor();
+        }
     }
 
     private static List<Content> merge(Content... documents) {

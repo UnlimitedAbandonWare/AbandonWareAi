@@ -33,7 +33,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import sys
 import time
 from collections import Counter, defaultdict
@@ -56,33 +55,6 @@ DEFAULT_SESSIONS = Path.home() / ".codex" / "sessions"
 DEFAULT_TAIL_KIB = 1024
 EST_BYTES_PER_TOKEN = 4  # read_stats out_bytes 와 같은 바이트→토큰 근사 계열
 REUSE_DOC_TARGET_LIMIT = 1024  # per sampled session
-UAW_TOKEN_RE = re.compile(rb"[A-Za-z0-9_-]+")
-
-
-def _skill_scan_plan(names):
-    token_map = {}
-    complex_names = []
-    for name in names or []:
-        if not isinstance(name, str) or not name:
-            continue
-        raw = name.encode("utf-8")
-        if re.fullmatch(rb"[A-Za-z0-9_-]+", raw):
-            token_map[raw] = name
-        else:
-            complex_names.append(name)
-    return token_map, uaw._skill_name_re(complex_names)
-
-
-def _scan_skill_mentions(line, token_map, complex_re, mentions):
-    if token_map:
-        for match in UAW_TOKEN_RE.finditer(line):
-            name = token_map.get(match.group(0))
-            if name is not None:
-                mentions[name] = mentions.get(name, 0) + 1
-    if complex_re is not None:
-        for match in complex_re.finditer(line):
-            name = match.group(0).decode("utf-8", "replace")
-            mentions[name] = mentions.get(name, 0) + 1
 
 
 def _bucket(value):
@@ -232,12 +204,7 @@ def _tail_window(fh, tail_kib):
         return None, False
     end = fh.seek(0, os.SEEK_END)
     start = max(0, end - tail_kib * 1024)
-    if not start:
-        fh.seek(0)
-    else:
-        fh.seek(start - 1)
-        if fh.read(1) != b"\n":
-            fh.readline(end - start)
+    uaw._seek_complete_line(fh, start, end)
     return end, bool(start)
 
 
@@ -355,6 +322,10 @@ def _uaw_skill_report(agg, top):
     rows = [{"skill": n, "frictionEwma": v.get("frictionEwma", 0.0),
              "healthEwma": v.get("healthEwma", 0.5),
              "uses": v.get("uses", 0),
+             "mentions": v.get("uses", 0),
+             "linkedResults": v.get("linkedResults", 0),
+             "linkedFailures": v.get("linkedFailures", 0),
+             "unpairedCalls": v.get("unpairedCalls", 0),
              "consecutiveFailures": v.get("consecutiveFailures", 0),
              "circuitOpen": bool(v.get("circuitOpen")),
              "boltzmannP": round(p, 6)}
@@ -363,6 +334,8 @@ def _uaw_skill_report(agg, top):
             "totalUses": agg.get("totalUses", 0),
             "namesSource": agg.get("namesSource"),
             "skills": rows,
+            "rawSignatures": agg.get("rawSignatures") or {},
+            "coverage": agg.get("coverage") or {},
             "errors": agg.get("errors") or []}
 
 
@@ -481,29 +454,7 @@ def _read_stats_selected(sessions_dir, days, max_files):
 
 
 def _uaw_selected(sessions_dir, days, max_sessions):
-    """observe_sessions 의 discovery+파일 선택만 재현(내용은 읽지 않는다).
-
-    -> (obs_template, skill_re, selected_paths). obs_template 은 sessions/
-    errors/nameSource/skillNames/files 골격만 채운 상태로 반환된다.
-    """
-    sdir = Path(sessions_dir)
-    disc = uaw._discover_skill_names()
-    names, names_source = disc["names"], disc["namesSource"]
-    skill_re = uaw._skill_name_re(names)
-    obs = {"sessionsDir": str(sdir), "files": 0, "sessions": [],
-           "errors": [], "namesSource": names_source, "skillNames": names}
-    if not sdir.is_dir():
-        obs["errors"].append("sessions-dir-missing")
-        return obs, skill_re, []
-    try:
-        files = [p for p in sdir.rglob("*.jsonl") if p.is_file()]
-    except OSError:
-        obs["errors"].append("sessions-scan-failed")
-        return obs, skill_re, []
-    files = [p for p in files if uaw._file_in_window(p, days)]
-    files.sort(key=lambda p: p.stat().st_mtime)
-    obs["files"] = len(files)
-    return obs, skill_re, files[-max_sessions:]
+    return uaw._select_rollouts(uaw._observation_context(sessions_dir, days), max_sessions)
 
 
 def _friction_session(path_name):
@@ -637,8 +588,7 @@ class _SinglePassCollector:
         self.rs_dead = False
         self.uaw_obs = None
         self.uaw_skill_re = None
-        self.uaw_token_map = {}
-        self.uaw_complex_re = None
+        self.uaw_token_map = None
         self.uaw_selected = []
         self.uaw_alive = True
         self.entries = []
@@ -647,6 +597,9 @@ class _SinglePassCollector:
         self.script_refs = Counter()
         self.lines_scanned = 0
         self.coverage = {"tail_kib": tail_kib, "clipped_files": 0, "observed_files": 0}
+        self.opened = 0
+        self.open_errors = 0
+        self.read_errors = 0
 
     def run(self):
         t0 = time.perf_counter()
@@ -660,7 +613,10 @@ class _SinglePassCollector:
         t_done = time.perf_counter()
         ctx["bench"] = {
             "engine": "single-pass",
-            "filesOpened": len(self.entries),
+            "filesOpened": self.opened,
+            "fileOpenAttempts": self.opened + self.open_errors,
+            "fileOpenErrors": self.open_errors,
+            "fileReadErrors": self.read_errors,
             "linesScanned": self.lines_scanned,
             "filesSelected": {"audit": len(self.files),
                               "readStats": self.rs_selected_n,
@@ -686,11 +642,10 @@ class _SinglePassCollector:
             selected_sessions=self.rs_selected_n)
         # uaw selection+discovery — uaw_skill_friction 의 try/except -> degraded
         try:
-            (self.uaw_obs, self.uaw_skill_re,
-             self.uaw_selected) = _uaw_selected(
+            self.uaw_obs, self.uaw_selected = _uaw_selected(
                 self.sessions_dir, self.days, self.max_files)
-            self.uaw_token_map, self.uaw_complex_re = _skill_scan_plan(
-                (self.uaw_obs or {}).get("skillNames"))
+            self.uaw_skill_re, self.uaw_token_map = uaw._rollout_scan_plan(
+                self.uaw_obs["skillNames"])
         except Exception as exc:
             friction._nmb_warn("uaw_skill_friction", exc)
             self.uaw_alive = False
@@ -716,7 +671,7 @@ class _SinglePassCollector:
             e = entry(p)
             e["roles"].add("read_stats")
             e["rs_index"] = i
-        for p in self.uaw_selected:
+        for _, p in self.uaw_selected:
             entry(p)["roles"].add("uaw")
 
     def _scan_union(self):
@@ -729,9 +684,10 @@ class _SinglePassCollector:
             e["session"] = _friction_session(e["audit"].name)
             e["projection"] = friction._desktop_projection_counts()
             self.reuse.start_session()
+        uaw_evidence = None
         if "uaw" in roles and self.uaw_alive:
-            e["uaw_m"] = {"mentions": Counter(), "friction": 0, "refused": 0,
-                          "tokens": 0, "jb": 0, "cb": 0}
+            uaw_evidence = uaw._RolloutEvidence(
+                self.uaw_obs["skillNames"], self.uaw_skill_re, self.uaw_token_map)
         if "read_stats" in roles and not self.rs_dead:
             e["rs_calls"] = []
             e["rs_outs"] = defaultdict(list)
@@ -739,37 +695,34 @@ class _SinglePassCollector:
         try:
             fh = open(e["open"], "rb")
         except OSError as exc:
+            self.open_errors += 1
             if "friction" in roles:
-                self.out["errors"].append("%s: %s" % (e["audit"].name, exc))
+                self.out["errors"].append("%s: %s" % (e["audit"].name, type(exc).__name__))
             if "read_stats" in roles and not self.rs_dead:
                 self.rs_skipped.append(
                     (e["rs_index"], {"error": type(exc).__name__}))
-            if "uaw" in roles and self.uaw_alive and e["uaw_m"] is not None:
-                e["uaw_m"]["error"] = True
+            if "uaw" in roles:
+                e["uaw_m"] = {"error": True}
             return
+        self.opened += 1
         if "friction" in roles:
             self.out["opened_files"] = self.out.get("opened_files", 0) + 1
         try:
             with fh:
-                end, clipped = _tail_window(fh, self.coverage["tail_kib"])
-                self.coverage["observed_files"] += 1
-                self.coverage["clipped_files"] += clipped
-                if clipped and "read_stats" in roles:
-                    self.rs_coverage["tail_cut_sessions"] += 1
-                for line in _window_lines(fh, end):
-                    self.lines_scanned += 1
-                    self._feed_line(line, e)
+                self._read_window(fh, e, uaw_evidence)
         except OSError as exc:
-            # friction/tool_wait 패스는 원본에서도 여기서 크래시 — 동일하게 전파
-            if "friction" in roles or "tool_wait" in roles:
-                raise
+            self.read_errors += 1
+            if "friction" in roles:
+                self.out["errors"].append("%s: %s" % (e["audit"].name, type(exc).__name__))
             if "read_stats" in roles and not self.rs_dead:
                 self.rs_skipped.append(
                     (e["rs_index"], {"error": type(exc).__name__}))
                 e["rs_calls"] = None
-            if "uaw" in roles and self.uaw_alive:
-                self._degrade_uaw(exc)
+            if "uaw" in roles:
+                e["uaw_m"] = {"error": True}
             return
+        if uaw_evidence is not None:
+            e["uaw_m"] = uaw_evidence.finish()
         if "friction" in roles:
             friction._close_repeat_run(e["session"], self.out)
             friction.merge_counts(self.out["desktopProjection"], e["projection"])
@@ -777,26 +730,44 @@ class _SinglePassCollector:
                 and e["rs_calls"] is not None):
             self._rs_finish_file(e)
 
-    def _feed_line(self, line, e):
+    def _read_window(self, fh, entry, evidence):
+        end, clipped = _tail_window(fh, self.coverage["tail_kib"])
+        uaw_cutoff = 0
+        if evidence is not None:
+            if end is None:
+                end = fh.seek(0, os.SEEK_END)
+                fh.seek(0)
+            uaw_cutoff = max(0, end - uaw.MAX_ROLLOUT_TAIL_BYTES)
+            evidence.metrics["truncated"] = clipped or bool(uaw_cutoff)
+        position = fh.tell()
+        for line in _window_lines(fh, end):
+            self.lines_scanned += 1
+            self._feed_line(line, entry, evidence if position >= uaw_cutoff else None)
+            position += len(line)
+        self.coverage["observed_files"] += 1
+        self.coverage["clipped_files"] += clipped
+        if clipped and "read_stats" in entry["roles"]:
+            self.rs_coverage["tail_cut_sessions"] += 1
+
+    def _feed_line(self, line, e, uaw_evidence):
         roles = e["roles"]
-        # uaw: 원본 _scan_rollout 처럼 모든 라인(공백 포함)에 바이트 스캔
-        if "uaw" in roles and self.uaw_alive and e["uaw_m"] is not None:
-            try:
-                self._uaw_feed(line, e["uaw_m"])
-            except Exception as exc:
-                self._degrade_uaw(exc)
         if not line.strip():
+            if uaw_evidence is not None:
+                uaw_evidence.feed(line, None)
             return
         need_json = ("friction" in roles or "tool_wait" in roles
-                     or ("read_stats" in roles and not self.rs_dead))
-        if not need_json:
-            return
+                     or ("read_stats" in roles and not self.rs_dead)
+                     or (uaw_evidence is not None
+                         and (b"response_item" in line or b"token_count" in line)))
         parsed = None
         jexc = None
-        try:
-            parsed = json.loads(line)
-        except (ValueError, UnicodeDecodeError) as exc:
-            jexc = exc
+        if need_json:
+            try:
+                parsed = json.loads(line)
+            except ValueError as exc:
+                jexc = exc
+        if uaw_evidence is not None:
+            uaw_evidence.feed(line, parsed)
         is_dict = isinstance(parsed, dict)
         if "friction" in roles:
             self.out["bytes_scanned"] += len(line)
@@ -875,25 +846,6 @@ class _SinglePassCollector:
         for m in friction.TRUNC_LEN_RE.finditer(oline):
             out["truncated_length"]["count"] += 1
             out["truncated_length"]["bytes_sum"] += int(m.group(1))
-
-    def _uaw_feed(self, line, m):
-        """uaw._scan_rollout 의 라인 단위 바이트 스캔과 동일."""
-        _scan_skill_mentions(line, self.uaw_token_map,
-                             self.uaw_complex_re, m["mentions"])
-        for key, pats in uaw._PATTERN_GROUPS:
-            for pat in pats:
-                if pat in line:
-                    m[key] += line.count(pat)
-        if b"refus" in line:
-            m["refused"] += sum(1 for _ in uaw.REFUSED_WORD_RE.finditer(line))
-        if b"total_tokens" in line:
-            for mt in uaw.TOTAL_TOKENS_RE.finditer(line):
-                m["tokens"] += int(mt.group(1))
-
-    def _degrade_uaw(self, exc):
-        if self.uaw_alive:
-            self.uaw_alive = False
-            friction._nmb_warn("uaw_skill_friction", exc)
 
     def _kill_rs(self, exc):
         if not self.rs_dead:
@@ -1009,7 +961,7 @@ class _SinglePassCollector:
                 "skillNames": []}
             sessions = []
             errors = list(obs.get("errors") or [])
-            for p in self.uaw_selected:
+            for mtime, p in self.uaw_selected:
                 e = self.by_key.get(_norm_key(p))
                 m = e["uaw_m"] if e is not None else None
                 if m is None:
@@ -1019,7 +971,7 @@ class _SinglePassCollector:
                     continue
                 mm = dict(m)
                 mm["name"] = p.name
-                mm["mtime"] = p.stat().st_mtime
+                mm["mtime"] = mtime
                 sessions.append(mm)
             obs["sessions"] = sessions
             obs["errors"] = errors
@@ -1075,7 +1027,7 @@ def collect_multi_pass(sessions_dir, days, max_files, files=None, top=10):
     t4 = time.perf_counter()
     try:
         _, _, _, rs_n = _read_stats_selected(sessions_dir, days, max_files)
-        _, _, uaw_sel = _uaw_selected(sessions_dir, days, max_files)
+        _, uaw_sel = _uaw_selected(sessions_dir, days, max_files)
         opened = 2 * len(files) + rs_n + len(uaw_sel)
     except Exception:
         opened = None
@@ -1093,9 +1045,10 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
                  tail_kib=DEFAULT_TAIL_KIB):
     started = time.perf_counter()
     sessions_dir = Path(sessions_dir)
+    source_id = hashlib.sha256(os.fsencode(sessions_dir.resolve())).hexdigest()[:16]
     report = {"schemaVersion": SCHEMA,
               "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
-              "sessionsDir": str(sessions_dir),
+              "sessionsDir": f"sha256:{source_id}",
               "window": {"days": days, "maxFiles": max_files}, "errors": []}
     files, matched = select_files(sessions_dir, days, max_files)
     report["window"]["filesMatched"] = matched

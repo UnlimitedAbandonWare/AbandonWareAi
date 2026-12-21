@@ -790,7 +790,8 @@ public class BraveSearchService implements WebSearchProvider {
         long prevNow = lastCooldownCheckEpochMs.getAndSet(now);
         long prevRemaining = lastCooldownRemainingObserved.getAndSet(remaining);
         if (prevNow > 0L && until == prevUntil && (now - prevNow) > 1500L) {
-            if (remaining >= prevRemaining) {
+            // An inactive or expired timer stays at zero across idle polls.
+            if (remaining > 0L && remaining >= prevRemaining) {
                 long resetUntil = now + MAX_429_COOLDOWN_MS;
                 cooldownUntilEpochMs.set(resetUntil);
                 TraceStore.put("web.brave.cooldown.sanity.stuck", true);

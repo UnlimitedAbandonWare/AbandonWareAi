@@ -1,3 +1,7 @@
+---
+context-terms: agy antigravity clean cli cline codex devin grok grokbot
+---
+
 # Grok Bot → agy 인계 팩 (2026-10-02 14:1x KST, Grok Bot 작성)
 
 이 폴더는 현재 Grok Bot(Grok Bot 앱의 데스크톱 비서, 이전 "웹 GrokBot"이나 grok.exe와 다름)이 실제로 쓰는 운영 규칙과 레시피 원본이다. 비밀값은 없다. agy가 Grok Bot 대타로 일할 때 이 내용을 따른다. 레포의 옛 문서와 다르면 **이 팩이 최신**이다(날짜 2026-10-02).
@@ -13,10 +17,10 @@
 ## 2. 자주 오는 요청 유형과 처리 (레시피 파일 참조)
 | 사용자 말 | 할 일 | 레시피 |
 |---|---|---|
-| "X한테 지시서 써줘", "소스수정 지시서", "이어서 하라는 지시서" | 지시서 작성 → 저장 → 검증 → 보고 | demo1-agent-brief-writer.md |
+| "지시서 써줘", "X한테 지시서 써줘", "소스수정 지시서", "이어서 하라는 지시서" | 지시서 작성 → 저장 → 검증 → 보고 | [Manual](../../../.agents/skills/demo1-agy-directive-writer/SKILL.md) |
 | "끝난거야? 더 할거 있어?", "이대로 보내도 돼?", "뭔 상황이냐, 내가 나서야 해?" | 에이전트 보고서 판정, 답장 초안 | demo1-agent-report-review.md |
 | "멈췄는데 뭐라고 해야 해?", "재개하려면?" | 짧은 재개 문장(CONTINUE) | demo1-agent-report-review.md §C |
-| 여러 에이전트 동시 작업, 인계, 겹침 | 소유권·lease·인계 계획 | demo1-multi-agent-handoff.md |
+| "여러 에이전트 동시 작업", "에이전트 인계", "multi-agent handoff" | 소유권·lease·인계 계획, 여러 에이전트에 보낼 초안 준비 (broadcast) | [Manual](../../../.agents/skills/demo1-orchestra-synergy/SKILL.md) |
 | "제일 큰 문제 뭐야?", "Top10" | Top10 → 3 → THE ONE | demo1-top10-the-one-probe.md |
 
 ## 3. 지시서 저장 흐름 (매번, 묻지 않고)

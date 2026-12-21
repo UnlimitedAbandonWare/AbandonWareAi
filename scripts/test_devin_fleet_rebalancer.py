@@ -17,6 +17,69 @@ import devin_fleet_rebalancer as reb  # noqa: E402
 
 class DevinFleetRebalancerTests(unittest.TestCase):
 
+    def test_terminal_respawn_requires_exact_prior_release(self):
+        spec = {"worker": "writer", "replaces": "run-old", "model": "swe-2-1-max",
+                "context": "", "access": "edit", "allowed_paths": ["owned.txt"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = reb.coord.Store(Path(tmp) / "coord")
+            claim, rc = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                worker="writer", path=["owned.txt"], pid=None, ttl_sec=600, run_id="run-old"))
+            self.assertEqual(rc, 0)
+            worker = {"worker": "writer", "run_id": "run-old", "allowed_paths": ["owned.txt"],
+                      "claim": claim["claim"]}
+            status = {"run_id": "run-old", "state": "FAILED", "terminal": True}
+            for variant in ({"run_id": None}, {"released": True}, {"claim": {"worker": "writer"}}):
+                with self.subTest(variant=variant), \
+                        unittest.mock.patch("fleet_context_policy.terminal_record", return_value={}):
+                    delegate = unittest.mock.Mock()
+                    reserve = unittest.mock.Mock(return_value=None)
+                    result, updated = reb._respawn_entry(
+                        {**worker, **variant}, spec, {}, apply=True, store_dir=store.dir,
+                        delegate_fn=delegate, handoff_claim_fn=reserve, s_row=status,
+                    )
+                    self.assertEqual(result["reason"], "write_lease_release_failed")
+                    self.assertIsNone(updated)
+                    delegate.assert_not_called()
+                    reserve.assert_not_called()
+                    self.assertEqual(store.load()["claims"], [claim["claim"]])
+            with store.mutex():
+                doc = store.load()
+                doc["claims"] = []
+                store.save(doc)
+            self.assertFalse(reb._release_terminal_write_lease(worker, spec, store.dir))
+
+    def test_respawn_holds_missing_binding_or_invalid_run_id(self):
+        for rid in ("run-new", "../invalid"):
+            with self.subTest(rid=rid), tempfile.TemporaryDirectory() as tmp, \
+                    unittest.mock.patch("fleet_context_policy.terminal_record", return_value={}):
+                store = reb.coord.Store(Path(tmp) / "coord")
+                paths = ["owned.txt"]
+                prior, rc = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                    worker="writer", path=paths, pid=None, ttl_sec=600, run_id="run-old"))
+                self.assertEqual(rc, 0)
+                job = {"worker": "writer", "run_id": "run-old", "allowed_paths": paths, "claim": prior["claim"]}
+                spec = {"worker": "writer", "replaces": "run-old", "model": "swe-2-1-max",
+                        "context": "", "access": "edit", "allowed_paths": paths,
+                        "goal": "fixture", "acceptance": ["test"], "title": "fixture",
+                        "priority": 1, "difficulty": "low"}
+                delegate = unittest.mock.Mock(return_value={"ok": True, "run_id": rid, "state": "PENDING"})
+                options = {"apply": True, "store_dir": store.dir, "delegate_fn": delegate,
+                           "s_row": {"run_id": "run-old", "state": "FAILED", "terminal": True}}
+                with unittest.mock.patch.object(reb.coord, "bind_delegated_edit_run_outcome", return_value={}) as bind:
+                    outcome, updated = reb._respawn_entry(job, spec, {}, handoff_claim_fn=reb._handoff_claim, **options)
+                    self.assertEqual(bind.call_count, 1 if rid == "run-new" else 0)
+                held = updated["worker"]
+                self.assertEqual(held["run_id"], "run-new" if rid == "run-new" else "run-old")
+                self.assertEqual(outcome["state"], "DELIVERY_UNKNOWN")
+                self.assertTrue(held["bindHold"])
+                self.assertEqual(held["registrationAttemptId"], held["claim"]["registrationAttemptId"])
+                self.assertFalse(held["accepted"] or held["released"])
+                self.assertEqual(store.load()["claims"], [held["claim"]])
+                repeat, update = reb._respawn_entry(held, spec, {}, handoff_claim_fn=reb._handoff_claim, **options)
+                self.assertEqual(repeat["reason"], "reconcile_devin_registration_before_respawn")
+                self.assertIsNone(update)
+                delegate.assert_called_once()
+
     def test_dispatch_keeps_uncorroborated_predecessor_receipt_advisory(self):
         claimed_pass, pending = "compile scoped module", "run integration regression"
         with tempfile.TemporaryDirectory() as tmp:
@@ -291,6 +354,87 @@ class DevinFleetRebalancerTests(unittest.TestCase):
             doc2 = store.load()
             own2 = [c for c in doc2["claims"] if c["worker"] == "w-owner"]
             self.assertEqual(own2[0]["paths"], ["scripts/owned_c.py"])
+            self.assertEqual(claim2, own2[0])
+
+    def test_handoff_claim_rejects_denied_or_unpersisted_subset_release(self):
+        old_paths = ["scripts/owned_a.py", "scripts/owned_b.py"]
+        for fake_receipt in (False, True):
+            with self.subTest(fake_receipt=fake_receipt), tempfile.TemporaryDirectory() as td:
+                store = reb.coord.Store(Path(td) / "coord")
+                rid = None if fake_receipt else "run-old"
+                _, rc = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                    worker="w-owner", path=old_paths, pid=None, ttl_sec=60, run_id=rid))
+                self.assertEqual(rc, 0)
+                acknowledge = unittest.mock.Mock(return_value=({
+                    "status": "released", "worker": "w-owner", "released": old_paths[:1], "remaining": old_paths[1:],
+                }, 0))
+                release = acknowledge if fake_receipt else reb.coord.cmd_release_edit
+                with unittest.mock.patch.object(reb.coord, "cmd_release_edit", side_effect=release) as release_call:
+                    claim = reb._handoff_claim("w-owner", "w-owner", store.dir, old_paths[1:], run_id=rid)
+                release_call.assert_called_once()
+                if not fake_receipt:
+                    self.assertEqual(release_call.call_args.args[1].path, old_paths[:1])
+                self.assertIsNone(claim)
+                self.assertEqual(store.load()["claims"][0]["paths"], old_paths)
+
+    def test_rebalance_read_only_plan_with_paths_does_not_handoff_a_write_claim(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = reb.coord.Store(root / "coord")
+            old_paths = ["scripts/owned_a.py", "scripts/owned_b.py"]
+            prior, rc = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                worker="w-owner", path=old_paths, pid=None, ttl_sec=60, run_id="run-old"))
+            self.assertEqual(rc, 0)
+            plan = root / "plan.json"
+            worker = {"worker": "w-owner", "run_id": "run-old", "access": "read-only", "allowed_paths": []}
+            plan.write_text(json.dumps({"tasks": [{**worker, "goal": "Inspect the failed fixture.",
+                                                   "acceptance": ["fixture inspected"], "allowed_paths": old_paths[1:]}]}),
+                            encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"plan": str(plan), "store": str(store.dir), "workers": [worker]}),
+                                encoding="utf-8")
+            row = {"run_id": "run-old", "state": "EXITED_UNVERIFIED", "terminal": True, "started": True,
+                   "reason": "context overflow"}
+            delegate = unittest.mock.Mock(return_value={"ok": True, "run_id": "run-new", "state": "PENDING"})
+            result = reb.rebalance_fleet(manifest, apply=True, repo_root=root, runs_dir=root / "runs",
+                                         batch_status_fn=lambda _: {"results": [row]}, pid_alive_fn=lambda _: False,
+                                         batch_verify_fn=lambda _: {"ok": True}, delegate_fn=delegate)
+            self.assertTrue(result["respawns"][0]["ok"])
+            delegate.assert_called_once()
+            self.assertEqual(delegate.call_args.kwargs["access"], "read-only")
+            self.assertEqual(store.load()["claims"], [prior["claim"]])
+
+    def test_respawn_stops_before_delegation_on_unconfirmed_handoff(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = reb.coord.Store(Path(td) / "coord")
+            wanted, stale, owner = "scripts/owned_a.py", "scripts/owned_b.py", "w-owner"
+            prior, rc = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                worker=owner, path=[wanted], pid=None, ttl_sec=60, run_id="run-old"))
+            self.assertEqual(rc, 0)
+            job = {"worker": owner, "run_id": "run-old", "access": "edit", "allowed_paths": [wanted],
+                   "claim": prior["claim"]}
+            spec = {"worker": owner, "replaces": "run-old", "model": "swe-2-1-max", "access": "edit",
+                    "allowed_paths": [wanted], "context": "", "goal": "fixture", "acceptance": ["fixture"],
+                    "title": "fixture", "priority": 1, "difficulty": "low"}
+
+            def reserve(*args, **kwargs):
+                _, status = reb.coord.cmd_claim_edit(store, argparse.Namespace(
+                    worker=owner, path=[wanted, stale], pid=None, ttl_sec=60))
+                self.assertEqual(status, 0)
+                rejected = ({"status": "denied", "reason": "claim-acquisition-mismatch"}, 3)
+                with unittest.mock.patch.object(reb.coord, "cmd_release_edit", return_value=rejected):
+                    return reb._handoff_claim(*args, **kwargs)
+
+            delegate = unittest.mock.Mock(return_value={"ok": False})
+            with unittest.mock.patch("fleet_context_policy.terminal_record", return_value={}):
+                outcome, updated = reb._respawn_entry(
+                    job, spec, {}, apply=True, store_dir=store.dir, delegate_fn=delegate, handoff_claim_fn=reserve,
+                    s_row={"run_id": "run-old", "state": "FAILED", "terminal": True},
+                )
+            self.assertEqual(outcome["reason"], "claim_handoff_conflict")
+            self.assertIsNone(updated)
+            delegate.assert_not_called()
+            self.assertEqual(store.load()["claims"][0]["paths"], [wanted, stale])
 
     def test_pending_free_capacity_wait_is_never_duplicated(self):
         h = reb.evaluate_worker_health(
@@ -353,6 +497,10 @@ class DevinFleetRebalancerTests(unittest.TestCase):
             }), encoding="utf-8")
             manifest_p = td_p / "manifest.json"
             store_p = td_p / "coord-store"
+            claim_result, claim_rc = reb.coord.cmd_claim_edit(reb.coord.Store(store_p), argparse.Namespace(
+                worker="w03-polluted", path=[target_rel], pid=None, ttl_sec=600, run_id="run-3",
+            ))
+            self.assertEqual(claim_rc, 0)
             manifest_p.write_text(json.dumps({
                 "schema": "devin-fleet-orchestrate/v1",
                 "fleetId": "test-fleet",
@@ -361,7 +509,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 "workers": [
                     {"worker": "w01-done", "run_id": "run-1", "state": "DONE", "accepted": True},
                     {"worker": "w02-verify", "run_id": "run-2", "state": "DONE", "accepted": False},
-                    {"worker": "w03-polluted", "run_id": "run-3", "state": "EXITED_UNVERIFIED", "allowed_paths": [target_rel], "model": "swe-2-max", "claim": {"id": "ce-w03-polluted", "worker": "w03-polluted", "paths": [target_rel]}},
+                    {"worker": "w03-polluted", "run_id": "run-3", "state": "EXITED_UNVERIFIED", "allowed_paths": [target_rel], "model": "swe-2-max", "claim": claim_result["claim"]},
                     {"worker": "w04-ratelimit", "run_id": "run-4", "state": "FAILED", "reason": "HTTP 429 rate_limit"},
                 ],
             }), encoding="utf-8")
@@ -416,6 +564,8 @@ class DevinFleetRebalancerTests(unittest.TestCase):
             self.assertEqual(w3["run_id"], "run-3-fresh")
             self.assertEqual(w3["replacementHistory"][0]["replacedRunId"], "run-3")
             self.assertEqual(w3["claim"]["id"], "ce-w03-polluted")
+            self.assertEqual(w3["claim"]["registrationAttemptId"], w3["registrationAttemptId"])
+            self.assertEqual(w3["boundRunId"], "run-3-fresh")
             self.assertTrue((store_p / "state.json").is_file())
 
     def test_recovery_view_reconciles_stale_snapshots_deferred_and_conflicts(self):
@@ -961,12 +1111,23 @@ class DevinFleetRebalancerTests(unittest.TestCase):
             )
             cap_iso = []
             store_iso = Path(td) / "iso-store"
+            from sol62_fallback_executor import _claim_receipt
+
+            coord_iso = reb.coord.Store(store_iso)
+            prior_iso, claim_rc = reb.coord.cmd_claim_edit(coord_iso, argparse.Namespace(
+                worker=w_iso["worker"], path=w_iso["allowed_paths"], pid=None,
+                ttl_sec=600, run_id=w_iso["run_id"],
+            ))
+            self.assertEqual(claim_rc, 0)
+            w_iso.update(claim=prior_iso["claim"], released=False)
+            self.assertTrue(reb._release_terminal_write_lease(w_iso, spec_iso, store_iso))
+            w_iso.update(released=True, releaseReceipt=_claim_receipt(w_iso["claim"], w_iso["run_id"]))
             e_iso, _ = reb._respawn_entry(
                 dict(w_iso), spec_iso, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_iso,
                 manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_iso.append({"acceptance": a, **kw}) or {"ok": True, "run_id": "r-iso-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-iso-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-iso-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_iso["ok"], repr(e_iso))
             ctx_iso = cap_iso[0]["context"]
@@ -986,7 +1147,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_iso), spec_53, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_53, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_53.append(kw) or {"ok": True, "run_id": "r-53-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-53-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-53-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_53["ok"])
             self.assertIn(f"- nextCheck={next_43}", cap_53[0]["context"])
@@ -1000,7 +1161,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_iso), spec_5th, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_5th, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_5th.append(kw) or {"ok": True, "run_id": "r-5th-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-5th-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-5th-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_5th["ok"])
             self.assertIn(f"- nextCheck={chk45[4]}", cap_5th[0]["context"])
@@ -1016,7 +1177,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_iso), spec_245, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_53, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_245.append(kw) or {"ok": True, "run_id": "r-245-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-245-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-245-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_245["ok"])
             self.assertIn(f"planRef={long_plan_245}", cap_245[0]["context"])
@@ -1059,7 +1220,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), spec_n9_iso, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_n9_iso, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_n9_iso.append(kw) or {"ok": True, "run_id": "r-n9i-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-n9i-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-n9i-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_n9_iso["ok"])
             for item in next9:
@@ -1078,7 +1239,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), spec_cmd9, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_cmd9, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_cmd9.append(kw) or {"ok": True, "run_id": "r-cmd9-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-cmd9-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-cmd9-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_cmd9["ok"])
             self.assertIn(runnable_9th, cap_cmd9[0]["context"])
@@ -1103,7 +1264,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r17), spec_r17, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r17, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_r17.append(kw) or {"ok": True, "run_id": "r-r17-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-r17-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-r17-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_r17["ok"])
             for d_chk in desig_3:
@@ -1130,7 +1291,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r18), spec_r18, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r18, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_r18.append(kw) or {"ok": True, "run_id": "r-r18-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-r18-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-r18-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_r18["ok"])
             for d_chk in desig_3_r18:
@@ -1151,7 +1312,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), spec_r19, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r19, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_r19.append(kw) or {"ok": True, "run_id": "r-r19-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-r19-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-r19-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_r19["ok"])
             for d_chk in desig_3_r19:
@@ -1175,7 +1336,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), spec_r20, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r20, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_r20.append(kw) or {"ok": True, "run_id": "r-r20-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-r20-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-r20-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_r20["ok"])
             self.assertIn(f"- nextCheck={cmd_155}", cap_r20[0]["context"])
@@ -1198,7 +1359,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r18), spec_r21, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r21, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_r21.append(kw) or {"ok": True, "run_id": "r-r21-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-r21-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-r21-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_r21["ok"])
             ctx_r21 = cap_r21[0]["context"]
@@ -1218,7 +1379,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r17), spec_8m, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_8m, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_8m.append(kw) or {"ok": True, "run_id": "r-8m-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-8m-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-8m-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_8m["ok"])
             rem_8m = [ln for ln in cap_8m[0]["context"].split("REMAINING:\n", 1)[1].splitlines() if ln.startswith("- python -B ")]
@@ -1234,7 +1395,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r18), spec_pt, health7, apply=True, store_dir=store_iso,
                 s_row={**s_row_ed, "remainingAcceptance": open_17_r18}, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_pt.append(kw) or {"ok": True, "run_id": "r-pt-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-pt-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-pt-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_pt["ok"], repr(e_pt))
             self.assertIn(f"planRef={plan_tight}", cap_pt[0]["context"])
@@ -1250,7 +1411,13 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 f"canonicalRoot={reb.ROOT} writableRoot={wt_480} canonicalWrites=rejected"
             )
             chk8_long = [f"verify-long-check-item-{'x' * 90}-{i:02d} -> exit 0" for i in range(1, 9)]
-            w_480 = {**w_iso, "context": iso_480, "allowed_paths": ["scripts/devin_fleet_rebalancer.py"]}
+            w_480 = {**w_iso, "context": iso_480, "allowed_paths": ["scripts/devin_fleet_rebalancer.py"], "released": False}
+            claim_480, claim_rc = reb.coord.cmd_claim_edit(coord_iso, argparse.Namespace(
+                worker=w_480["worker"], path=w_480["allowed_paths"], pid=None,
+                ttl_sec=600, run_id=w_480["run_id"],
+            ))
+            self.assertEqual(claim_rc, 0)
+            w_480["claim"] = claim_480["claim"]
             s_row_480 = {**s_row_ed, "remainingAcceptance": chk8_long, "nextCheck": None}
             spec_480 = reb.build_replacement_spec(w_480, s_row_480, health7, tel, plan_ref=long_plan_230)
             cap_480 = []
@@ -1258,7 +1425,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_480), spec_480, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_480, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_480.append(kw) or {"ok": True, "run_id": "r-480-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-480-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-480-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_480["ok"])
             rem_480 = [ln for ln in cap_480[0]["context"].split("REMAINING:\n", 1)[1].splitlines() if ln.startswith("- verify-long-")]
@@ -1274,7 +1441,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), tampered_spec, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r19, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_tamp.append(kw) or {"ok": True, "run_id": "r-tamp-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-tamp-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-tamp-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_tamp["ok"])
             tamp_lines = set(cap_tamp[0]["context"].splitlines())
@@ -1293,7 +1460,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_n9_iso), indented_spec, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r19, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_ind.append(kw) or {"ok": True, "run_id": "r-ind-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-ind-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-ind-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_ind["ok"])
             self.assertNotIn(".bak", cap_ind[0]["context"])
@@ -1309,7 +1476,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r18), spec_no_rh, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_r21, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_no_rh.append(kw) or {"ok": True, "run_id": "r-norh-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-norh-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-norh-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_no_rh["ok"], repr(e_no_rh))
             self.assertEqual(cap_no_rh[0]["context"].count("- nextCheck="), 2)
@@ -1339,7 +1506,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 dict(w_r18), spec_coll, health7, apply=True, store_dir=store_iso,
                 s_row=s_row_coll, manifest_isolation={"enabled": True},
                 delegate_fn=lambda g, a, p, **kw: (cap_coll.append(kw) or {"ok": True, "run_id": "r-coll-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-coll-1", "generation": 1},
+                handoff_claim_fn=lambda *a, **kw: {"id": "c-coll-1", "generation": 1, "runId": kw["run_id"]},
             )
             self.assertTrue(e_coll["ok"])
             tail_a = coll_a[-18:]
@@ -1352,6 +1519,12 @@ class DevinFleetRebalancerTests(unittest.TestCase):
             prio_cmd = "python -B scripts/fixture_priority.py --verify-multi-hop -> exit 0"
             open_16_hop = [*[f"hop-chk-{i:02d} -> exit 0" for i in range(1, 16)], prio_cmd]
             w_hop = {"worker": "w-hop", "run_id": "r-hop-0", "allowed_paths": ["scripts/devin_orch_router.py"], "access": "edit"}
+            claim_hop, claim_rc = reb.coord.cmd_claim_edit(coord_iso, argparse.Namespace(
+                worker=w_hop["worker"], path=w_hop["allowed_paths"], pid=None,
+                ttl_sec=600, run_id=w_hop["run_id"],
+            ))
+            self.assertEqual(claim_rc, 0)
+            w_hop["claim"] = claim_hop["claim"]
             s_row_hop0 = {
                 **s_row_ed,
                 "run_id": "r-hop-0",
@@ -1370,7 +1543,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 w_hop, spec_hop1, {**health7, "run_id": "r-hop-0"}, apply=True, store_dir=store_iso,
                 s_row=s_row_hop0, manifest_isolation={"enabled": True}, max_replacements=3,
                 delegate_fn=lambda g, a, p, **kw: (cap_hop1.append(kw) or {"ok": True, "run_id": "mock-replacement-1", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-hop-1", "generation": 1, "worker": "w-hop"},
+                handoff_claim_fn=reb._handoff_claim,
             )
             self.assertTrue(e_hop1["ok"])
             self.assertEqual(w_hop.get("nextCheck"), prio_cmd)
@@ -1399,7 +1572,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 w_hop, spec_hop2, {**health7, "run_id": "mock-replacement-1"}, apply=True, store_dir=store_iso,
                 s_row=s_row_hop1_bare, manifest_isolation={"enabled": True}, max_replacements=3,
                 delegate_fn=lambda g, a, p, **kw: (cap_hop2.append(kw) or {"ok": True, "run_id": "mock-replacement-2", "state": "PENDING"}),
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-hop-2", "generation": 2, "worker": "w-hop"},
+                handoff_claim_fn=reb._handoff_claim,
             )
             self.assertTrue(e_hop2["ok"])
             self.assertIn(f"- nextCheck={prio_cmd}", cap_hop2[0]["context"])
@@ -1446,7 +1619,7 @@ class DevinFleetRebalancerTests(unittest.TestCase):
                 w_hop, spec_hop3, {**health7, "run_id": "mock-replacement-2"}, apply=True, store_dir=store_iso,
                 s_row=s_row_hop2_done, manifest_isolation={"enabled": True}, max_replacements=3,
                 delegate_fn=lambda g, a, p, **kw: {"ok": True, "run_id": "mock-replacement-3", "state": "PENDING"},
-                handoff_claim_fn=lambda *a, **kw: {"id": "c-hop-3", "generation": 3, "worker": "w-hop"},
+                handoff_claim_fn=reb._handoff_claim,
             )
             self.assertTrue(e_hop3["ok"])
             self.assertNotIn("nextCheck", w_hop)

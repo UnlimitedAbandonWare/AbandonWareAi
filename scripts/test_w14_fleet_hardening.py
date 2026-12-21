@@ -26,17 +26,23 @@ import devin_fleet_rebalancer as rebalancer  # noqa: E402
 class TestW14FleetHardening(unittest.TestCase):
     def test_release_failure_marks_worker_still_open_and_preserves_ticket_id(self) -> None:
         doc = {
-            "store": "C:/tmp/fake-store",
+            "store": self.enterContext(tempfile.TemporaryDirectory()),
             "workers": [
                 {
                     "worker": "w-rt",
                     "access": "edit",
                     "run_id": "run-old",
                     "allowed_paths": ["main/java/com/example/lms/A.java"],
-                    "claim": {"id": "ce-w-rt", "runId": "run-old", "generation": 1},
+                    "claim": {"id": "ce-w-rt", "worker": "w-rt", "runId": "run-old", "generation": 1,
+                              "paths": ["main/java/com/example/lms/a.java"],
+                              "preimages": {"main/java/com/example/lms/a.java": None},
+                              "acquiredAt": "2026-12-19T00:00:00+00:00"},
                 }
             ],
         }
+        store = coord.Store(doc["store"])
+        with store.mutex():
+            store.save(dict(store.load(), claims=[doc["workers"][0]["claim"]]))
         by_id = {"run-old": {"state": "DONE", "accepted": True, "acceptanceStatus": "PASS", "terminal": True}}
 
         seen_cmds: list[list[str]] = []
@@ -98,7 +104,9 @@ class TestW14FleetHardening(unittest.TestCase):
 
         store_dir = tmp / "coord"
         store = coord.Store(store_dir)
-        coord.cmd_claim_edit(store, type("Args", (), {"worker": "w-a", "path": ["scripts/foo.py"], "pid": None, "ttl_sec": 900, "run_id": "run-1"})())
+        claimed, rc = coord.cmd_claim_edit(store, type("Args", (), {"worker": "w-a", "path": ["scripts/foo.py"],
+                                               "pid": None, "ttl_sec": 900, "run_id": "run-1"})())
+        self.assertEqual(rc, 0)
 
         manifest_path = tmp / "manifest.json"
         manifest_path.write_text(
@@ -106,17 +114,20 @@ class TestW14FleetHardening(unittest.TestCase):
                 "fleetId": "f-test",
                 "store": str(store_dir),
                 "workers": [
-                    {"worker": "w-a", "run_id": "run-1", "access": "edit", "allowed_paths": ["scripts/foo.py"], "model": "swe-2-max", "claim": {"id": "ce-w-a", "worker": "w-a", "generation": 1}},
+                    {"worker": "w-a", "run_id": "run-1", "access": "edit", "allowed_paths": ["scripts/foo.py"],
+                     "model": "swe-2-1-max", "claim": claimed["claim"]},
                     {"worker": "w-b", "run_id": "run-2", "access": "read-only", "model": "swe-2-flash-max"},
                 ],
             }),
             encoding="utf-8",
         )
 
+        old = {"run_id": "run-1", "state": "RUNNING", "runDir": str(run_dir), "pid": None}
+
         def fake_status(rids):
             return {
                 "results": [
-                    {"run_id": "run-1", "state": "RUNNING", "runDir": str(run_dir), "pid": None},
+                    old,
                     {"run_id": "run-2", "state": "DONE", "accepted": True, "acceptanceStatus": "PASS"},
                 ]
             }
@@ -125,8 +136,28 @@ class TestW14FleetHardening(unittest.TestCase):
             self.assertIn("replaces=run-1", kw["context"])
             return {"ok": True, "run_id": "run-1-r1", "state": "PENDING"}
 
+        # A stale log alone must never transfer an edit claim.
+        stalled = rebalancer.rebalance_fleet(
+            manifest_path, apply=True, stall_sec=300.0, batch_status_fn=fake_status,
+            delegate_fn=lambda *a, **kw: self.fail("active writer replaced"),
+            runs_dir=tmp, pid_alive_fn=lambda _p: False)
+        self.assertFalse(stalled["respawns"])
+        self.assertEqual(store.load()["claims"], [claimed["claim"]])
+
+        old.update(state="FAILED", terminal=True, started=True, dispatchRunId="dispatch-1")
+        (run_dir / "meta.json").write_text(json.dumps({"runDir": str(run_dir)}), encoding="utf-8")
+        record = dict(scope="devin-dispatch", status="failed", runId="dispatch-1", cwd=str(tmp), pid=42,
+                      ownerRun=dict(runId="dispatch-1", tool="run_verified_command"),
+                      processExit=dict(pid=42, confirmed=True, scope="launched_process"))
+        (run_dir / "runner-output" / "run.json").write_text(json.dumps(record), encoding="utf-8")
+
+        def legacy_handoff(*args, **kwargs):
+            return rebalancer._handoff_claim(*args, **kwargs)
+
         res = rebalancer.rebalance_fleet(
             manifest_path,
+            repo_root=tmp,
+            handoff_claim_fn=legacy_handoff,
             apply=True,
             stall_sec=300.0,
             batch_status_fn=fake_status,
@@ -141,6 +172,8 @@ class TestW14FleetHardening(unittest.TestCase):
 
         updated = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(updated["workers"][0]["run_id"], "run-1-r1")
+        self.assertEqual(updated["workers"][0]["claim"], store.load()["claims"][0])
+        self.assertEqual(updated["workers"][0]["claim"]["runId"], "run-1-r1")
         self.assertTrue(updated["workers"][0]["attemptId"].startswith("att-1-"))
         self.assertEqual(updated["workers"][1]["run_id"], "run-2")
 

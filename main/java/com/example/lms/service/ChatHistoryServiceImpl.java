@@ -16,13 +16,13 @@ import org.springframework.context.annotation.Primary;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import org.slf4j.LoggerFactory;
@@ -39,7 +39,7 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     private static final Logger log = LoggerFactory.getLogger(ChatHistoryServiceImpl.class);
     private static final long MAX_SESSIONS_PER_OWNER = 200L;
     private final Object sessionQuotaReservationLock = new Object();
-    private final Map<String, Integer> pendingSessionCreatesByOwnerHash = new HashMap<>();
+    private final Map<String, Integer> pendingSessionCreatesByOwnerHash = new ConcurrentHashMap<>();
 
     private static void traceSuppressed(String stage, Throwable failure) {
         String safeStage = SafeRedactor.traceLabelOrFallback(stage, "unknown");
@@ -1447,12 +1447,13 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
                 : AttachmentOwnerIdentity.forAnonymous(ownerKey).hash();
         SessionQuotaReservation reservation;
         synchronized (sessionQuotaReservationLock) {
-            long persisted = sessionCount(username, ownerKey);
+            // Read pending first so a commit racing the database count cannot escape both counts.
             int pending = pendingSessionCreatesByOwnerHash.getOrDefault(ownerHash, 0);
+            long persisted = sessionCount(username, ownerKey);
             if (persisted + pending >= MAX_SESSIONS_PER_OWNER) {
                 throw new ChatHistoryService.SessionQuotaExceededException();
             }
-            pendingSessionCreatesByOwnerHash.put(ownerHash, pending + 1);
+            pendingSessionCreatesByOwnerHash.merge(ownerHash, 1, Integer::sum);
             reservation = new SessionQuotaReservation(ownerHash);
         }
 
@@ -1484,14 +1485,8 @@ public class ChatHistoryServiceImpl implements ChatHistoryService {
     }
 
     private void releaseSessionQuotaReservation(String ownerHash) {
-        synchronized (sessionQuotaReservationLock) {
-            int pending = pendingSessionCreatesByOwnerHash.getOrDefault(ownerHash, 0);
-            if (pending <= 1) {
-                pendingSessionCreatesByOwnerHash.remove(ownerHash);
-            } else {
-                pendingSessionCreatesByOwnerHash.put(ownerHash, pending - 1);
-            }
-        }
+        // afterCompletion still holds its JDBC connection. Admission may be waiting for that connection.
+        pendingSessionCreatesByOwnerHash.computeIfPresent(ownerHash, (key, count) -> count <= 1 ? null : count - 1);
     }
 
     private final class SessionQuotaReservation implements AutoCloseable {

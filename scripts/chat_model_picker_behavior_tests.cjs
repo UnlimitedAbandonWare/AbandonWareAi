@@ -842,6 +842,7 @@ function inheritedPreferenceFixture(stored, effective, overrides = {}, fetchPref
 
 function bindStoredModelRestore(ui) {
   Object.assign(ui.context, {
+    restoredSessionHydrationGeneration: ui.context.restoredSessionHydrationGeneration ?? 0,
     document: ui.doc, pendingRestoredModelRoute: null, chatModelCatalogReady: false,
     markControlHydrationReady() {}, syncSendButtonState() {}
   });
@@ -916,8 +917,9 @@ for (const [scenario, initialAvailable, storedModel, prefsFirst, manual] of [
   });
 }
 
-for (const sessionFirst of [false, true]) {
-  test(`restored session reconciles catalog readiness without a user change, session first=${sessionFirst}`, async (t) => {
+for (const order of ["catalog first", "session first", "same model while unready"]) {
+  test(`restored session reconciles catalog readiness once, ${order}`, async (t) => {
+    const sessionFirst = order === "session first";
     const ui = firstSessionHarness(null);
     ui.select.value = "id-2";
     Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
@@ -925,19 +927,122 @@ for (const sessionFirst of [false, true]) {
     bindStoredModelRestore(ui);
     const fetch = t.mock.fn(async () => jsonResponse([row(8)]));
     const picker = createPicker(ui.doc, { fetch, storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    const notified = t.mock.fn();
+    ui.select.addEventListener("awx:session-model-restored", notified);
     const restore = () => ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "id-8", modelSelectionMode: "strict" } });
-    if (sessionFirst) restore();
+    if (sessionFirst) {
+      restore();
+      restore();
+    }
     assert.equal((await picker.refresh(false)).ok, true);
     if (!sessionFirst) {
       assert.equal(ui.context.chatModelCatalogReady, false);
+      if (order === "same model while unready") {
+        ui.select.value = "id-8";
+        ui.mode.value = "strict";
+      }
       restore();
     }
+    restore();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(ui.select.value, "id-8");
     assert.equal(ui.context.chatModelCatalogReady, true);
     assert.equal(ui.context.localControlOverrideActive, false);
     assert.equal(ui.session.getItem("chat.controlSettings"), null);
     assert.equal(fetch.mock.callCount(), 1);
+    restore();
+    assert.equal(notified.mock.callCount(), 1);
+    ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "id-8", modelSelectionMode: "preferred" } });
+    assert.equal(ui.mode.value, "preferred");
+    assert.equal(notified.mock.callCount(), 2);
+  });
+}
+
+for (const change of ["owner", "session", "user"]) {
+  test(`a pending session route yields to a newer ${change}`, async (t) => {
+    const ui = firstSessionHarness({ source: "user", model: "id-2" });
+    ui.select.value = "id-2";
+    Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
+    Object.assign(ui.context, { state: { currentSessionId: 7 }, normalizeSessionIdValue: String, restoredSessionHydrationGeneration: 1 });
+    ui.context.dom.googleSearchRescue = { dataset: { rescueOwnerScopeId: "synthetic-owner-a" } };
+    bindStoredModelRestore(ui);
+    const picker = createPicker(ui.doc, { fetch: async () => jsonResponse([row(2), row(8)]),
+      storage: ui.storage, sessionStorage: ui.session, autostart: false });
+    const notified = t.mock.fn();
+    ui.select.addEventListener("awx:session-model-restored", notified);
+    const restore = () => ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "id-8", modelSelectionMode: "strict" } });
+    restore();
+    assert.equal(ui.context.pendingRestoredModelRoute.model, "id-8");
+    if (change === "owner") ui.context.dom.googleSearchRescue.dataset.rescueOwnerScopeId = "synthetic-owner-b";
+    if (change === "session") {
+      ui.context.state.currentSessionId = 9;
+      ui.context.restoredSessionHydrationGeneration += 1;
+    }
+    if (change === "user") ui.select.dispatchEvent(new Event("change", { bubbles: true }));
+    assert.equal((await picker.refresh(false)).ok, true);
+    if (change === "user") restore();
+    assert.equal(ui.select.value, "id-2");
+    assert.equal(ui.context.pendingRestoredModelRoute, null);
+    assert.equal(notified.mock.callCount(), 0);
+  });
+}
+
+for (const [mode, catalogFirst, placeholder] of [
+  ["strict", true, false], ["strict", false, false], ["strict", false, true],
+  ["preferred", true, false], ["preferred", true, true]
+]) {
+  test(`unavailable ${mode} session model, catalog first=${catalogFirst}, placeholder=${placeholder}`, async (t) => {
+    const ui = firstSessionHarness({ source: "user", model: "id-2" });
+    ui.select.value = "id-2";
+    Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
+    Object.assign(ui.context, { state: { currentSessionId: 7 }, normalizeSessionIdValue: String, restoredSessionHydrationGeneration: 1 });
+    bindStoredModelRestore(ui);
+    const { dom } = ui.context;
+    dom.messageInput = { value: "synthetic draft", disabled: false };
+    dom.sendBtn = { disabled: true };
+    Object.assign(ui.context, { chatAccessState: "ready", historyMutationPending: false, restoredRunResumeInFlight: false,
+      pendingStopBeforeToken: null, pendingAttachments: [], syncChatAccessNotice() {}, currentUnconfirmedFence() {} });
+    const bind = (start, end) => vm.runInContext(chatSource.slice(chatSource.indexOf(`function ${start}(`),
+      chatSource.indexOf(`function ${end}(`)), ui.context);
+    bind("syncSendButtonState", "hasComposerDraftRailToRefresh");
+    bind("chatSettingsBlockSend", "isChatSendInFlight");
+    let rows = [row(2), row(3), row(8, { selectable: false })];
+    const picker = createPicker(ui.doc, { fetch: async () => jsonResponse(rows), storage: ui.storage,
+      sessionStorage: ui.session, autostart: false });
+    const notified = t.mock.fn();
+    ui.select.addEventListener("awx:session-model-restored", notified);
+    if (catalogFirst) {
+      assert.equal((await picker.refresh(false)).ok, true);
+      assert.equal(dom.sendBtn.disabled, false);
+    }
+    if (placeholder) {
+      const option = ui.doc.createElement("option");
+      option.value = "id-8";
+      option.disabled = true;
+      ui.select.appendChild(option);
+    }
+    const restore = () => ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "id-8", modelSelectionMode: mode } });
+    restore();
+    if (catalogFirst) assert.equal(dom.sendBtn.disabled, mode === "strict");
+    else assert.equal((await picker.refresh(false)).ok, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dom.sendBtn.disabled, mode === "strict");
+    assert.equal(ui.select.value, mode === "strict" ? "id-8" : "id-2");
+    assert.equal(notified.mock.callCount(), 0);
+    restore();
+    assert.equal(notified.mock.callCount(), 0);
+
+    if (mode === "strict" && catalogFirst) {
+      choiceButtons(ui.list).find(button => button.getAttribute("data-model-id") === "id-3").dispatchEvent({ type: "click" });
+      assert.equal(ui.select.value, "id-3");
+      assert.equal(dom.sendBtn.disabled, false);
+    } else {
+      rows = [row(2), row(3), row(8)];
+      assert.equal((await picker.refresh(false)).ok, true);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(ui.select.value, "id-8");
+      assert.equal(dom.sendBtn.disabled, false);
+    }
   });
 }
 
@@ -1196,16 +1301,32 @@ test("first-session Sol 6.2 keeps its value and provenance across a preserve-sel
   assert.equal(kept.source, "catalog-default");
 });
 
-test("always-on Naver·Brave surfaces stay wired outside frozen chat.js", () => {
+test("server-managed Naver·Brave preferences need no public switch and leave RAG usable", async () => {
   const chatUi = fs.readFileSync(require.resolve("../main/resources/templates/chat-ui.html"), "utf8");
   const settingsHtml = fs.readFileSync(require.resolve("../main/resources/templates/settings.html"), "utf8");
   const settingsPage = fs.readFileSync(require.resolve("../main/resources/static/js/settings-page.js"), "utf8");
-  assert.match(chatUi, /id="alwaysSearchNaverBraveToggle"[^>]*data-testid="chat-always-naver-brave-toggle"/);
-  assert.match(settingsHtml, /<select data-preference="alwaysSearchNaverBrave"/);
-  assert.match(settingsHtml, /aria-describedby="naver-brave-help local-status"/);
+  assert.doesNotMatch(chatUi, /alwaysSearchNaverBraveToggle|chat-always-naver-brave-toggle/);
+  assert.doesNotMatch(settingsHtml, /data-preference\s*=\s*["']alwaysSearchNaverBrave["']/);
+  assert.match(chatUi, /id="useRagToggle"[^>]*data-testid="chat-rag-toggle"/);
   assert.match(settingsPage, /alwaysSearchNaverBrave\s*:/);
   assert.match(settingsPage, /'alwaysSearchNaverBrave'/);
   assert.ok(!chatSource.includes("alwaysSearchNaverBrave"),
-    "frozen chat.js must not own the toggle; preference wiring lives in the bridge and settings page");
+    "chat.js must leave the shared search preference to the settings bridge");
+  for (const enabled of [true, false]) {
+    const methods = [];
+    const effective = { alwaysSearchNaverBrave: enabled, useRag: !enabled };
+    const ui = inheritedPreferenceFixture({ source: "factory" }, effective, {}, async (_url, opts) => {
+      methods.push(opts.method || "GET");
+      return { ok: true, redirected: false, json: async () => ({
+        revision: 0, hash: null, defaultsVersion: "test", overrides: {}, factoryDefaults: effective,
+        ownerScopeId: verifiedPreferenceOwner, effective, sources: { useRag: "FACTORY", alwaysSearchNaverBrave: "FACTORY" }
+      }) };
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!ui.doc.getElementById("alwaysSearchNaverBraveToggle"));
+    assert.equal(ui.select.dataset.awxSettingsReady, "ready");
+    assert.equal(ui.context.dom.useRag.defaultChecked, !enabled);
+    assert.deepEqual(methods, ["GET"], "inherited preferences never cause a PATCH");
+  }
   assert.ok(!chatUi.includes("groq"), "Groq must never appear on the chat defaults surface");
 });

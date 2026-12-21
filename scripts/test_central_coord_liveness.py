@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import central_exec_coordinator as coord
@@ -221,6 +222,7 @@ class CentralCoordLivenessTests(unittest.TestCase):
                          {"sol62-fb-fc-done": "terminal_run", "sol62-fb-fc-crash": "dead_pid"})
 
     def test_reconcile_verify_allows_exited_unscoped_ticket_only_when_dead(self):
+        boot = self.now - timedelta(minutes=10)
         with self.store.mutex():
             doc = self.store.load()
             doc["claims"] = []
@@ -228,7 +230,7 @@ class CentralCoordLivenessTests(unittest.TestCase):
                 {"id": "vq-dead", "worker": "w-dead", "pid": 999999, "state": "pending",
                  "paths": [], "enqueuedAt": "2026-12-07T03:03:14+00:00"},
                 {"id": "vq-live", "worker": "w-live", "pid": os.getpid(), "state": "pending",
-                 "paths": [], "enqueuedAt": "2026-12-13T00:00:00+00:00"},
+                 "paths": [], "enqueuedAt": self.now.isoformat()},
             ]
             self.store.save(doc)
         res = self.cli("reconcile-verify", "--role", "coordinator", "--ticket", "vq-dead")
@@ -247,7 +249,8 @@ class CentralCoordLivenessTests(unittest.TestCase):
         res_s = self.cli("reconcile-verify", "--role", "coordinator", "--ticket", "vq-scoped")
         self.assertEqual(res_s["status"], "reconciled")
         self.assertEqual(res_s["supersededBy"], "live-source-postimage-diverged")
-        with patch.object(coord, "pid_state", return_value=("alive", 1)):
+        with patch.object(coord, "pid_state", return_value=("alive", 1)), \
+                patch.object(coord, "windows_last_boot_time", return_value=boot):
             out, rc = coord.cmd_reconcile_verify(
                 self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-live", "replacement": None})()
             )
@@ -265,6 +268,25 @@ class CentralCoordLivenessTests(unittest.TestCase):
             self.store, type("A", (), {"role": "coordinator", "worker": None, "ticket": "vq-scoped-noimg", "replacement": None})()
         )
         self.assertEqual((rc_noimg, out_noimg["reason"]), (3, "advisory-or-unscoped-ticket"))
+
+    def test_reconcile_verify_allows_pre_boot_ticket_with_reused_live_pid(self):
+        boot = self.now - timedelta(minutes=10)
+        with self.store.mutex():
+            doc = self.store.load()
+            doc["verifyQueue"] = [{
+                "id": "vq-preboot", "worker": "previous-worker", "pid": os.getpid(),
+                "state": "pending", "paths": [],
+                "enqueuedAt": (boot - timedelta(seconds=10)).isoformat(),
+            }]
+            self.store.save(doc)
+
+        args = SimpleNamespace(role="coordinator", worker=None, ticket="vq-preboot", replacement=None)
+        with patch.object(coord, "pid_state", return_value=("alive", 1)), \
+                patch.object(coord, "windows_last_boot_time", return_value=boot):
+            result, code = coord.cmd_reconcile_verify(self.store, args)
+        self.assertEqual((code, result["status"]), (0, "reconciled"))
+        self.assertEqual(result["supersededBy"], "worker-exited-unscoped-stale")
+        self.assertEqual(self.store.load()["verifyQueue"][0]["state"], "superseded")
 
     def test_equal_rev_replica_and_sol62_short_prefix_and_unconfirmed_without_pid(self):
         self.seed(

@@ -607,6 +607,9 @@ test("switching conversations sends only the selected conversation's execution s
     assert.equal(sandbox.snapshotChatSubmission("test message").executionMode, expected);
     assert.equal(useRag.checked, rag);
   }
+  delete sessions[42].settings.executionMode;
+  assert.equal(await sandbox.selectSessionCandidate(42), true);
+  assert.equal(sandbox.snapshotChatSubmission("same conversation").executionMode, "SELF_ASK");
 });
 
 test("an acknowledged fresh execution preference no longer masks a later personal reset", async () => {

@@ -1,5 +1,6 @@
 package com.example.lms.api;
 
+import com.example.lms.service.chat.ChatStreamEmitter;
 import com.example.lms.assist.JevDecisionAdvisor;
 import com.example.lms.domain.ChatSession;
 import com.example.lms.domain.enums.ExecutionMode;
@@ -562,6 +563,53 @@ class ChatApiControllerDynamicRoutingTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void syncDistinguishesSessionCreationFromRecoveryFailure(boolean recovery) {
+        try (var fixture = new RoutingFixture()) {
+            when(fixture.history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.empty());
+            var dto = ChatRequestDto.builder().message("synthetic input")
+                    .sessionId(recovery ? 55L : null).useWebSearch(false).useRag(false).build();
+            var request = new MockHttpServletRequest("POST", "/api/chat/sync");
+
+            var error = assertThrows(IllegalStateException.class,
+                    () -> fixture.controller.chatSync(dto, null, request));
+
+            assertEquals(recovery ? "session recovery failed" : "session creation failed", error.getMessage());
+            verify(fixture.history, times(1)).startNewSession(any(), any(), any(), any(), any());
+            verifyNoInteractions(fixture.chat, fixture.search);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void streamDebugMilestonesKeepTheirTypesAndOrder(boolean debug) {
+        try (var fixture = new RoutingFixture()) {
+            var dto = ChatRequestDto.builder().sessionId(42L).message("Find the official atlas telescope specifications")
+                    .executionMode(ExecutionMode.AUTO).searchMode(SearchMode.FORCE_LIGHT)
+                    .useWebSearch(true).useRag(false).webTopK(3).build();
+            var request = new MockHttpServletRequest("POST", "/api/chat/stream");
+            var events = fixture.controller.chatStream(dto, false, debug, null, request)
+                    .collectList().block(java.time.Duration.ofSeconds(15));
+            assertNotNull(events);
+            assertTrue(events.stream().anyMatch(event -> "final".equals(event.event())));
+            assertTrue(events.stream().noneMatch(event -> "error".equals(event.event())));
+            verify(fixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+
+            var milestones = events.stream().map(event -> event.data())
+                    .filter(java.util.Objects::nonNull)
+                    .filter(event -> event.data() != null && (event.data().equals("debug stream update")
+                            || event.data().equals("웹 검색을 시작합니다")
+                            || event.data().equals("답변 요청에 사용할 설정을 정리합니다")
+                            || event.data().equals("답변 요청을 준비했습니다")))
+                    .map(event -> event.type() + " " + event.data())
+                    .toList();
+            assertEquals(debug ? List.of("status 웹 검색을 시작합니다",
+                    "status 답변 요청에 사용할 설정을 정리합니다", "thought 답변 요청에 사용할 설정을 정리합니다",
+                    "status 답변 요청을 준비했습니다", "thought 답변 요청을 준비했습니다") : List.of(), milestones);
+        }
+    }
+
     private static final class RoutingFixture implements AutoCloseable {
         private static final String OWNER = "00000000-0000-0000-0000-000000000004";
         private static List<String> snippetsFor(String query) {
@@ -570,6 +618,7 @@ class ChatApiControllerDynamicRoutingTest {
                     : query.substring(scopeStart + "site:".length()).split("\\s+", 2)[0];
             return List.of("Atlas telescope specifications\nURL: https://" + domain + "/atlas");
         }
+        private final ChatHistoryService history = mock(ChatHistoryService.class);
         private final ChatService chat = mock(ChatService.class);
         private final WebSearchProvider search = mock(WebSearchProvider.class);
         private final JevDecisionAdvisor auxiliary = mock(JevDecisionAdvisor.class);
@@ -577,13 +626,12 @@ class ChatApiControllerDynamicRoutingTest {
         private final ChatApiController controller;
 
         private RoutingFixture() {
-            var history = mock(ChatHistoryService.class);
             var settings = mock(SettingsService.class);
             var owners = mock(ClientOwnerKeyResolver.class);
             ReflectionTestUtils.setField(registry, "replayCapacity", 32);
             ReflectionTestUtils.setField(registry, "ttlSeconds", 60);
             controller = new ChatApiController(history, chat, null, settings, null, search,
-                    null, null, null, null, null, null, null, null, null, null,
+                    null, null, null, null, null, null, null, null, null, new ChatStreamEmitter(),
                     new ObjectMapper(), null, registry, owners);
             ReflectionTestUtils.setField(controller, "publicRequestBudgetGuard", mock(PublicRequestBudgetGuard.class));
             ReflectionTestUtils.setField(controller, "jevDecisionAdvisor", auxiliary);
@@ -595,6 +643,7 @@ class ChatApiControllerDynamicRoutingTest {
             session.setId(42L);
             when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
             when(history.getSessionForRequest(42L)).thenReturn(session);
+            when(history.getSessionWithMessages(42L)).thenReturn(session);
             when(history.appendMessageReturningId(eq(42L), eq("assistant"), anyString())).thenReturn(43L);
             when(chat.continueChat(any(ChatRequestDto.class), any()))
                     .thenReturn(ChatResult.of("fixture answer", "fixture-model", false));

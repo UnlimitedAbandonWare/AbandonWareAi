@@ -485,7 +485,6 @@
             </details>
         </div>
     </dialog>
-        <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
         <div id="chatTurnStatus" class="sr-only" role="status" aria-atomic="true"></div>
         <div class="chat-transcript-region" data-workspace-transcript>
             <div id="chatEmptyState" class="chat-empty-state">
@@ -562,13 +561,14 @@
         </div>
         <div class="composer-dock">
             <button id="chatJumpLatest" type="button" hidden>최신 답변 보기 <span aria-hidden="true">↓</span></button>
+            <div id="chatAccessNotice" class="chat-access-notice" role="status" hidden></div>
             <form id="chatForm" class="composer" method="post" action="/api/chat" data-testid="chat-composer">
                 <input id="attachInput" type="file" multiple hidden data-testid="chat-attach-input" aria-label="첨부할 파일 선택">
                 <div class="composer-input">
                     <ul id="attachList" class="attach-chips" hidden aria-label="첨부된 파일 목록" aria-live="polite"></ul>
                     <label id="attachmentGraphConsentLabel" hidden><input id="attachmentGraphConsent" type="checkbox"> 이번 첨부를 이 대화의 검색 기억에 저장</label>
                     <label id="contextPreparationLabel" hidden><input id="contextPreparationRequested" type="checkbox"> 이번 첨부 비교를 위해 근거 정리 요청</label>
-                    <textarea id="messageInput" name="message" rows="1" autocomplete="off" enterkeyhint="send" placeholder="질문을 입력하세요…" aria-label="질문 입력" data-testid="chat-message-input"></textarea>
+                    <textarea id="messageInput" name="message" rows="1" autocomplete="off" enterkeyhint="send" placeholder="질문을 입력하세요…" aria-label="질문 입력" aria-describedby="chatAccessNotice" data-testid="chat-message-input"></textarea>
                 </div>
                 <div class="composer-toolbar">
                 <button id="attachBtn" class="icon" type="button" title="파일 첨부" data-testid="chat-attach-button" aria-label="파일 첨부"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 13 6-6a2 2 0 0 1 3 3l-8 8a4 4 0 1 1-6-6l9-9"/></svg><span class="composer-control-label">첨부</span></button>

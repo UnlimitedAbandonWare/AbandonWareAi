@@ -2,11 +2,15 @@
 (function (root, factory) {
   'use strict';
   if (typeof module === 'object' && module.exports) module.exports = { create: factory };
-  else root.ChatEvidenceGraph = factory({ document: root.document });
+  else root.ChatEvidenceGraph = factory({
+    document: root.document, marked: root.marked, lexAnswer: root.ChatAnswerRenderer?.lex,
+    fallbackCitations: (source, evidence) => root.citedEvidenceMarkersFromText?.(source, evidence, false)
+  });
 })(typeof window === 'object' ? window : globalThis, function create(options) {
   'use strict';
   options = options || {};
   const document = options.document;
+  const lexAnswer = options.lexAnswer || options.marked?.lexer;
   const answers = new WeakMap();
   const linkedPopoverHandlers = new WeakMap();
   const VERSION = 1, PAGE_SIZE = 16, GRAPH_LIMIT = 11;
@@ -55,13 +59,31 @@
   const nonCitationContent = 'code,pre,button,.katex,.answer-math-inline,.answer-math-display,'
     + '[data-tts-ignore],[data-chat-citation-literal]';
   const sourceAppendixMarkdown = /\r?\n\r?\n---\r?\n### Sources\r?\n(?:- [^\r\n]+(?:\r?\n|$))+\s*$/;
-  function sourceAppendixList(body) {
+  const sourceAppendixHeading = /^ {0,3}### (sources|evidence|references|citations)[ \t]*\r?$/im;
+  const needsCitationLexer = value => /[$`~<\\]|!\[|\]\s*[:([]|^(?: {4}| {0,3}\t)/m.test(value)
+    || sourceAppendixHeading.test(value);
+  function sourceAppendixBlocks(body, answerText) {
     const blocks = Array.from(body?.children || []).filter(block =>
       !block.matches('[data-selection-entropy-card], [data-live-region="excluded"], [data-answer-copy]'));
-    const [separator, heading, list] = blocks.slice(-3);
-    return separator?.tagName === 'HR' && heading?.tagName === 'H3'
-      && heading.textContent.trim() === 'Sources' && list?.tagName === 'UL' ? list : null;
+    if (typeof answerText === 'string' && answerText && answerText.length <= 200000 && lexAnswer) {
+      if (!sourceAppendixHeading.test(answerText)) return [];
+      try {
+        const headings = lexAnswer(answerText, { gfm: true })
+          .filter(token => token.type === 'heading' && token.depth === 3);
+        const index = headings.findIndex(token => sourceAppendixHeading.test(token.raw));
+        if (index < 0) return [];
+        const rendered = blocks.filter(block => block.tagName === 'H3');
+        if (headings.length !== rendered.length) return [];
+        const label = sourceAppendixHeading.exec(headings[index].raw)[1];
+        return rendered[index].textContent.trim().toLowerCase() === label.toLowerCase()
+          ? blocks.slice(blocks.indexOf(rendered[index])) : [];
+      } catch { return []; }
+    }
+    const separator = blocks.at(-3), heading = blocks.at(-2), list = blocks.at(-1);
+    return separator?.tagName === 'HR' && heading?.tagName === 'H3' && list?.tagName === 'UL'
+      && /^(?:sources|evidence|references|citations)$/i.test(heading.textContent.trim()) ? [heading, list] : [];
   }
+  const insideAppendix = (appendix, node) => appendix.some(block => block.contains(node));
 
   function linkedMarker(anchor) {
     if (anchor.childElementCount > 0 || anchor.closest(nonCitationContent)) return '';
@@ -81,7 +103,7 @@
     const walker = document.createTreeWalker(body, 4);
     while (walker.nextNode() && nodes.length < 300) {
       const node = walker.currentNode;
-      if (!appendix?.contains(node) && node.nodeValue.includes('[') &&
+      if (!insideAppendix(appendix, node) && node.nodeValue.includes('[') &&
           !node.parentElement.closest('a,' + nonCitationContent)) nodes.push(node);
     }
     return nodes;
@@ -172,19 +194,23 @@
     return '출처 미상';
   }
 
-  function project(evidence, answerText, answer) {
+  function publicAttachmentLocator(value) {
+    if (typeof value !== 'string' || value.length > 2048) return '';
+    const locator = value.trim();
+    // Archive member paths and JSON pointers are transport metadata, never reader labels.
+    return locator.match(/^page [1-9]\d{0,8}$/)?.[0]
+      || locator.match(/(?:^|#)(L\d+-\d+:\d+-\d+|P\d+|chunk:\d+)(?: json:.*)?$/)?.[1] || '';
+  }
+
+  function project(evidence, answerText, answer, appendix) {
     const body = citationBody(answer);
-    const appendix = sourceAppendixList(body);
     const nodes = citationNodes(body, appendix);
     const plain = String(answerText || body?.textContent || '').replace(sourceAppendixMarkdown, '');
-    // The renderer can leave a text-only body if Markdown is unavailable.
-    // Its literal links, code and appendix are not rendered citation anchors.
-    const ambiguousPlain = (!nodes || !body?.childElementCount) &&
-      /[`~<\\]|\]\s*[:([]|^(?: {4}| {0,3}\t)|^\s*#{1,6}\s+sources\s*$/im.test(plain);
+    const ambiguousPlain = (!nodes || !body?.childElementCount) && needsCitationLexer(plain);
     const textParts = ambiguousPlain ? [] : nodes ? nodes.map(node => ({ marked: node.nodeValue, node }))
       : plain.split(/\r?\n/)
         .map(line => ({ marked: line, node: null }));
-    const markers = new Set();
+    const markers = new Set(ambiguousPlain ? options.fallbackCitations?.(plain, evidence) : undefined);
     const citationLocations = new Map();
     for (const { marked, node } of textParts) {
       for (const match of marked.matchAll(/\[([A-Z]?\d{1,6})\]/g)) {
@@ -196,7 +222,7 @@
     }
     const linkedCitations = new Map();
     for (const anchor of body?.querySelectorAll('a[href]') || []) {
-      if (appendix?.contains(anchor)) continue;
+      if (insideAppendix(appendix, anchor)) continue;
       const marker = linkedMarker(anchor);
       const url = marker && safeUrl(anchor.getAttribute('href'));
       if (url) {
@@ -228,7 +254,7 @@
       const type = sourceTypeInfo(item, url, host, filename);
       const rank = Number.isSafeInteger(item.rank) && item.rank > 0 ? item.rank : null;
       return [{ title, rawTitle, classification: sourceClassification(item), url, host, marker, ambiguous,
-        locator: text(item.attachment?.locator, 160) || lines || 'UNKNOWN',
+        locator: (type.key === 'attachment' && publicAttachmentLocator(item.attachment?.locator)) || lines || 'UNKNOWN',
         revision: Number.isSafeInteger(item.attachment?.revision) && item.attachment.revision > 0
           ? String(item.attachment.revision) : 'UNKNOWN', cited: false, use: 'UNKNOWN',
         verifiedSupport: null, citationLocations: Object.freeze([]), excerpt: '제공되지 않음',
@@ -334,11 +360,11 @@
     controls.setAttribute('aria-label', '출처 목록 페이지');
     let page = 0;
     const pageLabel = element('span');
-    const previous = button('이전 출처', 'previous-page', () => { if (page > 0) { page--; update(); } });
-    const next = button('다음 출처', 'next-page', () => { if ((page + 1) * PAGE_SIZE < sources.length) { page++; update(); } });
+    const previous = button('이전 출처', 'previous-page', () => { if (page > 0) { page--; update(true); } });
+    const next = button('다음 출처', 'next-page', () => { if ((page + 1) * PAGE_SIZE < sources.length) { page++; update(true); } });
     controls.append(previous, pageLabel, next); parent.append(list, controls);
     controls.hidden = sources.length <= PAGE_SIZE;
-    function update() {
+    function update(focusFirst = false) {
       try {
         list.replaceChildren();
         sources.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE).forEach(source => {
@@ -355,6 +381,7 @@
         previous.disabled = page === 0;
         next.disabled = (page + 1) * PAGE_SIZE >= sources.length;
         pageLabel.textContent = (page + 1) + ' / ' + Math.ceil(sources.length / PAGE_SIZE);
+        if (focusFirst) list.querySelector('[data-role="list-source"]')?.focus();
       } catch { /* A list failure must not escape into the answer/stream renderer. */ }
     }
     update();
@@ -376,10 +403,12 @@
     }
     if (!source.cited) inspector.append(element('p', '본문 인용 위치 미확인'));
     inspector.append(element('p', '원문 발췌 미제공', 'citation-excerpt-note'));
-    const attachmentLocation = source.sourceType === 'attachment'
-      ? source.locator.match(/(?:^|#)(L\d+-\d+:\d+-\d+|P\d+|chunk:\d+)(?: json:.*)?$/)?.[1] : '';
-    const location = attachmentLocation || (/^줄 \d+(?:–\d+)?$/.test(source.locator) ? source.locator : '');
-    if (location) inspector.appendChild(element('p', location, 'citation-source-location'));
+    if (source.locator !== 'UNKNOWN') {
+      inspector.appendChild(element('p', source.locator, 'citation-source-location'));
+    }
+    if (source.sourceType === 'attachment' && source.revision !== 'UNKNOWN') {
+      inspector.appendChild(element('p', '판본 ' + source.revision, 'citation-source-revision'));
+    }
     if (includeOriginal && source.url) inspector.appendChild(sourceOriginal(source));
     if (source.classification) {
       const facts = element('details', '', 'source-technical');
@@ -563,7 +592,10 @@
   }
 
   function presentSourceAppendix(appendix, sources) {
-    const rows = Array.from(appendix?.children || []);
+    if (appendix.length !== 2 || appendix[1].tagName !== 'UL') return;
+    const [heading, list] = appendix;
+    if (heading?.textContent.trim() !== 'Sources' || heading.previousElementSibling?.tagName !== 'HR') return;
+    const rows = Array.from(list.children);
     const metadataSuffix = /^(?: \(file: [^()\r\n]+\)| \(line \d+(?:-\d+)?\))?(?: \(confidence (?:-?\d+\.\d{3}|unavailable)\))?$/;
     if (!rows.length || !rows.every(row => {
       const match = /^\[([A-Z]?\d{1,6})\]\s+(.+)$/.exec(text(row.textContent, 2000));
@@ -574,25 +606,25 @@
       if (source.url) labels.push(source.url, ...labels.map(label => label + ' - ' + source.url));
       return labels.some(label => match[2].startsWith(label) && metadataSuffix.test(match[2].slice(label.length)));
     })) return;
-    const heading = appendix.previousElementSibling;
-    for (const block of [heading.previousElementSibling, heading, appendix]) {
+    for (const block of [heading.previousElementSibling, heading, list]) {
       if (block.hidden) continue;
       block.dataset.graphSourceAppendix = '';
       block.hidden = true;
     }
   }
 
-  function renderCitationChips(answer, record) {
+  function renderCitationChips(answer, record, appendix = []) {
     const body = citationBody(answer);
     if (!body || !document?.createTreeWalker) return;
     restoreCitationPresentation(body);
     if (!record.select) return;
-    const appendix = sourceAppendixList(body);
+    // The lexer can establish body use in raw Markdown without identifying safe DOM ranges.
+    if (!body.childElementCount && needsCitationLexer(body.textContent)) return;
     presentSourceAppendix(appendix, record.view.sources);
     const sources = new Map(record.view.sources.filter(source => source.cited).map(source => [source.marker, source]));
     const links = [];
     for (const anchor of body.querySelectorAll('a[href]')) {
-      if (appendix?.contains(anchor)) continue;
+      if (insideAppendix(appendix, anchor)) continue;
       const source = sources.get(linkedMarker(anchor));
       if (!source?.url || source.url !== safeUrl(anchor.getAttribute('href'))) continue;
       const location = text(citationLocation(anchor, 0, anchor.textContent.length), 280);
@@ -640,7 +672,7 @@
       }
     }
   }
-  function render(answer, record) {
+  function render(answer, record, appendix) {
     record.select = null;
     record.revealCitation = null;
     renderCitationChips(answer, record);
@@ -707,7 +739,7 @@
               node.setAttribute('aria-pressed', String(selected));
               if (selected && origin) {
                 node.focus();
-                if (role === 'source-node') updateRovingTab(citedGraphNodes(), node);
+                if (role === 'source-node' && source.cited) updateRovingTab(citedGraphNodes(), node);
                 focusRestored = true;
               }
             });
@@ -810,7 +842,7 @@
           event.preventDefault(); try { expand(false); toggle.focus(); } catch { /* No stream impact. */ }
         }
       });
-      draw(); insert(answer, panel); renderCitationChips(answer, record); return true;
+      draw(); insert(answer, panel); renderCitationChips(answer, record, appendix); return true;
     } catch {
       // Preserve the same allowlisted sources if the visual layout cannot render.
       try {
@@ -867,11 +899,12 @@
     record.traceTurnId = trace;
     const hasEvidenceReceipt = Array.isArray(packet.evidence);
     record.evidenceCount = hasEvidenceReceipt ? packet.evidence.length : 0;
+    const appendix = hasEvidenceReceipt ? sourceAppendixBlocks(citationBody(answer), packet.answerText) : [];
     record.view = hasEvidenceReceipt
       ? Object.freeze({ status: 'ready', graphKind: 'source-only', projectionVersion: VERSION,
-          sources: project(packet.evidence, packet.answerText, answer) })
+          sources: project(packet.evidence, packet.answerText, answer, appendix) })
       : unavailable('evidence');
-    return render(answer, record);
+    return render(answer, record, appendix);
   }
   function restore(answer, packet = {}) {
     if (!answer || typeof answer !== 'object') return null;
@@ -882,11 +915,12 @@
       && answer.dataset?.sessionId === String(packet.sessionId)
       && answer.dataset?.turnId === String(packet.turnId) && Array.isArray(packet.evidence);
     if (existing && (!bound || existing.identity.sessionId !== packet.sessionId)) return existing.view;
+    const appendix = bound ? sourceAppendixBlocks(citationBody(answer), packet.answerText) : [];
     const record = { identity: null, isCurrent: null, panel: null,
       evidenceCount: bound ? packet.evidence.length : 0, view: bound
       ? Object.freeze({ status: 'ready', graphKind: 'source-only', projectionVersion: VERSION,
-          sources: project(packet.evidence, packet.answerText, answer) }) : unavailable('identity') };
-    answers.set(answer, record); render(answer, record); return view(answer);
+          sources: project(packet.evidence, packet.answerText, answer, appendix) }) : unavailable('identity') };
+    answers.set(answer, record); render(answer, record, appendix); return view(answer);
   }
   function view(answer) { return answer && typeof answer === 'object' ? answers.get(answer)?.view || null : null; }
   function revealCitation(answer, marker) {

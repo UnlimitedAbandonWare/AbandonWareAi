@@ -646,12 +646,7 @@ public class RagEvidenceAttributionService {
             return answer;
         }
 
-        Set<String> usedMarkers = new LinkedHashSet<>();
-        String proseOnly = INLINE_LITERAL_SPAN.matcher(prose).replaceAll(" ");
-        Matcher matcher = MARKER_PATTERN.matcher(proseOnly);
-        while (matcher.find()) {
-            usedMarkers.add(matcher.group(1) + matcher.group(2));
-        }
+        Set<String> usedMarkers = collectProseCitationMarkers(prose);
 
         boolean explicitMarkers = !usedMarkers.isEmpty();
         if (!explicitMarkers) {
@@ -754,6 +749,22 @@ public class RagEvidenceAttributionService {
                     !prioritizedOriginals.contains(candidate.metadata().marker())));
         }
         return bound.limit(24).map(candidate -> new RelationPassage(candidate.metadata(), candidate.text())).toList();
+    }
+
+    public static Set<String> bodyCitationMarkers(String answer) {
+        if (answer == null || answer.isBlank()) return Set.of();
+        StringBuilder prose = new StringBuilder(answer.length());
+        scanAppendix(answer, prose, null);
+        return collectProseCitationMarkers(prose);
+    }
+
+    private static Set<String> collectProseCitationMarkers(CharSequence prose) {
+        Set<String> markers = new LinkedHashSet<>();
+        Matcher matcher = MARKER_PATTERN.matcher(INLINE_LITERAL_SPAN.matcher(prose).replaceAll(" "));
+        while (matcher.find()) {
+            markers.add(matcher.group(1) + matcher.group(2));
+        }
+        return markers;
     }
 
     public static boolean hasFinalEvidenceAppendixHeading(String answer) {

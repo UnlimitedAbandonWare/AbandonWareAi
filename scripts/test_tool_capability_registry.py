@@ -12,6 +12,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 try:
     from scripts import tool_capability_registry as tcr
@@ -532,6 +533,61 @@ class OllamaLocalProbeTest(unittest.TestCase):
 class CacheAndRoutingTest(unittest.TestCase):
     def setUp(self):
         tcr.clear_cache()
+
+    def test_cache_distinguishes_workspaces_and_refreshes_only_selected_candidates(self):
+        calls = []
+        a = make_deps(binaries=("rg", "git"), root="C:/workspace-a")
+        b = make_deps(root="C:/workspace-b")
+
+        def run(argv, **kwargs):
+            calls.append(Path(argv[0]).stem)
+            return _fake_runner()(argv, **kwargs)
+
+        a["runner"] = b["runner"] = run
+        first = tcr.resolve("rg", deps=a)
+        self.assertEqual(first[0]["probe_status"], "available")
+        self.assertEqual(tcr.resolve("rg", deps=b)[0]["probe_status"], "not_configured")
+        tcr.resolve("git", refresh=True, deps=a)
+        self.assertEqual(tcr.resolve("rg", deps=a), first)
+        self.assertEqual(calls, ["rg", "git"])
+        tcr.probe_all(live=False, refresh=True, deps=a)
+        self.assertEqual(tcr.resolve("rg", deps=a), first)
+        self.assertEqual(calls, ["rg", "git"])
+        a["session_generation"] = 1
+        tcr.resolve("rg", deps=a)
+        a["session_generation"] = 0
+        self.assertEqual(tcr.resolve("rg", deps=a), first)
+        self.assertEqual(calls, ["rg", "git", "rg"])
+        specs = [spec for spec in tcr._SPECS if spec["id"] in ("git", "rg")]
+        with patch.object(tcr, "_SPECS", specs):
+            tcr.probe_all(live=True, refresh=True, deps=a)
+        self.assertEqual(calls, ["rg", "git", "rg", "git", "rg"])
+
+    def test_cache_tracks_config_and_executable_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / ".codex" / "config.toml"
+            config.parent.mkdir()
+            config.write_text("[mcp_servers.exa]\nenabled=true\n", encoding="utf-8")
+            deps = make_deps(binaries=("rg",), home=home)
+            self.assertTrue(tcr.resolve("exa_mcp", deps=deps)[0]["configured"])
+            self.assertEqual(tcr.resolve("rg", deps=deps)[0]["probe_status"], "available")
+            config.write_text("[mcp_servers.other]\nenabled=false\n", encoding="utf-8")
+            deps["which"] = lambda binary: None
+            self.assertFalse(tcr.resolve("exa_mcp", deps=deps)[0]["configured"])
+            self.assertEqual(tcr.resolve("rg", deps=deps)[0]["probe_status"], "not_configured")
+
+    def test_refresh_retains_cooldown_until_expiry(self):
+        calls = []
+        deps = make_deps(binaries=("ollama",))
+        deps["fetch"] = lambda url, timeout: (calls.append(url) or 429, None)
+        first = tcr.resolve("ollama", ttl_seconds=1, deps=deps)
+        self.assertEqual(first[0]["probe_status"], "rate_limited")
+        self.assertEqual(tcr.resolve("ollama", refresh=True, ttl_seconds=1, deps=deps), first)
+        self.assertEqual(len(calls), 1)
+        deps["_now"][0] += 121
+        tcr.resolve("ollama", refresh=True, ttl_seconds=1, deps=deps)
+        self.assertEqual(len(calls), 2)
 
     def test_ttl_cache_hit_and_expiry(self):
         now = [5000.0]

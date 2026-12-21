@@ -1937,22 +1937,35 @@ def _handoff_claim(
         store,
         argparse.Namespace(worker=owner, path=allowed_paths, pid=None, ttl_sec=2700, run_id=run_id),
     )
-    if rc != 0 or not isinstance(payload, dict) or not payload.get("claim"):
+    if rc != 0 or not isinstance(payload, dict) or payload.get("status") != "claimed":
         return None
-    claim = payload["claim"]
+    claim = payload.get("claim")
+    if (not isinstance(claim, dict) or claim.get("worker") != owner
+            or (claim.get("runId") or claim.get("run_id")) != run_id
+            or type(claim.get("generation")) is not int or not claim.get("acquiredAt")):
+        return None
     allowed_canon = {coord.canon(p) for p in allowed_paths}
-    stale = [p for p in claim.get("paths") or [] if p not in allowed_canon]
-    if stale:
-        rel_ns = argparse.Namespace(
-            worker=owner,
-            path=stale,
-            pid=None,
-            run_id=claim.get("runId"),
-            claim_gen=claim.get("generation"),
-        )
-        coord.cmd_release_edit(store, rel_ns)
-        claim["paths"] = sorted(set(claim.get("paths") or []) - set(stale))
-    return claim
+    claimed_paths, preimages = set(claim.get("paths") or []), claim.get("preimages")
+    if not allowed_canon <= claimed_paths or not isinstance(preimages, dict) or set(preimages) != claimed_paths:
+        return None
+    stale = sorted(claimed_paths - allowed_canon)
+    if not stale:
+        return claim
+    rel_ns = argparse.Namespace(worker=owner, path=stale, pid=None, run_id=run_id,
+                                claim_gen=claim["generation"], claim_acquired_at=claim["acquiredAt"],
+                                task_id=claim.get("taskId"))
+    wanted = sorted(allowed_canon)
+    expected = {**claim, "paths": wanted, "preimages": {path: preimages[path] for path in wanted}}
+    try:
+        receipt, rc = coord.cmd_release_edit(store, rel_ns)
+        if (rc != 0 or not isinstance(receipt, dict) or receipt.get("status") != "released"
+                or receipt.get("worker") != owner or receipt.get("released") != stale or receipt.get("remaining") != wanted):
+            return None
+        with store.mutex(read_only=True):
+            current = [c for c in store.load()["claims"] if c.get("worker") == owner]
+    except (OSError, ValueError, coord.CoordError):
+        return None
+    return current[0] if current == [expected] else None
 
 
 def _bind_claim_with_run(
@@ -2060,6 +2073,8 @@ def _apply_respawn_to_worker(
     w["accepted"] = False
     w["terminal"] = False
     w["released"] = False
+    w.pop("releaseReceipt", None)
+    w.pop("boundRunId", None)
     w["acceptanceStatus"] = "NONE"
     w["replaceCount"] = attempt_num
     if claim_obj:
@@ -2067,28 +2082,24 @@ def _apply_respawn_to_worker(
         w["claimStatus"] = "claimed"
         if claim_obj.get("generation") is not None:
             w["claimGen"] = claim_obj.get("generation")
+        if claim_obj.get("runId") == new_rid:
+            w["boundRunId"] = new_rid
 
 
 def _release_terminal_write_lease(w: dict[str, Any], spec: dict[str, Any], store_dir: Path) -> bool:
     """Release the terminal writer lease before any isolated-worktree successor claim."""
-    if w.get("released") is True:
-        return True
-    claim = w.get("claim") if isinstance(w.get("claim"), dict) else {}
-    worker = str(claim.get("worker") or spec.get("worker") or w.get("worker") or "")
-    if not worker:
-        return False
-    args = argparse.Namespace(
-        worker=worker,
-        path=None,
-        pid=None,
-        run_id=str(w.get("run_id") or "") or None,
-        claim_gen=claim.get("generation") if claim.get("generation") is not None else w.get("claimGen"),
-    )
-    try:
-        payload, rc = coord.cmd_release_edit(coord.Store(store_dir), args)
-    except (OSError, ValueError, coord.CoordError):
-        return False
-    return rc == 0 and isinstance(payload, dict) and payload.get("status") == "released"
+    from sol62_fallback_executor import _release_prior_claim
+
+    allowed = w.get("allowed_paths") or spec.get("allowed_paths") or []
+    return bool(w.get("run_id") and _release_prior_claim(w, coord.Store(store_dir), allowed))
+
+
+def _replacement_registration(claim: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    if not claim.get("registrationAttemptId"):
+        return {}
+    return {"registrationAttemptId": claim["registrationAttemptId"], "registrationTaskId": claim["taskId"],
+            "registrationBinding": {"scopePreimages": claim["preimages"],
+                                    "contextSha256": hashlib.sha256(spec["context"].strip().encode()).hexdigest()}}
 
 
 def _respawn_entry(
@@ -2114,6 +2125,9 @@ def _respawn_entry(
         "contextLen": len(spec["context"]),
         "dryRun": not apply,
     }
+    if w.get("bindHold"):
+        entry.update(ok=False, reason="reconcile_devin_registration_before_respawn")
+        return (entry, None)
     if int(w.get("replaceCount", 0) or 0) >= max(1, int(max_replacements or 1)):
         entry["ok"] = False
         entry["reason"] = "max_worker_replacements_reached"
@@ -2183,12 +2197,24 @@ def _respawn_entry(
             entry.update(ok=False, reason="overflow_acceptance_persist_failed")
             return (entry, None)
     entry["contextLen"] = len(spec["context"])
-    if has_write_lease and not _release_terminal_write_lease(w, spec, store_dir):
+    if has_write_lease and (
+        not orig_rid or (s_row or {}).get("run_id") != orig_rid or w.get("bindHold")
+        or not _release_terminal_write_lease(w, spec, store_dir)
+    ):
         entry.update(ok=False, reason="write_lease_release_failed")
         return (entry, None)
     claim_worker = str((w.get("claim") or {}).get("worker") or spec["worker"])
-    claim_obj = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker, store_dir, spec["allowed_paths"], None)
-    if spec["allowed_paths"] and not claim_obj and spec["access"] == "edit":
+    if not has_write_lease:
+        claim_obj = None
+    elif handoff_claim_fn is _handoff_claim:
+        claim_result, rc = coord.cmd_claim_edit(coord.Store(store_dir), argparse.Namespace(
+            worker=claim_worker, task_id=claim_worker, path=spec["allowed_paths"], pid=None, ttl_sec=2700,
+            registration_attempt_id=f"reb-{os.urandom(16).hex()}",
+        ))
+        claim_obj = claim_result.get("claim") if rc == 0 and claim_result.get("status") == "claimed" else None
+    else:
+        claim_obj = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker, store_dir, spec["allowed_paths"], None)
+    if has_write_lease and not claim_obj:
         entry["ok"] = False
         entry["reason"] = "claim_handoff_conflict"
         return (entry, None)
@@ -2201,16 +2227,42 @@ def _respawn_entry(
     entry["ok"] = bool(dres.get("ok"))
     entry["new_run_id"] = dres.get("run_id")
     entry["state"] = dres.get("state")
+    if has_write_lease and (dres.get("ok") or dres.get("run_id") or dres.get("timedOut")
+                           or dres.get("state") == "DELIVERY_UNKNOWN"):
+        rid = coord._run_id({"run_id": dres.get("run_id")})
+        rebound = None
+        reason = "replacement_run_id_unconfirmed"
+        if rid and rid != orig_rid:
+            reason = "replacement_claim_binding_unconfirmed"
+            if handoff_claim_fn is _handoff_claim:
+                bound = coord.bind_delegated_edit_run_outcome(
+                    store_dir, claim_worker, spec["allowed_paths"], claim_obj, rid,
+                    registration_attempt_id=claim_obj["registrationAttemptId"],
+                )
+                rebound = bound.get("claim") if bound.get("ok") is True and bound.get("status") == "bound" else None
+            else:
+                rebound = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker,
+                                               store_dir, spec["allowed_paths"], rid)
+        if not isinstance(rebound, dict) or rebound.get("runId") != rid or dres.get("ok") is not True:
+            held = {**w, "claim": claim_obj, "claimGen": claim_obj.get("generation"), "stage": "ACTIVE",
+                    "state": "DELIVERY_UNKNOWN", "terminal": False, "accepted": False, "released": False,
+                    "bindHold": True, "bindHoldReason": reason, "acceptanceStatus": "UNKNOWN"}
+            held.pop("releaseReceipt", None)
+            held.pop("boundRunId", None)
+            held.update(_replacement_registration(claim_obj, spec))
+            if rid and rid != orig_rid:
+                held.update(run_id=rid, previousRunId=orig_rid)
+            entry.update(ok=False, state="DELIVERY_UNKNOWN", reason=reason)
+            return (entry, {"origRunId": orig_rid, "worker": held})
+        claim_obj = rebound
     if dres.get("ok") and dres.get("run_id"):
-        if spec["access"] == "edit" and spec["allowed_paths"]:
-            rebound = _bind_claim_with_run(handoff_claim_fn, spec["worker"], claim_worker, store_dir, spec["allowed_paths"], str(dres["run_id"]))
-            if rebound:
-                claim_obj = rebound
         if claim_obj:
             entry["claimId"] = claim_obj.get("id")
             if claim_obj.get("generation") is not None:
                 entry["claimGen"] = claim_obj.get("generation")
         _apply_respawn_to_worker(w, spec, dres, claim_obj, h_full["reason"])
+        if claim_obj:
+            w.update(_replacement_registration(claim_obj, spec))
         return (entry, {"origRunId": orig_rid, "worker": dict(w)})
     if claim_obj:
         entry["claimId"] = claim_obj.get("id")
@@ -2228,6 +2280,7 @@ def _respawn_entry(
 
 
 _CLEARABLE_RESPAWN_KEYS = (
+    "boundRunId", "releaseReceipt",
     "omittedAcceptance", "omitted_acceptance",
     "neutralFallback",
     "nextCheck", "next_check",
@@ -2403,8 +2456,34 @@ def rebalance_fleet(
     if sol_fallback:
         import devin_fleet_supervisor_helper as sup_helper
         import sol62_fallback_executor as s62
-        devin_cap = devin_capacity_fn() if devin_capacity_fn else sup_helper.read_live_dispatcher_capacity()
-        devin_healthy = int((devin_cap or {}).get("effectiveModelCap") or 0) > 0
+        from devin_fleet_progress import exact_rows
+
+        read_capacity = devin_capacity_fn or sup_helper.read_live_dispatcher_capacity
+        read_status = batch_status_fn or (ds.batch_status if ds is not None else None)
+        devin_cap = read_capacity()
+        devin_healthy = (s62._confirmed_devin_cap(devin_cap or {}) or 0) > 0
+
+        def refresh_candidate(wid):
+            try:
+                current = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+                rows = [w for w in _manifest_entries(current) if isinstance(w, dict) and w.get("worker") == wid]
+                if rows != [by_wid.get(wid)]:
+                    return None
+                live = rows[0]
+                status = {}
+                if rid := live.get("run_id"):
+                    if read_status is None:
+                        return None
+                    payload = read_status([rid])
+                    if payload.get("ok") is not True:
+                        return None
+                    status = exact_rows(payload.get("results") or payload.get("runs") or [], [rid]).get(rid, {})
+                    if not status:
+                        return None
+                return live, status, read_capacity(), None
+            except (OSError, ValueError, TypeError):
+                return None
+
         fb_candidates: list[dict[str, Any]] = []
         max_rep = max(1, min(5, int(manifest.get("maxReplacements", 1) or 1)))
         for it in report["items"]:
@@ -2489,6 +2568,7 @@ def rebalance_fleet(
                         repo_root=repo_root, exec_fn=sol_exec_fn, verify_fn=sol_verify_fn,
                         pid_alive_fn=pid_alive_fn, max_sol_workers=eff_sol_max,
                         sol_pool_path=(Path(store_dir) / "sol62-active-pool.json") if store_dir else None,
+                        refresh_member=refresh_candidate,
                     )
                     for m in cand["members"]:
                         mwid = m["worker"]
@@ -2525,6 +2605,7 @@ def rebalance_fleet(
                         downstream_unblock=int(cand.get("downstreamUnblockCount") or 0),
                         max_sol_workers=eff_sol_max,
                         sol_pool_path=(Path(store_dir) / "sol62-active-pool.json") if store_dir else None,
+                        refresh_candidate=lambda wid=wid: refresh_candidate(wid),
                     )
                 if fb_res.get("reason") == "sol62_pool_cap_reached":
                     sol_deferred.append({"worker": wid, "waitReason": "sol62_pool_cap_reached"})

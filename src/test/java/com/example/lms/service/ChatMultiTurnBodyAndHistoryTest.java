@@ -17,18 +17,62 @@ import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class ChatMultiTurnBodyAndHistoryTest {
+    @Test
+    void quotaCompletionCanReturnConnectionDuringCountWithoutOverbooking() throws Exception {
+        var sessions = mock(ChatSessionRepository.class);
+        var history = new ChatHistoryServiceImpl(sessions, mock(ChatMessageRepository.class), null, new ObjectMapper(), null);
+        var counting = new CountDownLatch(1);
+        var allowCount = new CountDownLatch(1);
+        when(sessions.countByOwnerKey("owner")).thenReturn(199L).thenAnswer(call -> {
+            counting.countDown();
+            assertTrue(allowCount.await(5, TimeUnit.SECONDS));
+            return 199L; // Snapshot taken before the first creator committed.
+        }).thenReturn(200L);
+        TransactionSynchronization completion;
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            history.createEmptyAnonymousSession("first", "owner");
+            completion = TransactionSynchronizationManager.getSynchronizations().get(0);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var second = workers.submit(() -> assertThrows(ChatHistoryService.SessionQuotaExceededException.class,
+                    () -> history.createEmptyAnonymousSession("second", "owner")));
+            assertTrue(counting.await(3, TimeUnit.SECONDS));
+            var released = workers.submit(() -> completion.afterCompletion(TransactionSynchronization.STATUS_COMMITTED));
+            released.get(2, TimeUnit.SECONDS);
+            allowCount.countDown();
+            second.get(3, TimeUnit.SECONDS);
+            assertThrows(ChatHistoryService.SessionQuotaExceededException.class,
+                    () -> history.createEmptyAnonymousSession("full", "owner"));
+        } finally {
+            allowCount.countDown();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
     @ParameterizedTest
     @NullAndEmptySource
     @ValueSource(strings = {" \t\n"})

@@ -29,6 +29,7 @@ ROOT = SCRIPTS.parent
 sys.path.insert(0, str(SCRIPTS))
 
 import uaw_dynamic_skill_bridge as uaw          # noqa: E402
+from test_uaw_dynamic_skill_bridge import _tool_pair  # noqa: E402
 
 
 _ROLLOUT_SEQ = iter(range(30_000, 99_999))
@@ -71,12 +72,13 @@ class TestJbCbPenalty(_TmpSessions):
     def _seed(self):
         now = time.time()
         for off in (300, 200):  # jb 스킬: 재시도 루프 signature 2세션
-            _write_rollout(self.sessions, now - off, [
-                "demo1-jb-skill retry invalid hunk try again",
-                "demo1-jb-skill reattempt Failed to find expected lines"])
+            _write_rollout(self.sessions, now - off, _tool_pair(
+                "demo1-jb-skill", "retry invalid hunk try again reattempt "
+                "Failed to find expected lines", status="failed"))
         # cb 스킬: 하드 중단성 signature 1세션
-        _write_rollout(self.sessions, now - 100, [
-            "demo1-cb-skill timed out rate limit CIRCUIT_OPEN circuit open"])
+        _write_rollout(self.sessions, now - 100, _tool_pair(
+            "demo1-cb-skill", "timed out rate limit CIRCUIT_OPEN circuit open",
+            status="failed"))
         _write_rollout(self.sessions, now - 10,
                        ["demo1-clean-skill clean run"])
 

@@ -2,9 +2,16 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { once } = require('node:events');
 
 const FIXTURE_HOST = '127.0.0.1';
 const ALLOWED_SCENARIOS = new Set(['error-late', 'cancel-late']);
+const FAULT_MARKERS = {
+  initial: 'synthetic_before_cancel',
+  errorLateToken: 'late_synthetic_token',
+  errorLateFinal: 'late_synthetic_final',
+  cancelLateFinal: 'synthetic_cancel_late__',
+};
 const SAFE_PROXY_PATHS = new Set([
   '/chat-ui',
   '/css/chat-style.css',
@@ -56,7 +63,7 @@ function createFaultFixture({
   scenario = 'error-late',
   lateDelayMs = 75,
 } = {}) {
-  if (!Number.isInteger(targetPort) || targetPort <= 0 || targetPort > 65535) {
+  if (targetPort !== null && (!Number.isInteger(targetPort) || targetPort <= 0 || targetPort > 65535)) {
     throw new TypeError('targetPort must be a valid TCP port');
   }
   if (targetHost !== FIXTURE_HOST && targetHost !== 'localhost') {
@@ -65,9 +72,10 @@ function createFaultFixture({
   if (!ALLOWED_SCENARIOS.has(scenario)) {
     throw new TypeError(`unsupported scenario: ${scenario}`);
   }
-  const activeCancelStreams = new Set();
-
-  return http.createServer((request, response) => {
+  const streams = new Map();
+  const observation = { streams: [], cancels: [] };
+  const now = () => performance.timeOrigin + performance.now();
+  const server = http.createServer((request, response) => {
     const requestUrl = new URL(request.url || '/', `http://${FIXTURE_HOST}`);
 
     if (request.method === 'POST'
@@ -79,12 +87,9 @@ function createFaultFixture({
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
-      response.write(sseEvent('error', { type: 'error', data: 'synthetic_failure' }));
-      setTimeout(() => {
-        if (response.destroyed) return;
-        response.write(sseEvent('token', { type: 'token', data: 'late_synthetic_token' }));
-        response.end(sseEvent('final', { type: 'final', data: 'late_synthetic_final' }));
-      }, Math.max(0, lateDelayMs));
+      const stream = observeStream(response);
+      writeFrame(response, stream, 'error', { type: 'error', data: 'synthetic_failure' });
+      scheduleLate(response, stream, FAULT_MARKERS.errorLateFinal, FAULT_MARKERS.errorLateToken);
       return;
     }
 
@@ -97,14 +102,13 @@ function createFaultFixture({
         'cache-control': 'no-cache',
         connection: 'keep-alive',
       });
-      response.write(sseEvent('session', {
+      const stream = observeStream(response);
+      writeFrame(response, stream, 'session', {
         type: 'session',
         sessionId: 424242,
         runToken: 'synthetic-run',
-      }));
-      response.write(sseEvent('token', { type: 'token', data: 'synthetic_before_cancel' }));
-      activeCancelStreams.add(response);
-      response.once('close', () => activeCancelStreams.delete(response));
+      });
+      writeFrame(response, stream, 'token', { type: 'token', data: FAULT_MARKERS.initial });
       return;
     }
 
@@ -112,22 +116,16 @@ function createFaultFixture({
         && requestUrl.pathname === '/api/chat/cancel'
         && scenario === 'cancel-late') {
       request.resume();
+      observation.cancels.push({ at: now(), status: 200 });
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify({ ok: true, cancelled: true, fixture: true }));
-      setTimeout(() => {
-        for (const streamResponse of activeCancelStreams) {
-          if (streamResponse.destroyed) continue;
-          streamResponse.end(sseEvent('final', {
-            type: 'final',
-            data: 'late_synthetic_final_after_cancel',
-          }));
-        }
-        activeCancelStreams.clear();
-      }, Math.max(0, lateDelayMs));
+      for (const [streamResponse, stream] of streams) {
+        scheduleLate(streamResponse, stream, FAULT_MARKERS.cancelLateFinal);
+      }
       return;
     }
 
-    if (request.method !== 'GET' || !SAFE_PROXY_PATHS.has(requestUrl.pathname)) {
+    if (targetPort === null || request.method !== 'GET' || !SAFE_PROXY_PATHS.has(requestUrl.pathname)) {
       request.resume();
       response.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify({ error: 'fixture_route_not_allowed' }));
@@ -167,6 +165,51 @@ function createFaultFixture({
     });
     upstreamRequest.end();
   });
+
+  function completeIfObserved() {
+    if (observation.streams.length && observation.streams.every(s => s.closedAt && s.late))
+      server.emit('faultObservationComplete');
+  }
+
+  function observeStream(response) {
+    const stream = { status: response.statusCode, openedAt: now(), frames: [] };
+    streams.set(response, stream);
+    observation.streams.push(stream);
+    response.once('close', () => {
+      stream.closedAt = now();
+      stream.termination = response.writableFinished ? 'server-ended' : 'client-closed';
+      completeIfObserved();
+    });
+    return stream;
+  }
+
+  function writeFrame(response, stream, type, payload, terminal = false) {
+    stream.frames.push({ type, at: now() });
+    const frame = sseEvent(type, payload);
+    if (terminal) response.end(frame);
+    else response.write(frame);
+  }
+
+  function scheduleLate(response, stream, final, token) {
+    if (stream.lateScheduled) return;
+    stream.lateScheduled = true;
+    setTimeout(() => {
+      const closed = response.destroyed || response.writableEnded;
+      stream.late = { at: now(), disposition: closed ? 'closed-before-late' : 'written-to-stream' };
+      if (!closed) {
+        if (token) writeFrame(response, stream, 'token', { type: 'token', data: token });
+        writeFrame(response, stream, 'final', { type: 'final', data: final }, true);
+      }
+      completeIfObserved();
+    }, Math.max(0, lateDelayMs));
+  }
+
+  server.observation = observation;
+  server.waitForObservation = async () => {
+    if (observation.streams.length && observation.streams.every(s => s.closedAt && s.late)) return;
+    await once(server, 'faultObservationComplete', { signal: AbortSignal.timeout(5000) });
+  };
+  return server;
 }
 
 function readArg(args, name, fallback) {
@@ -201,7 +244,7 @@ function main(args = process.argv.slice(2)) {
   process.once('SIGTERM', shutdown);
 }
 
-module.exports = { createFaultFixture };
+module.exports = { createFaultFixture, FAULT_MARKERS };
 
 if (require.main === module) {
   try {

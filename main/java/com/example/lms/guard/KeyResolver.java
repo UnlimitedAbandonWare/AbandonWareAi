@@ -48,9 +48,9 @@ public class KeyResolver {
      * Resolve the effective OpenAI API key.
      *
      * <ul>
-     * <li>Allowed sources: llm.api-key-openai OR llm.openai.api-key OR
-     * OPENAI_API_KEY</li>
-     * <li>Equal duplicate values are accepted; distinct values disable OpenAI</li>
+     * <li>Supported aliases are defined by ProviderCredentialResolver.</li>
+     *
+     * <li>Equal duplicate values are accepted. Distinct values disable OpenAI.</li>
      * <li>If none configured, return null</li>
      * </ul>
      */

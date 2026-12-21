@@ -259,6 +259,7 @@ public class ChatRunRegistry {
         boolean terminalEventClaimed;
         String finalEmitResult = "not_attempted";
         boolean finalDeliveryAccepted;
+        boolean syncResponseHandoffAccepted;
         String finalDeliveryFailureReason = "not_observed";
         int duplicateSuppressed;
         String terminalReason = "pending";
@@ -548,8 +549,7 @@ public class ChatRunRegistry {
                     synchronized (existing.gate) {
                         if (existing.status == Status.DONE && !existing.deletionFence
                                 && existing.generationSucceeded && existing.persisted
-                                && existing.finalDeliveryAccepted && "delivered".equals(existing.terminalReason)
-                                && "ok".equals(existing.finalEmitResult) && existing.terminalEventCount == 1
+                                && hasAcceptedEvidenceDelivery(existing)
                                 && !existing.finalWebEvidence.isEmpty()
                                 && clock.getAsLong() < existing.finalEvidenceExpiresAtMillis) {
                             created.priorWebEvidence = existing.finalWebEvidence;
@@ -574,6 +574,12 @@ public class ChatRunRegistry {
         });
         captureRouting(run); // Outside the commit/cancellation gate and map mutation.
         return new BeginResult(contextFor(run, owner.get()), owner.get(), retryableConflict.get());
+    }
+
+    private static boolean hasAcceptedEvidenceDelivery(Run run) {
+        return (run.finalDeliveryAccepted && "delivered".equals(run.terminalReason)
+                && "ok".equals(run.finalEmitResult) && run.terminalEventCount == 1)
+                || (run.syncResponseHandoffAccepted && "completed".equals(run.terminalReason));
     }
 
     /** Opaque exact-run handle. Controller owners must wire the actual worker boundary before integration. */
@@ -753,7 +759,8 @@ public class ChatRunRegistry {
             if (body == null || body.isBlank() || body.length() > 8000 || chars + body.length() > 48000
                     || com.example.lms.service.rag.RagEvidenceAttributionService.sanitizePublicUrl(url) == null
                     || !matchesEvidenceScope(original, scope)) continue;
-            var metadata = new java.util.LinkedHashMap<>(Map.of("url", url, "kind", "WEB"));
+            var metadata = new java.util.LinkedHashMap<String, Object>(Map.of("url", url, "kind", "WEB"));
+            if (!copyCitationLines(original, metadata)) continue;
             if (!scope.equals(com.example.lms.service.web.WebResultCache.Scope.publicWeb(ownerHash, scope.sessionId()))) {
                 metadata.put("graphScope", scope.graphScope());
                 metadata.put("docVersion", scope.docVersion());
@@ -814,6 +821,23 @@ public class ChatRunRegistry {
         }
     }
 
+    private static boolean copyCitationLines(Map<String, Object> original, Map<String, Object> copy) {
+        Object startValue = original.get("lineStart");
+        Object endValue = original.get("lineEnd");
+        if (startValue == null && endValue == null) return true;
+        if (startValue == null) return false;
+        try {
+            int start = Integer.parseInt(startValue.toString());
+            Integer end = endValue == null ? null : Integer.valueOf(endValue.toString());
+            if (start <= 0 || (end != null && end < start)) return false;
+            copy.put("lineStart", start);
+            if (end != null) copy.put("lineEnd", end);
+            return true;
+        } catch (NumberFormatException invalidRange) {
+            return false;
+        }
+    }
+
     private static boolean matchesEvidenceScope(Map<String, Object> metadata,
             com.example.lms.service.web.WebResultCache.Scope scope) {
         return !"attachment".equals(metadata.get("source"))
@@ -829,7 +853,7 @@ public class ChatRunRegistry {
     }
 
     private static boolean isVerifiedOfficialPair(List<dev.langchain4j.rag.content.Content> documents) {
-        return documents.size() == 2 && documents.stream().allMatch(document ->
+        return documents.stream().allMatch(document ->
                 "true".equals(document.textSegment().metadata().getString("verifiedOfficial")))
                 && documents.stream().map(com.example.lms.service.rag.RagEvidenceAttributionService::publicWebLocatorKey)
                         .filter(Objects::nonNull).distinct().count() == 2;
@@ -1423,12 +1447,32 @@ public class ChatRunRegistry {
         if (run == null) return false;
         synchronized (run.gate) {
             if (!run.persisted || !run.terminalEventClaimed) return false;
+            if (run.finalDeliveryAccepted && "delivered".equals(run.terminalReason)) return true;
             run.finalDeliveryAccepted = true;
             run.finalDeliveryFailureReason = "none";
             run.terminalReason = "recovered";
             if (isInFlight(run.status)) {
                 touchProgress(run);
             }
+            return true;
+        }
+    }
+
+    /** Record successful handoff of an eligible persisted synchronous response to MVC. */
+    public boolean recordSyncResponseHandoff(ChatRunExecutionContext context) {
+        Run run = exactRun(context);
+        if (!isOwner(run, context)) return false;
+        synchronized (run.gate) {
+            if (runs.get(run.sessionId) != run || run.status != Status.COMMITTING
+                    || run.deletionFence || run.terminalWriteInProgress || !leaseValid(run)
+                    || !run.generationSucceeded || !run.commitAccepted || !run.persisted
+                    || run.answerReceipt == null || run.answerReceipt.messageId() == null
+                    || run.answerReceipt.messageId() <= 0 || run.finalWebEvidence.isEmpty()
+                    || !"completed".equals(run.terminalReason) || run.terminalEventClaimed
+                    || run.terminalEventCount != 0 || !"not_attempted".equals(run.finalEmitResult)) {
+                return false;
+            }
+            run.syncResponseHandoffAccepted = true;
             return true;
         }
     }

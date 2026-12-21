@@ -25,7 +25,7 @@ import java.util.Map;
 @Service
 public class GPTService {
 
-    // ??1. 嚥≪뮄援?Logger) ?곕떽?
+
     private static final Logger log = LoggerFactory.getLogger(GPTService.class);
 
     private final WebClient openaiWebClient;
@@ -45,10 +45,10 @@ public class GPTService {
     @Value("${openai.api.model:${llm.chat-model:gemma4:26b}}")
     private String defaultModelFromProps;
 
-    // ?⑥쥒??筌뤴뫀????袁る립 ?닌딄쉐. openai.chat.model-high-tier 揶쎛 筌왖?類ｋ┷筌왖 ??놁몵筌?疫꿸퀡??筌뤴뫀?????沅??븍립??
+    // 상위 모델 설정이 비어 있으면 일반 채팅 모델 설정을 따른다.
     @Value("${openai.chat.model-high-tier:${openai.api.model:${openai.chat.model:${llm.chat-model:gemma4:26b}}}}")
     private String highTierModel;
-    // true??野껋럩????湲??怨몄맄 ?怨쀫선 筌뤴뫀????????뺣뼄.
+    // 명시 모델이 없는 요청에 상위 모델을 강제할지 정한다.
     @Value("${openai.chat.force-high-tier:false}")
     private boolean forceHighTier;
 
@@ -141,7 +141,7 @@ public class GPTService {
         if (overrideModel != null && !overrideModel.isBlank()) {
             return overrideModel;
         }
-        // forceHighTier揶쎛 true筌???湲??⑥쥒??筌뤴뫀????醫뤾문??뺣뼄.
+        // 명시 모델, 강제 상위 모델, 저장 모델, 기본 모델 순으로 선택한다.
         if (forceHighTier) {
             return highTierModel;
         }

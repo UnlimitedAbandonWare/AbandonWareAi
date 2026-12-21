@@ -106,9 +106,20 @@ class UawConnectionQualityRegressionTest {
         assertFalse(inlineDocNoSearch.shouldSearch(), "Explicit mid-sentence no-search prohibition must block web search");
         assertEquals(DynamicRagRoute.DIRECT_ANSWER, inlineDocNoSearch.route());
 
-        var bareConcept = searchDecisions.decideForPublicChatSurface("재귀 함수가 뭐야?", SearchMode.AUTO, 6);
-        assertTrue(bareConcept.shouldSearch(), "Bare concept lookup keeps light search insurance");
-        assertEquals(DynamicRagRoute.LITE_RAG, bareConcept.route());
+        var bareConcept = searchDecisions.decideForPublicChatSurfaceWithBase(
+                "재귀 함수가 뭐야?", SearchMode.AUTO, 6);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, bareConcept.baseRoute());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, bareConcept.effective().route());
+        assertFalse(bareConcept.effective().shouldSearch());
+        assertEquals("stable_general_knowledge", bareConcept.effective().reason());
+
+        var unfamiliarConcept = searchDecisions.decideForPublicChatSurface("헤비가 뭐야?", SearchMode.AUTO, 6);
+        assertTrue(unfamiliarConcept.shouldSearch(), "An unfamiliar concept retains light search");
+        assertEquals(DynamicRagRoute.LITE_RAG, unfamiliarConcept.route());
+
+        var latestComparison = searchDecisions.decideForPublicChatSurface(
+                "자바와 파이썬의 최신 안정 버전을 비교해 줘.", SearchMode.AUTO, 6);
+        assertTrue(latestComparison.shouldSearch());
 
         var versionedFramework = searchDecisions.decideForPublicChatSurface(
                 "LangChain4j 1.0.1에서 검색과 프롬프트 주입 흐름을 비교해줘", SearchMode.AUTO, 5);

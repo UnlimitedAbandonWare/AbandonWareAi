@@ -78,6 +78,74 @@ import static org.mockito.Mockito.when;
 
 class ChatWorkflowFinalVerificationReleaseGateTest {
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fence", "inline", "math", "escaped", "appendix", "code-only", "both", "unknown"})
+    void completedWebReplyPublishesOnlySourcesCitedInProse(String sample) {
+        String first = "The sensor measures relative humidity through a capacitive element.";
+        String second = "The controller uses a separate power supply.";
+        String body = first + " [W1].";
+        String draft = switch (sample) {
+            case "fence" -> body + "\n\n" + "```text\n[W2]\n```";
+            case "inline" -> body + " The syntax is `[W2]`.";
+            case "math" -> body + " The notation is $x_{[W2]}$.";
+            case "escaped" -> body + " The literal is \\[W2].";
+            case "appendix" -> body + "\n\n### Sources\n- [W2] https://example.org/controller";
+            case "code-only" -> first + "\n\n~~~text\n[W2]\n~~~";
+            case "both" -> body + " " + second + " [W2].";
+            case "unknown" -> first + " [W9].";
+            default -> throw new AssertionError(sample);
+        };
+        var expected = switch (sample) {
+            case "both" -> List.of("W1", "W2");
+            case "code-only", "unknown" -> List.<String>of();
+            default -> List.of("W1");
+        };
+        var fixture = memoryHoldFixture();
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+        ReflectionTestUtils.setField(fixture.workflow(), "hybridTopK", 2);
+        for (String field : List.of("keepNBrief", "keepNStd", "keepNDeep", "keepNUltra")) {
+            ReflectionTestUtils.setField(fixture.workflow(), field, 2);
+        }
+        var plate = mock(com.example.lms.artplate.ArtPlateSpec.class);
+        when(plate.webTopK()).thenReturn(2);
+        when(plate.webBudgetMs()).thenReturn(2_000);
+        var plateGate = mock(com.example.lms.artplate.NineArtPlateGate.class);
+        when(plateGate.decide(any())).thenReturn(plate);
+        ReflectionTestUtils.setField(fixture.workflow(), "nineArtPlateGate", plateGate);
+        ReflectionTestUtils.setField(fixture.workflow(), "rescueCount", new java.util.concurrent.atomic.AtomicLong());
+        var evidence = List.of(evidence("W1", "WEB", "https://example.org/sensor", null),
+                evidence("W2", "WEB", "https://example.org/controller", null));
+        var rows = List.of(releaseDoc(evidence.get(0).source(), first), releaseDoc(evidence.get(1).source(), second));
+        when(fixture.attribution().promoteForPromptDetailed(anyString(), nullable(List.class),
+                nullable(List.class), anyList(), any(), anyBoolean()))
+                .thenReturn(promoted(evidence, 2, 2, 0, 0, 0, 0));
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(invocation -> new RagEvidenceAttributionService(null, new com.example.lms.service.guard.CitationGate(false), null)
+                        .appendFinalEvidenceAppendix(invocation.getArgument(0), invocation.getArgument(1)));
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply(draft));
+
+        clearWorkflowState();
+        try {
+            var request = ChatRequestDto.builder().message("How does the humidity sensor work?")
+                    .model("release-gate-recording-fake").maxTokens(256).mode("BALANCED")
+                    .memoryMode("OFF").polish(false).searchMode(SearchMode.FORCE_LIGHT).useWebSearch(true)
+                    .useRag(false).useVerification(false)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, false)).build();
+            ChatResult result = fixture.workflow().continueChat(request, (ChatWorkflow.WebEvidenceSupplier) ignored -> rows);
+            assertTrue(result.content().contains(first), () -> "Release: " + TraceStore.get("finalAnswer.releaseReason"));
+            if (List.of("fence", "inline", "math", "escaped", "code-only").contains(sample)) {
+                assertTrue(result.content().contains("[W2]"), "literal W2 remains in the reply");
+            }
+            assertEquals(expected, result.evidenceMetadata().stream().map(RagEvidenceMetadata::marker).toList());
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
     @Test
     void retrievalOffCanExplainAConceptButDoesNotReplaceExplicitEvidence() {
         String question = "What is a Bloom filter and when is it useful? Answer in English in two sentences.";
@@ -2890,9 +2958,29 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"gap", "rejected-recovery", "sufficient", "denied", "empty",
-            "short-budget", "official-only", "policy-block"})
+            "short-budget", "official-only", "policy-block", "rejected-missing", "rejected-two",
+            "throw-missing", "throw-two", "cancel-missing", "cancel-two", "gap-filtered"})
     void reopensQualifiedJevNoneOnlyForAnAdmittedDraftGap(String scenario) {
+        boolean seeded = scenario.endsWith("-missing") || scenario.endsWith("-two");
+        boolean filtered = "gap-filtered".equals(scenario);
+        boolean cancelled = scenario.startsWith("cancel-");
+        boolean failedBuild = scenario.startsWith("throw-");
+        Integer prior = scenario.endsWith("-two") ? 2 : null;
         var fixture = memoryHoldFixture();
+        var candidateBuilt = new java.util.concurrent.atomic.AtomicBoolean();
+        if (seeded) {
+            ReflectionTestUtils.setField(fixture.workflow(), "promptBuilder", new StandardPromptBuilder() {
+                @Override public String build(com.example.lms.prompt.PromptContext ctx) {
+                    String prompt = super.build(ctx);
+                    if (ctx.evidence() != null && !ctx.evidence().isEmpty()) {
+                        candidateBuilt.set(true);
+                        if (cancelled) throw new java.util.concurrent.CancellationException("test cancellation");
+                        if (failedBuild) throw new IllegalStateException("test prompt failure");
+                    }
+                    return prompt;
+                }
+            });
+        }
         ReflectionTestUtils.setField(fixture.workflow(), "chatHistoryService", mock(ChatHistoryService.class));
         if ("policy-block".equals(scenario)) {
             var classifier = mock(QueryDomainClassifier.class);
@@ -2918,21 +3006,37 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 dev.langchain4j.data.document.Metadata.from(Map.of("url", locator, "kind", "WEB"))));
         var sources = List.of(new RagEvidenceMetadata("W1", "WEB", "Aster release", locator,
                 null, null, null, 1, 0.9, "test"));
+        var ineligible = dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(
+                "Filtered result", dev.langchain4j.data.document.Metadata.from(Map.of(
+                        "kind", "WEB", "url", locator + "-hidden", "grandas_managed", "true", "promptEligible", "false"))));
         when(web.retrieve(any(dev.langchain4j.rag.query.Query.class)))
-                .thenReturn("empty".equals(scenario) ? List.of() : List.of(doc));
+                .thenReturn("empty".equals(scenario) ? List.of() : filtered ? List.of(doc, ineligible) : List.of(doc));
         when(fixture.attribution().promoteForPromptDetailed(eq(question), eq(List.of(doc)),
                 nullable(List.class), nullable(List.class), any(), anyBoolean()))
-                .thenReturn(new RagEvidenceAttributionService.PromotionResult(
-                        RagEvidenceAttributionService.PromotionStatus.PROMOTED,
-                        RagEvidenceAttributionService.PromotionReason.PROMOTED, sources, 1, 1, 0, 0, 0, 0));
+                .thenAnswer(invocation -> {
+                    TraceStore.put("rag.evidence.promotion.candidateCount", 1);
+                    TraceStore.put("rag.evidence.promotion.promotedCount", 1);
+                    TraceStore.put("prompt.citableEvidenceCount", 1);
+                    return new RagEvidenceAttributionService.PromotionResult(
+                            RagEvidenceAttributionService.PromotionStatus.PROMOTED,
+                            RagEvidenceAttributionService.PromotionReason.PROMOTED, sources, 1, 1, 0, 0, 0, 0);
+                });
         when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList())).thenCallRealMethod();
         var draft = ChatResponse.builder().aiMessage(AiMessage.from("sufficient".equals(scenario) ? statement
                 : "There is insufficient evidence to answer.")).build();
-        var revised = "rejected-recovery".equals(scenario) ? draft
+        var revised = scenario.startsWith("rejected-") ? draft
                 : ChatResponse.builder().aiMessage(AiMessage.from(statement + " [W1](" + locator + ")")).build();
         var promptCalls = new java.util.ArrayList<List<ChatMessage>>();
         when(fixture.model().chat(anyList())).thenAnswer(invocation -> {
             promptCalls.add(List.copyOf(invocation.getArgument(0)));
+            if (filtered && promptCalls.size() == 1) TraceStore.put("rag.lineage.retrievedCount", 2);
+            if (seeded && promptCalls.size() == 1) {
+                TraceStore.put("prompt.citableEvidenceCount", prior);
+                TraceStore.put("prompt.citableEvidenceRenderedCount", prior);
+                TraceStore.put("prompt.searchEvidenceRenderedCount", prior);
+                TraceStore.put("rag.evidence.promotion.candidateCount", prior);
+                TraceStore.put("promptBuilder.evidenceEmpty", prior == null ? null : Boolean.FALSE);
+            }
             return promptCalls.size() == 1 ? draft : revised;
         });
         clearWorkflowState();
@@ -2945,8 +3049,27 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                     .searchMode(SearchMode.AUTO).useWebSearch(false).useRag(false).useVerification(false)
                     .officialSourcesOnly("official-only".equals(scenario))
                     .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, false)).build();
+            if (seeded) {
+                if (cancelled) {
+                    org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                            () -> fixture.workflow().continueChat(request, ignored -> List.of()));
+                } else {
+                    var rejected = fixture.workflow().continueChat(request, ignored -> List.of());
+                    assertTrue(rejected.evidenceMetadata().isEmpty());
+                }
+                assertTrue(candidateBuilt.get());
+                verify(web, times(1)).retrieve(any(dev.langchain4j.rag.query.Query.class));
+                verify(fixture.model(), times(cancelled || failedBuild ? 1 : 2)).chat(anyList());
+                assertNull(TraceStore.get("chat.search.autoDecision.draftRecoveryAccepted"));
+                assertEquals(prior, TraceStore.get("prompt.citableEvidenceCount"));
+                assertEquals(prior, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+                assertEquals(prior, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+                assertEquals(prior, TraceStore.get("rag.evidence.promotion.candidateCount"));
+                assertEquals(prior == null ? null : Boolean.FALSE, TraceStore.get("promptBuilder.evidenceEmpty"));
+                return;
+            }
             var result = fixture.workflow().continueChat(request, ignored -> List.of());
-            boolean regenerated = "gap".equals(scenario) || "rejected-recovery".equals(scenario);
+            boolean regenerated = filtered || "gap".equals(scenario) || "rejected-recovery".equals(scenario);
             boolean searched = regenerated || "empty".equals(scenario) || "official-only".equals(scenario);
             if (searched) assertEquals(Boolean.TRUE, TraceStore.get("chat.search.autoDecision.draftGapSearch"),
                     () -> "admission marker=" + TraceStore.get("chat.search.jevNoneRecheck")
@@ -2954,7 +3077,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                             + ", risk=" + TraceStore.get("blackbox.risk.routingDecision"));
             verify(web, times(searched ? 1 : 0)).retrieve(any(dev.langchain4j.rag.query.Query.class));
             verify(fixture.model(), times(regenerated ? 2 : 1)).chat(anyList());
-            if ("gap".equals(scenario)) {
+            if (filtered || "gap".equals(scenario)) {
                 var recoveryMessages = promptCalls.get(1);
                 assertTrue(recoveryMessages.stream().filter(UserMessage.class::isInstance)
                         .map(UserMessage.class::cast).map(UserMessage::singleText)
@@ -2969,7 +3092,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 assertEquals(List.of(locator), result.evidenceMetadata().stream().map(RagEvidenceMetadata::source).toList());
                 assertEquals("evidence_present", TraceStore.get("finalAnswer.evidenceReleaseState"));
                 assertTrue(result.content().contains(statement + " [W1](" + locator + ")"));
-                assertEquals(1, TraceStore.get("rag.lineage.retrievedCount"));
+                assertEquals(filtered ? 4 : 1, TraceStore.get("rag.lineage.retrievedCount"));
                 assertEquals(1, TraceStore.get("rag.lineage.promptEvidenceCount"));
                 assertEquals(1, TraceStore.get("prompt.citableEvidenceCount"));
                 assertEquals(1, TraceStore.get("prompt.searchEvidenceRenderedCount"));
@@ -2982,11 +3105,43 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                     assertEquals(0, TraceStore.get("prompt.citableEvidenceCount"));
                     assertEquals(0, TraceStore.get("prompt.searchEvidenceRenderedCount"));
                     assertEquals(0, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+                    assertEquals(Boolean.TRUE, TraceStore.get("promptBuilder.evidenceEmpty"));
                     assertTrue(result.evidenceMetadata().isEmpty());
                 }
             }
         } finally {
             ReflectionTestUtils.invokeMethod(registry, "shutdown");
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, 0, 2})
+    void auxiliaryPromptLeavesSelectedEvidenceCountsUntouched(int seed) {
+        var fixture = memoryHoldFixture();
+        Integer prior = seed < 0 ? null : seed;
+        clearWorkflowState();
+        try {
+            TraceStore.put("prompt.searchEvidenceRenderedCount", prior);
+            TraceStore.put("prompt.citableEvidenceRenderedCount", prior);
+            Boolean priorEmpty = prior == null ? null : prior == 0;
+            TraceStore.put("promptBuilder.evidenceEmpty", priorEmpty);
+            List<?> messages = ReflectionTestUtils.invokeMethod(fixture.workflow(),
+                    "buildPostOrchestrationPromptMessages", "general.background", "system", "fixture");
+            assertFalse(messages.isEmpty());
+            assertEquals(priorEmpty, TraceStore.get("promptBuilder.evidenceEmpty"));
+            assertEquals(prior, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+            assertEquals(prior, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+
+            var verifier = mock(FactVerifierService.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+            ReflectionTestUtils.setField(verifier, "promptBuilder", new StandardPromptBuilder());
+            String correction = ReflectionTestUtils.invokeMethod(verifier, "buildVerifierPrompt",
+                    "FACT_CORRECTION", "%s", (Object) new Object[]{"synthetic"});
+            assertFalse(correction.isEmpty());
+            assertEquals(priorEmpty, TraceStore.get("promptBuilder.evidenceEmpty"));
+            assertEquals(prior, TraceStore.get("prompt.searchEvidenceRenderedCount"));
+            assertEquals(prior, TraceStore.get("prompt.citableEvidenceRenderedCount"));
+        } finally {
             clearWorkflowState();
         }
     }

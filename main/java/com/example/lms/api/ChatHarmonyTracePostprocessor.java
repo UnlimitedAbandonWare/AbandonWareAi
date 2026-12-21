@@ -2,6 +2,7 @@ package com.example.lms.api;
 
 import com.example.lms.dto.RagEvidenceMetadata;
 import com.example.lms.search.TraceStore;
+import com.example.lms.service.postprocess.FinalAnswerPostProcessor;
 import com.example.lms.service.rag.RagEvidenceAttributionService;
 import com.example.lms.service.verbosity.VerbosityDetector;
 import com.example.lms.trace.SafeRedactor;
@@ -45,6 +46,11 @@ final class ChatHarmonyTracePostprocessor {
             "(?<!\\\\)\\[(?<marker>" + CITATION_MARKER_NAME + ")]"
                     + "(?:\\((?<destination>(?:[^()\\r\\n]|\\([^()\\r\\n]*\\))*)\\)"
                     + "|" + CITATION_REFERENCE_SUFFIX + ")?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern CITATION_INLINE_MATH =
+            Pattern.compile(RagEvidenceAttributionService.INLINE_DOLLAR_MATH + "(?![0-9])");
+    private static final Pattern CITATION_MATH_LINK_BOUNDARY = Pattern.compile(
+            "https?://[^\\s<>]+|\\[" + CITATION_MARKER_NAME + "](?:\\([^\\r\\n)]*\\)|" + CITATION_REFERENCE_SUFFIX + ")",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern CITATION_REFERENCE_DEFINITION_LINE = Pattern.compile(
             "(?:\\A|(?<=[\\r\\n]))[ \\t>]*(?:(?:[-+*]|\\d+[.)])[ \\t]+[ \\t>]*)*"
@@ -488,7 +494,8 @@ final class ChatHarmonyTracePostprocessor {
         String rawDestination = link.group("destination");
         if (rawDestination != null) {
             String url = citationDestinationUrl(rawDestination);
-            return url != null && url.equals(binding.source()) ? "[" + marker + "](" + url + ")" : "";
+            return FinalAnswerPostProcessor.matchesWebCitationDestination(binding.source(), url)
+                    ? "[" + marker + "](" + url + ")" : "";
         }
         if (link.group("reference") != null) {
             return "";
@@ -630,6 +637,8 @@ final class ChatHarmonyTracePostprocessor {
     private static List<CitationSpan> citationLiteralSpans(String text) {
         List<CitationSpan> literals = new ArrayList<>();
         CitationProse prose = new CitationProse(text, literals);
+        var displayMath = citationDisplayMathSpans(text);
+        int displayIndex = 0;
         CitationFence fence = null;
         for (int lineStart = 0; lineStart < text.length();) {
             int contentEnd = citationLineContentEnd(text, lineStart);
@@ -639,6 +648,17 @@ final class ChatHarmonyTracePostprocessor {
             if (fence != null && quote.depth() < fence.quoteDepth()) {
                 literals.add(new CitationSpan(fence.start(), lineStart));
                 fence = null;
+            }
+            while (displayIndex < displayMath.size() && displayMath.get(displayIndex).start() < lineStart) {
+                displayIndex++;
+            }
+            if (fence == null && displayIndex < displayMath.size()
+                    && displayMath.get(displayIndex).start() == lineStart) {
+                var display = displayMath.get(displayIndex++);
+                prose.flushProse(lineStart);
+                literals.add(new CitationSpan(lineStart, display.end()));
+                lineStart = display.end();
+                continue;
             }
             if (fence != null) {
                 if (quote.depth() == fence.quoteDepth() && closesCitationFence(content, fence.delimiter())) {
@@ -663,6 +683,15 @@ final class ChatHarmonyTracePostprocessor {
             prose.flushProse(text.length());
         }
         return literals;
+    }
+
+    private static List<RagEvidenceAttributionService.MarkdownCodeSpan> citationDisplayMathSpans(String text) {
+        if (!text.contains("$$") && !text.contains("\\[")) return List.of();
+        Matcher links = CITATION_MATH_LINK_BOUNDARY.matcher(text);
+        return RagEvidenceAttributionService.markdownCodeSpans(text).stream()
+                .filter(span -> text.startsWith("$$", span.start()) || text.startsWith("\\[", span.start()))
+                .filter(span -> !links.region(span.start(), span.end()).find())
+                .toList();
     }
 
     private static final class CitationProse {
@@ -760,8 +789,21 @@ final class ChatHarmonyTracePostprocessor {
     }
 
     private static void addCitationInlineSpans(String text, int start, int end, List<CitationSpan> literals) {
+        Matcher math = CITATION_INLINE_MATH.matcher(text).useTransparentBounds(true);
+        Matcher links = CITATION_MATH_LINK_BOUNDARY.matcher(text);
         for (int i = start; i < end;) {
             char current = text.charAt(i);
+            // A delimiter inside a link destination cannot open math or interrupt citation validation.
+            if ((current == '[' || current == 'h' || current == 'H') && links.region(i, end).lookingAt()) {
+                i = links.end();
+                continue;
+            }
+            if (current == '$' && math.region(i, end).lookingAt()
+                    && !links.region(i, math.end()).find()) {
+                literals.add(new CitationSpan(i, math.end()));
+                i = math.end();
+                continue;
+            }
             if (current == '\\' && i + 1 < end && isMarkdownAsciiPunctuation(text.charAt(i + 1))) {
                 i += 2;
                 continue;

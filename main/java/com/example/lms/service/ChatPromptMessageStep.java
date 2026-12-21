@@ -55,7 +55,7 @@ final class ChatPromptMessageStep {
             }
         }
 
-        // ??1) Plan/Request level extra system snippets (traits + systemPrompt)
+        // 추가 시스템 문구와 특성을 차례로 적용한 뒤 출력 정책을 추가한다.
         if (promptAssetService != null) {
             String requestedSystemPrompt = llmReq.getSystemPrompt();
             String extraSys = promptAssetService.resolveSystemPromptText(requestedSystemPrompt);

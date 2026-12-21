@@ -171,10 +171,21 @@ class ChatWorkflowPublicSurfaceReleaseTest {
     void defaultPublicLightSearchAdmitsGeneralConceptsAndRespectsExplicitOff() {
         var decisionService = (SearchDecisionService) ReflectionTestUtils.getField(
                 ChatWorkflow.class, "DEFAULT_SEARCH_DECISION_SERVICE");
-        var concept = decisionService.decideForPublicChatSurface(
+        var concept = decisionService.decideForPublicChatSurfaceWithBase(
                 "재귀 함수가 뭐야?", SearchMode.AUTO, 3);
-        assertEquals(DynamicRagRoute.LITE_RAG, concept.route());
-        assertTrue(concept.shouldSearch());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, concept.baseRoute());
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, concept.effective().route());
+        assertFalse(concept.effective().shouldSearch());
+        assertEquals("stable_general_knowledge", concept.effective().reason());
+
+        var unfamiliarConcept = decisionService.decideForPublicChatSurface(
+                "헤비가 뭐야?", SearchMode.AUTO, 3);
+        assertEquals(DynamicRagRoute.LITE_RAG, unfamiliarConcept.route());
+        assertTrue(unfamiliarConcept.shouldSearch());
+
+        var officialSources = decisionService.decideForPublicChatSurface(
+                "재귀 함수를 공식 출처와 함께 설명해 줘.", SearchMode.AUTO, 3);
+        assertTrue(officialSources.shouldSearch());
 
         var greeting = decisionService.decideForPublicChatSurface(
                 "안녕하세요", SearchMode.AUTO, 3);

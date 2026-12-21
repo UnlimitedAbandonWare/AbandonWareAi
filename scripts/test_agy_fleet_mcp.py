@@ -462,6 +462,73 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
             replay = agy_fleet_mcp.agy_fleet_sol_packet(ids, 12000)
             self.assertEqual(result["resumeHash"], replay["resumeHash"])
 
+    def test_exact_lookup_rejects_ambiguous_rows_in_any_provider_order(self):
+        ambiguous, observed, missing = [
+            f"20261219-000001-offline-{index:06x}" for index in range(3)
+        ]
+        ids = [ambiguous, observed, missing]
+        done = {"run_id": ambiguous, "state": "DONE", "accepted": True}
+        pending = {"run_id": ambiguous, "state": "PENDING"}
+        good = {"run_id": observed, "state": "DONE", "accepted": "false"}
+        with patch.object(agy_fleet_mcp, "ds") as ds:
+            replies = []
+            for duplicate in ([done, pending], [pending, done], [done, done]):
+                ds.batch_status.return_value = {"runs": [None, good, *duplicate, {}]}
+                batch = agy_fleet_mcp.agy_fleet_evidence_batch(ids, 800)
+                replies.append(batch["resumeHash"])
+                self.assertEqual([row["runId"] for row in batch["packets"]], ids)
+                self.assertEqual(batch["omitted"], 0)
+                self.assertFalse(batch["ok"])
+                self.assertEqual(batch["missing"], 2)
+                for index in (0, 2):
+                    row = batch["packets"][index]
+                    self.assertEqual(row["state"], "UNKNOWN")
+                    self.assertIs(row["accepted"], False)
+                    self.assertIs(row["evidenceAvailable"], False)
+                self.assertEqual(batch["packets"][1]["state"], "DONE")
+                self.assertIs(batch["packets"][1]["accepted"], False)
+                self.assertEqual(agy_fleet_mcp.agy_fleet_sol_packet(ids)["resumeHash"], replies[-1])
+                reversed_batch = agy_fleet_mcp.agy_fleet_evidence_batch(list(reversed(ids)), 800)
+                self.assertEqual(reversed_batch["resumeHash"], replies[-1])
+                self.assertEqual([packet["runId"] for packet in reversed_batch["packets"]], list(reversed(ids)))
+                single = agy_fleet_mcp.agy_fleet_evidence(ambiguous)
+                self.assertFalse(single["ok"])
+                self.assertEqual(single["state"], "UNKNOWN")
+                self.assertIs(single["accepted"], False)
+                self.assertIs(single["evidenceAvailable"], False)
+        self.assertEqual(len(set(replies)), 1)
+
+    def test_invalid_state_cannot_accept_or_expose_a_result(self):
+        invalid, normal = [f"20261219-000002-offline-{index:06x}" for index in range(2)]
+        review = {"independentSession": True, "ok": True, "verdict": "PASS"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(agy_fleet_mcp, "ds") as ds, \
+                patch.object(agy_fleet_mcp.rebalancer, "_locate_via_devin_sub_ledger", return_value=None), \
+                patch.object(agy_fleet_mcp, "_fleet_native_trace", return_value=None):
+            (Path(directory) / "result.json").write_text('{"status":"DONE"}', encoding="utf-8")
+            base = {"accepted": True, "result_dir": directory, "sol2Verification": review}
+            good = {**base, "run_id": normal, "state": "DONE"}
+            for state, terminal, expected in (("BOGUS_STATE", True, "UNKNOWN"), (["DONE"], True, "UNKNOWN"),
+                                               ("RUNNING", False, "RUNNING"),
+                                               ("NEEDS_CONFIRM", True, "NEEDS_CONFIRM"),
+                                               ("DONE", False, "DONE")):
+                with self.subTest(state=state, terminal=terminal):
+                    other = {**base, "run_id": invalid, "state": state, "terminal": terminal}
+                    ds.batch_status.return_value = {"runs": [other, good]}
+                    batch = agy_fleet_mcp.agy_fleet_evidence_batch([invalid, normal])
+                    ds.batch_status.return_value = {"runs": [good, other]}
+                    self.assertEqual(batch, agy_fleet_mcp.agy_fleet_sol_packet([invalid, normal]))
+                    first, neighbor = batch["packets"]
+                    single = agy_fleet_mcp.agy_fleet_evidence(invalid)
+                    self.assertEqual(batch["missing"], int(expected == "UNKNOWN"))
+                    for row in (first, single):
+                        self.assertEqual(row["state"], expected)
+                        self.assertIs(row["accepted"], False)
+                        self.assertIs(row["independentlyVerified"], False)
+                        self.assertIs(row["evidenceAvailable"], expected != "UNKNOWN")
+                    self.assertIs(neighbor["accepted"], True)
+                    self.assertIs(neighbor["independentlyVerified"], True)
+                    self.assertIs(neighbor["evidenceAvailable"], True)
+
     def test_evidence_batch_omits_only_the_requested_suffix_at_the_wire_limit(self):
         ids = [f"20261203-000000-omitted-fixture-{index:06x}" for index in range(20)]
         rows = [{"run_id": run_id, "state": "DONE", "accepted": True} for run_id in reversed(ids)]
