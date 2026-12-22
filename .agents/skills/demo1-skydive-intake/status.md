@@ -1,31 +1,36 @@
 # 현재 대화의 작업 상태
 
-현재 대화에 유일하게 연결된 기존 로컬 demo-1 `taskId`와 정확한 프로젝트 루트만 사용한다. 연결이 확인되지 않으면 작업 ID만 요청한다. 프로젝트와 현재 지시의 리비전을 대조하고 다른 위치나 이전 리비전의 기록은 현재 상태에 합치지 않는다.
+현재 대화에 유일하게 연결된 기존 로컬 demo-1 `taskId`만 사용한다. 연결이 모호하면 저널을 열지 않고 작업 ID만 요청한다. 다른 프로젝트, 유사 ID, 최근 작업이나 이전 저널로 대체하지 않는다. 대상이 비민감 로컬 저널인지 확실하지 않으면 읽지 않고 미확인으로 남긴다.
 
-`$workerScopeRequested`는 워커 범위 확인, `$nextRequested`는 사용자가 다음 단계 조회를 요청한 경우에만 설정한다. 문맥 검증 시 `task_context.locations(root, task)[3]`이 저널과 정확히 같은 작업 디렉터리로 확인돼야 `$taskLocationMatches`를 설정하고 그 아래 `context/current.json`을 `$pointer`로 쓴다. 위치가 다르거나 미확인이면 문맥 검증과 귀속을 생략한다.
+## 저장된 저널 한 번만 읽기
+
+셸에서 `SKILL.md`를 다시 열면 호스트가 스킬 로그를 쓸 수 있다. 이미 읽은 절차를 재사용한다. 조회 도구 자체에 자동 기록이 붙으면 추가 호출 없이 이미 받은 근거만 사용한다. 근거가 없으면 미확인으로 남긴다.
+
+`$task`에 확인한 ID를 넣고 작업자 조회를 요청받았을 때만 `$workerScopeRequested`를 참으로 둔다. 기본은 한 줄 요약, 작업자 조회는 같은 파일의 JSON 한 번으로 작업과 실행을 함께 확인한다. 아래 읽기 예시는 새 범위에서 실행하고 같은 호출 안에서 `$record`의 응답 항목만 골라 쓴다. 원문은 표시하거나 저장하지 않는다.
 
 ```powershell
+$root = 'C:\AbandonWare\demo-1\demo-1\src'
 $idPattern = '\A[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\z'
-if ($task -isnot [string] -or $task -cnotmatch $idPattern) { return }
-$summary = python -X utf8 -B scripts/work_journal.py status --root $root --task $task --compact
-if ($LASTEXITCODE -ne 0) { return }
-if ($workerScopeRequested) {
-    $worker = python -X utf8 -B scripts/work_journal.py status --root $root --task $task --json
-    if ($LASTEXITCODE -ne 0) { return }
-}
-if ($nextRequested) {
-    $plan = python -X utf8 -B scripts/work_journal.py resume --root $root --task $task
-    if ($LASTEXITCODE -ne 0) { return }
-}
-if ($taskLocationMatches -and $pointer -and (Test-Path -LiteralPath $pointer -PathType Leaf)) {
-    $context = python -X utf8 -B scripts/task_context.py verify --root $root --task $task --json
-    $verifyExit = $LASTEXITCODE
-    if ($verifyExit -ne 0) { return }
-}
+if ((Get-Location).Path -ine $root -or $task -isnot [string] -or $task -cnotmatch $idPattern) { return }
+$view = if ($workerScopeRequested) { '--json' } else { '--compact' }
+$record = python -I -S -X utf8 -B scripts/work_journal.py status --root $root --task $task $view
+if ($LASTEXITCODE -ne 0 -or -not $record) { return }
 ```
 
-저널 조회 성공은 `0`, 인수나 조회 오류는 `2`다. 워커 JSON은 해당 워커의 상태, 정확히 일치하는 `events[].step.runId`, 필요한 영수증 메타데이터만 골라 답한다. `runId`에도 같은 정규식을 쓴다. `resume`의 `ready`는 실행 여부 확인 후보다. 원문은 출력하지 않는다.
-문맥 `0 FRESH`는 저장 리비전과 기록된 대상·입력의 일치다. `10 STALE`은 불일치 또는 근거 부족, `20 CORRUPT`는 무결성이나 읽기 실패다. `$verifyExit`가 `0`이 아니면 의존 조회를 중단한다. 포인터가 없으면 문맥 미확인으로 표시한다. 손상 판단에는 별도의 무결성 근거가 필요하다. 최신 지시와 완료 여부는 별도 근거로 확인한다. 재검증이 필요하면 변경된 범위만 재검증해야 한다고 안내한다.
-같은 작업·리비전·실행의 로컬 수신 영수증만 확인한다. 원격 결과와 초안은 로컬 수신을 증명하지 않는다. 중복은 한 번만 세고 뒤늦은 이전 리비전은 이력으로, 같은 리비전의 불일치는 충돌로 표시한다. 늦게 도착한 영수증은 재실행을 승인하지 않는다. 파일을 쓰거나 변경하지 않는다.
+이 분기는 `load(..., locked=False)`로 `data/agent-handoff/codex-autonomy/<taskId>/journal.json`의 스키마와 ID를 확인한다. 기본 인수의 `load()`는 잠금 파일을 만들 수 있다. 종료 코드 0이고 반환된 ID가 대소문자까지 일치할 때만 쓴다. 오류(2), 빈 응답, 손상 또는 불일치는 미확인으로 끝낸다.
 
-상태 답변에는 상태, 확인한 근거, 다음 확인 한 가지를 적는다. 작업 개정 번호를 확인했으면 함께 적고, 근거가 없는 항목은 `미확인`으로 표시한다. 워커의 마지막 기록 상태는 그대로 적고, 실행 결과는 수신하지 않았음이 확인된 경우 `미수신`으로, 수신 여부를 확인할 수 없는 경우 `미확인`으로 별도 표시한다. 실행 결과 수신과 수락의 근거가 모두 없으면 다음 확인은 해당 실행 결과의 로컬 수신 여부 한 가지다. 확인 범위는 사용자 요청에 따른다. 사용자가 항목을 줄여 달라고 명시하면 그 범위를 따른다. 다음 확인을 안내할 때도 `resume` 조회는 다음 단계 조회를 요청받은 경우에만 실행한다. 연결이나 초안 단계에는 별도 요약을 덧붙이지 않는다. 예시로 “작업 개정 r3에서 D05의 마지막 기록은 실행 중입니다. 실행 결과 수신과 수락은 미확인입니다. 다음 확인은 D05 실행 결과의 로컬 수신 여부입니다.”라고 답한다.
+조회와 문맥 준비에서 큐·dispatch·Devin 상태 및 결과 API, 재조정, 재출격, 검증, 동기화, 기억 갱신과 파일 쓰기를 하지 않는다. `memsync tick --print`도 병합·수신 확인을 기록한다. `resume`, `task_context.py verify`와 `build`도 호출하지 않는다. 다음 단계를 물으면 이미 받은 같은 작업·리비전의 근거에서만 후보를 안내한다. 기존 `resume`의 `ready`는 검토 후보일 뿐 실행을 허가하지 않는다.
+
+기존 문맥 근거는 같은 작업 디렉터리와 리비전에 귀속될 때만 참고한다. `0 FRESH`는 당시 기록된 입력·대상의 일치, `10 STALE`은 불일치 또는 근거 부족, `20 CORRUPT`는 무결성 검사나 읽기 실패다. 이전 검사로 현재 일치나 완료를 단정하지 않는다. 근거가 없거나 유효하지 않으면 문맥 의존 판단은 미확인으로 남긴다.
+
+## 응답 근거
+
+- 정확한 `taskId`, 출처와 저장 시각(`journal.json`의 `updatedAtUtc`, 요약의 `updated=`), **이번 조회 갱신 없음**, 마지막 기록 상태, 다음 확인 한 가지를 적는다. 조회 시각이나 파일 수정 시각으로 저장 시각을 대신하지 않는다. 시각 누락·형식 오류·미래 시각은 시각 미확인이다.
+- 현재 지시와의 일치가 따로 확인된 리비전만 적는다. 더 새 지시나 기록이 있거나 유효 기간이 지난 경우 **오래된 기록**으로 구분한다. 최신 근거가 없으면 **최신성 미확인**이다. `in_progress`만으로 현재 실행 중이라고 판단하지 않는다.
+- 작업자 요청에서는 확인한 작업자와 `events[].step.runId`가 정확히 연결된 항목만 쓴다. 실행 ID도 위 형식으로 검사하고 대소문자까지 대조한다. 정확한 `runId`, 마지막 `step.state`와 해당 이벤트의 `at`을 표시한다. 작업자 이름이나 ID 접두사만으로 실행을 추정하지 않는다. 실행을 특정할 수 없으면 실행 상태는 미확인이다. 중복은 한 번만 세고 이전 리비전은 이력으로, 같은 리비전의 불일치는 충돌로 남긴다.
+- 로컬 결과 수신과 수락은 별개다. 같은 작업·리비전·실행의 확인된 로컬 영수증에만 근거하고 출처와 기록 시각을 함께 표시한다. `DONE`, 원격 결과나 초안만으로 수신·수락을 추정하지 않는다. 미수신 근거가 있을 때만 `미수신`으로 적는다. 늦은 영수증으로 재실행하지 않는다. 둘 다 미확인이면 다음 확인은 로컬 수신 여부 한 가지다.
+
+요청한 범위 안에서만 답한다. 예를 들어 다음과 같이 표시한다.
+
+> `taskId=sd-demo-01` · `journal.json` 저장 2026-12-22T10:00:00Z · 이번 조회 갱신 없음 · 최신성 미확인
+> D05의 `runId=run-05`는 같은 저널에 2026-12-22T09:59:00Z 기준 `ACTIVE`로 기록됐습니다. 로컬 수신과 수락은 미확인입니다. 다음 확인은 `run-05`의 로컬 수신 여부입니다.
