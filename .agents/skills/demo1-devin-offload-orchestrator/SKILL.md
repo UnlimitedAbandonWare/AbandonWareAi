@@ -7,6 +7,8 @@ description: "Use when Sol 6.2/Codex offloads scoped code, docs and tests throug
 
 첫 번째 Sol 6.2가 우선순위·설계·파일 범위와 인수 기준을 정한다. Devin은 독립 탐색·재현·구현·테스트를 맡고, 두 번째 Sol 6.2가 집중 검증·통합 및 최종 품질 판정을 맡는다. 20기는 최대 슬롯 상한이며 의존성이 풀리고 서로 겹치지 않는 작업만 관리형 큐에 제출한다. 상세 3–5단계·`advance` 재개 계약은 [references/fleet-workflow.md](references/fleet-workflow.md), JSON 스키마는 [references/offload-patterns.md](references/offload-patterns.md)를 따른다.
 
+Skydive `[SD접수] 상태 조회`에서는 아래 운영 절차를 시작하지 않고 [저장된 저널 조회](../demo1-skydive-intake/status.md)만 따른다. `devin_sub_status`의 단건·무인자 조회와 `devin_sub_result`는 `tick`을 호출할 수 있고, 단건은 전달 기록을 다시 저장할 수 있다. MCP `devin_sub_results_batch`와 CLI `collect-results`도 단건 결과를 반복 호출한다. 정확한 ID 목록을 받는 `batch_status`·`batch_result`는 큐를 진행하지 않지만 프로세스 상태까지 확인할 수 있다.
+
 ## Entry Points
 
 - 소규모(≤3): `scripts/devin_offload_cli.py` (`devin_sub.py` `delegate`/`status`/`result` 래퍼).
