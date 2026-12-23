@@ -38,28 +38,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conditional_local_git as gate  # noqa: E402
-from codex_git_inspect import (EXPERIENCE_TRAILERS, EXPERIENCE_VALUE_BYTES,  # noqa: E402
-                               experience_secret)
+from codex_git_inspect import (  # noqa: E402
+    DIFF_LINE, EXPERIENCE_TRAILERS, EXPERIENCE_VALUE_BYTES, MESSAGE_LABEL_KEYS,
+    REPEATED_TRAILERS, clean_experience_value, experience_secret, task_id_safe,
+)
 
 SCHEMA = "awx.agent-git-vibe-commit.v1"
 DEFAULT_STALE_LOCK_DAYS = gate.DEFAULT_STALE_LOCK_DAYS  # Legacy option compatibility.
 TASK_ID_LABEL = "Task-Id"
-TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 DOCTOR_TIMEOUT_SECONDS = 60
 PUBLISH_REVIEW_TIMEOUT_SECONDS = 180
-REPEATED_TRAILERS = {"Failed-Approach", "Pattern", "Follow-Up", "Report-Ref", "Metric-Delta"}
-_REPORT_REF_RE = re.compile(
-    r"^(?:docs/|portfolio/|\.ai-context/|scripts/|README\.md|AGENTS\.md)"
-    r"[A-Za-z0-9._/-]*(?::\d+(?:-\d+)?|#[A-Za-z0-9_.-]+)?$"
-)
 MAX_TRAILER_VALUES = 8
 MAX_EXPERIENCE_JSON_BYTES = 32768
 MAX_EXPERIENCE_SUMMARY_CHARS = 1200
-DIFF_LINE = re.compile(
-    r"(?im)^\s*(?:diff --git |@@ |--- [ab]/|\+\+\+ [ab]/|index [0-9a-f]{7,}\.\."
-    r"|(?:Changed-Files|Files|Modified-Files)\s*:)"
-)
-MESSAGE_LABEL_KEYS = {"reason", "verify", "constraint", "이유", "검증", "제약"}
 
 
 def emit(payload: dict, code: int) -> int:
@@ -97,7 +88,8 @@ def assess_lock(repo: Path, directory: Path, days: float) -> dict:
     return gate.assess_index_lock(repo, directory)
 
 
-def journal_note(repo: Path, task_id: str, text: str, *, commit: str | None = None) -> str:
+def journal_note(repo: Path, task_id: str, text: str, *, commit: str | None = None,
+                 ref: str | None = None) -> str:
     tool = Path(__file__).with_name("work_journal.py")
     if not tool.is_file():
         return "unavailable"
@@ -105,42 +97,13 @@ def journal_note(repo: Path, task_id: str, text: str, *, commit: str | None = No
             "--task", task_id, "--kind", "info", "--text", text]
     if commit is not None:
         argv += ["--commit", commit]
+    if ref is not None:
+        argv += ["--ref", ref]
     try:
         proc = subprocess.run(argv, capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return "failed:exec"
     return "ok" if proc.returncode == 0 else f"failed:{proc.returncode}"
-
-
-def task_id_safe(task_id: str) -> bool:
-    """Trailer id must be a bounded token and never match a secret pattern."""
-    return bool(TASK_ID_RE.fullmatch(task_id)) and not experience_secret(task_id)
-
-
-def _clean_trailer(value: str) -> str:
-    if not isinstance(value, str) or DIFF_LINE.search("\n".join(value.splitlines())):
-        raise ValueError("invalid-experience-trailer")
-    clean = " ".join("".join(c if c.isprintable() else " " for c in value).split())
-    if DIFF_LINE.search(clean):
-        raise ValueError("invalid-experience-trailer")
-    if experience_secret(value) or experience_secret(clean):
-        raise ValueError("experience-trailer-secret")
-    try:
-        size = len(clean.encode("utf-8"))
-    except UnicodeError:
-        raise ValueError("invalid-experience-trailer") from None
-    if not clean or size > EXPERIENCE_VALUE_BYTES:
-        raise ValueError("invalid-experience-trailer")
-    return clean
-
-
-def _validate_trailer_value(key: str, clean: str) -> str:
-    if key == "Report-Ref":
-        if ("\\" in clean or ".." in clean or clean.startswith("/")
-                or any(p in clean.lower() for p in (".env", ".secret", "auth.json", "var/", "__patch_drop__/"))
-                or not _REPORT_REF_RE.fullmatch(clean)):
-            raise ValueError("invalid-experience-trailer")
-    return clean
 
 
 def _canonical_experience_key(key: str) -> str | None:
@@ -214,7 +177,7 @@ def _experience_options(args) -> dict[str, list[str]]:
             if canonical in (None, TASK_ID_LABEL) or canonical in supplied:
                 raise ValueError("invalid-experience-json")
             values = value if isinstance(value, list) and canonical in REPEATED_TRAILERS else [value]
-            supplied[canonical] = [_validate_trailer_value(canonical, _clean_trailer(item)) for item in values]
+            supplied[canonical] = [clean_experience_value(canonical, item) for item in values]
 
     trailers = {TASK_ID_LABEL: [args.task_id]} if args.task_id else {}
     for key in EXPERIENCE_TRAILERS[1:]:
@@ -222,9 +185,9 @@ def _experience_options(args) -> dict[str, list[str]]:
         values = supplied.get(key, [])
         if cli is not None:
             if key in REPEATED_TRAILERS:
-                values += [_validate_trailer_value(key, _clean_trailer(item)) for item in cli]
+                values += [clean_experience_value(key, item) for item in cli]
             else:
-                values = [_validate_trailer_value(key, _clean_trailer(cli))]
+                values = [clean_experience_value(key, cli)]
         if len(values) > MAX_TRAILER_VALUES:
             raise ValueError("too-many-experience-trailers")
         if values:
@@ -246,7 +209,7 @@ def _message_with_experience(repo: Path, message: Path, trailers: dict[str, list
     parsed_text = parsed.stdout.decode("utf-8", "replace")
     if experience_secret(parsed_text):
         raise ValueError("experience-trailer-secret")
-    existing: set[tuple[str, str]] = set()
+    existing: dict[str, set[str]] = {}
     has_trailer_block = False
     for trailer_line in parsed_text.splitlines():
         trailer_key, _sep, trailer_val = trailer_line.partition(":")
@@ -257,16 +220,22 @@ def _message_with_experience(repo: Path, message: Path, trailers: dict[str, list
             has_trailer_block = True
         canonical = _canonical_experience_key(trailer_key.strip()) if _sep else None
         if canonical is not None:
-            existing.add((canonical, " ".join(trailer_val.split())))
+            value = clean_experience_value(canonical, trailer_val)
+            if canonical == TASK_ID_LABEL and not task_id_safe(value):
+                raise ValueError("invalid-experience-trailer")
+            existing.setdefault(canonical, set()).add(value)
+    for key in existing.keys() | trailers.keys():
+        if key not in REPEATED_TRAILERS and len(existing.get(key, set()) | set(trailers.get(key, []))) > 1:
+            raise ValueError("conflicting-experience-trailers")
     if not trailers:
         return None
     lines = []
     for key, values in trailers.items():
         for value in values:
-            identity = (key, value)
-            if identity not in existing:
+            known = existing.setdefault(key, set())
+            if value not in known:
                 lines.append(f"{key}: {value}")
-                existing.add(identity)
+                known.add(value)
     if not lines:
         return None
     separator = "\n" if has_trailer_block else "\n\n"

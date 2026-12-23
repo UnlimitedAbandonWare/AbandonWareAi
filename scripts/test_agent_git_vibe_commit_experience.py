@@ -47,8 +47,9 @@ def test_commit_candidate_round_trips_existing_and_new_trailers_and_journal(comm
     recorded = []
     messages = []
 
-    def simulated_commit(repo, path, paths, *, allow_noop):
+    def simulated_commit(repo, path, paths, *, allow_noop, task_id):
         assert repo == history.root and paths == ["owned.txt"] and allow_noop
+        assert task_id == "journal-task"
         messages.append(path)
         raw = path.read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf")
@@ -177,6 +178,15 @@ def test_existing_matching_experience_trailer_is_not_duplicated(commit_args):
     assert body is not None
     assert body.count("Pattern: bounded parsing") == 1
     assert body.rstrip().endswith("Agent: CLI")
+
+
+def test_conflicting_singleton_trailer_defers(commit_args, capsys):
+    _, message, argv = commit_args
+    with message.open("a", encoding="utf-8") as handle:
+        handle.write("Task-Id: earlier-task\n")
+    assert vibe.main([*argv, "--task-id", "different-task", "--dry-run"]) != 0
+    row = json.loads(capsys.readouterr().out)
+    assert row["deferred"] == "conflicting-experience-trailers"
 
 
 @pytest.mark.parametrize("flag", ["--failed-approach", "--pattern", "--follow-up", "--agent", "--acceptance"])
