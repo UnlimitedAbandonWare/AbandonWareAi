@@ -1,6 +1,6 @@
 ---
 name: demo1-swe21-sol-orchestrator
-description: Coordinate a managed Devin and SOL fleet, or resume a demo-1 development task between Antigravity and Codex using a manual Orchestra handoff.
+description: Coordinate a managed Devin and SOL fleet, or resume/delegate a demo-1 development task (아까 하던 거 이어서, 솔이랑 데빈한테 나눠서 직접 고쳐 줘) between Antigravity and Codex using a manual Orchestra handoff.
 ---
 
 # SWE-2.1 and Sol fleet recovery
