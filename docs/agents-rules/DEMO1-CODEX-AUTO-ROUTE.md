@@ -16,7 +16,7 @@ Desktop 훅이 `Use devin_sub`를 안내하면 현재 SOL 세션이 계획·검�
 3. **[Tight Supervision]**: `auto_route.cmd wait <route_id> --timeout 1500 --poll 30 --cancel-on-timeout` (또는 status 주기적 확인)로 하위 에이전트의 진행 phase(DISPATCH→RUNNING→REVIEW→DONE)를 능동적으로 관제. 도구 시간제한 끊김 시 동일 wait 재실행.
 -->
 2. **[Dispatch]**: `C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd route --text-file <그 파일>` 실행하여 하위 에이전트(Devin 또는 Codex)에 배정.
-3. **[Tight Supervision]**: 같은 실행 ID의 `status` 또는 `auto_route.cmd wait <route_id> --timeout <관찰창_초> --poll 30`으로 진행을 확인한다. 관찰창이 끝나면 같은 ID로 계속하고 부모의 인수 조건으로 완료를 판단한다.
+3. **[Tight Supervision]**: 같은 실행 ID의 `status` 또는 `C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd wait <route_id> --timeout <관찰창_초> --poll 30`으로 진행을 확인한다. 관찰창이 끝나면 같은 ID로 계속하고 부모의 인수 조건으로 완료를 판단한다.
 4. **[UAW Circuit Breaker]**: Devin이 `ESCALATE: needs-shell` 또는 정체 시 상태기계가 Codex(`gpt-6.2-sol`, `ultra`) 후속으로 자동 전환(Dawn Bypass); 401/403/429는 BLOCKED_AUTH로 즉각 차단.
 5. **[Review & Synthesis]**: 하위 에이전트 산출물(Devin result.md / diff)을 Codex 본체가 직접 확인하거나 SOL 6.2 (`gpt-6.2-sol`, `ultra`)로 최종 검수한 뒤 결론 첫 줄 + 한 줄 요약 + `말로: 「...」`로 한국어 최종 보고.
 
