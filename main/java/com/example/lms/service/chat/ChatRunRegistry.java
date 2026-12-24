@@ -1278,7 +1278,7 @@ public class ChatRunRegistry {
 
     private static final java.util.Set<String> PINNED_MILESTONE_EVENTS = java.util.Set.of(
             "TASK_STARTED", "PLAN_UPDATED", "EVIDENCE_FOUND", "FILE_CHANGED",
-            "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
+            "SEARCH_STARTED", "SEARCH_COMPLETED", "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
 
     private static void appendExecutionEventUnderGate(Run run, ChatStreamEvent.ExecutionEventSignal signal) {
         if (signal == null) return;
@@ -2146,6 +2146,32 @@ public class ChatRunRegistry {
         }
     }
 
+    private void cancelOpenSearchesUnderGate(Run run) {
+        // Match only committed operations on this run. Local cancellation says nothing about remote HTTP.
+        var open = new java.util.LinkedHashSet<String>();
+        for (var event : run.executionEvents) {
+            if (!"retrieval:rag".equals(event.actorId()) || event.operationIdHash() == null) continue;
+            if ("SEARCH_STARTED".equals(event.eventType())) open.add(event.operationIdHash());
+            if ("SEARCH_COMPLETED".equals(event.eventType())) open.remove(event.operationIdHash());
+        }
+        for (String operation : open) {
+            var signal = new ChatStreamEvent.ExecutionEventSignal(
+                    "SEARCH_COMPLETED", "CANCELLED", "retrieval:rag", operation,
+                    null, null, run.cancellationAcceptedAtEpochMs, null, null, "cancelled", null, null, null);
+            var payload = ChatStreamEvent.status(ChatStreamEvent.StatusSignal.of(
+                    "rag", "search_cancelled", "검색을 취소했습니다.", null, null, false)).withExecutionEvent(signal);
+            long previous = run.nextFrameSeq;
+            var event = buildStampedEventUnderGate(run,
+                    ServerSentEvent.<ChatStreamEvent>builder(payload).event(payload.type()).build(), ++run.nextFrameSeq);
+            if (run.sink.tryEmitNext(event).isSuccess()) {
+                recordFinalizedStampedSeqUnderGate(run, previous + 1);
+                commitEmittedFrameUnderGate(run, event, previous + 1);
+            } else {
+                run.nextFrameSeq = previous;
+            }
+        }
+    }
+
     private void finishCancellation(Run run) {
         synchronized (run.gate) {
             if (run.status != Status.CANCELLING || run.terminalWriteInProgress
@@ -2156,6 +2182,7 @@ public class ChatRunRegistry {
                 if (!run.terminalEventClaimed) {
                     run.terminalEventClaimed = true;
                     boolean terminalEvidenceEmitted = false;
+                    cancelOpenSearchesUnderGate(run);
                     for (ServerSentEvent<ChatStreamEvent> event : terminalEvidence) {
                         if (event == null) continue;
                         long existingSeq = parseFrameSeq(event.id());

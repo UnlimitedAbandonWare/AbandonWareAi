@@ -15,11 +15,11 @@ import tempfile
 import time
 import uuid
 
-from agent_git_vibe_commit import task_id_safe
+from agent_git_vibe_commit import journal_note, task_id_safe
 from central_exec_coordinator import CoordError, Store
 from conditional_local_git import DEFAULT_LOCK_WAIT_MS, LOCK_WAIT_POLL_SECONDS
 from git_auto_commit_policy import (
-    CycleError, MAX_DELETIONS, MAX_PATHS, emit, exact_root, format_commit_message, gate, git,
+    CycleError, MAX_DELETIONS, MAX_PATHS, OID, emit, exact_root, format_commit_message, gate, git,
     area, git_text, infer_verify_commands, postimages, run, safe_regular, selectable, tool_json,
     valid_path, write_json,
 )
@@ -247,12 +247,27 @@ def commit(repo, args, paths, message, receipt):
     sha = result.get("committed") or (result.get("detail") or {}).get("commit")
     receipt.update(committed=sha, helperExit=code,
                    foreignStagingPreserved=result.get("foreignStagingPreserved"),
-                   journalNote=result.get("journalNote"))
+                   journalNote=result.get("journalNote"),
+                   journalNoteExperience=result.get("journalNoteExperience"))
     if code or result.get("outcome") not in {"committed", "noop"}:
         # A post-commit failure can already have advanced HEAD. Retain that SHA.
         raise CycleError("commit-recorded-needs-reconciliation" if sha else
                          result.get("deferred", "commit-helper-deferred"))
     receipt["outcome"] = result["outcome"]
+
+
+def _link_verification_receipt(repo, task_id, receipt):
+    """Link the persisted audit to its exact commit, even if publication stopped."""
+    sha = receipt.get("committed")
+    ref = receipt["receipt"]
+    rows = receipt["verification"]
+    if (not isinstance(sha, str) or not OID.fullmatch(sha) or not task_id_safe(task_id)
+            or not rows or len(rows) != receipt.get("verificationCount")
+            or not receipt.get("verificationCompletedAtUtc")
+            or any(type(row.get("exit")) is not int or row["exit"] != 0 for row in rows)):
+        return
+    receipt["journalNoteVerification"] = journal_note(
+        repo, task_id, f"AUTO:verification-receipt committed={sha}", commit=sha, ref=ref)
 
 
 def publish_if_requested(repo, args, receipt):
@@ -390,6 +405,8 @@ def main(argv=None):
     receipt = {"schemaVersion": SCHEMA, "runId": uuid.uuid4().hex,
                "startedAtUtc": datetime.now(timezone.utc).isoformat(), "dryRun": args.dry_run,
                "verification": [], "paths": [], "committed": None, "deferred": None}
+    if task_id_safe(args.task_id):
+        receipt["taskId"] = args.task_id
     log = None
     code = 0
     try:
@@ -426,6 +443,8 @@ def main(argv=None):
         except OSError:
             receipt.update(outcome="deferred", deferred="audit-write-failed")
             code = 2
+        else:
+            _link_verification_receipt(repo, args.task_id, receipt)
     return emit(receipt, code)
 
 

@@ -12,6 +12,7 @@ import com.example.lms.ensemble.DiverseSamplingOrchestrator;
 import com.example.lms.ensemble.PreparedContextPacket;
 import com.example.lms.llm.DynamicChatModelFactory;
 import com.example.lms.llm.ModelRuntimeHealthTracker;
+import com.example.lms.orchestration.OrchestrationSignals;
 import com.example.lms.prompt.PromptContext;
 import com.example.lms.service.chat.ChatRunRegistry;
 import dev.langchain4j.data.message.AiMessage;
@@ -381,6 +382,186 @@ class ChatWorkflowDynamicRagRoutingTest {
     }
 
     @Test
+    void currentLegacyWireEvidenceCorrectsAnEmptyRetrievalSummary() {
+        try {
+            TraceStore.put("requestId", "hash:111111111111");
+            TraceStore.put("chat.subsystem.legacyWebState", "EXECUTED_NO_EVIDENCE");
+            TraceStore.put("web.naver.filter.runs", List.of(legacyWireReceipt("naver",
+                    "hash:111111111111", 200, 2, "NONE")));
+
+            recordLegacyProviderState(List.of());
+
+            assertEquals("VERIFIED_OK", TraceStore.get("chat.subsystem.legacyWebState"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void currentLegacyWireEvidenceKeepsResidualProviderFailureVisible() {
+        try {
+            TraceStore.put("requestId", "hash:111111111111");
+            TraceStore.put("chat.subsystem.legacyWebState", "EXECUTED_NO_EVIDENCE");
+            TraceStore.put("web.naver.filter.runs", List.of(legacyWireReceipt("naver",
+                    "hash:111111111111", 200, 2, "NONE")));
+            TraceStore.put("web.brave.attempt.runs", List.of(legacyWireReceipt("brave",
+                    "hash:111111111111", 429, 0, "HTTP_429")));
+
+            recordLegacyProviderState(List.of());
+
+            assertEquals("PARTIAL_WITH_RESIDUAL_FAILURE", TraceStore.get("chat.subsystem.legacyWebState"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void currentLegacyWireFailuresRemainVisibleWithoutPromptEvidence() {
+        try {
+            TraceStore.put("requestId", "hash:111111111111");
+            TraceStore.put("chat.subsystem.legacyWebState", "EXECUTED_NO_EVIDENCE");
+            TraceStore.put("web.naver.filter.runs", List.of(legacyWireReceipt("naver",
+                    "hash:111111111111", 503, 0, "PROVIDER_ERROR")));
+
+            recordLegacyProviderState(List.of());
+
+            assertEquals("EXECUTION_FAILED", TraceStore.get("chat.subsystem.legacyWebState"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
+    void foreignAndFilteredLegacyReceiptsCannotTurnCombinedDocsIntoProviderSuccess() {
+        var combined = Content.from(TextSegment.from("Combined web result",
+                Metadata.from(Map.of("url", "https://example.org/about"))));
+        try {
+            TraceStore.put("requestId", "hash:111111111111");
+            TraceStore.put("webSearch.resultState", "ok");
+            TraceStore.put("web.naver.filter.runs", List.of(
+                    legacyWireReceipt("naver", "hash:222222222222", 200, 2, "NONE"),
+                    legacyWireReceipt("naver", "hash:111111111111", 200, 0, "FILTER_ZERO")));
+            TraceStore.put("web.brave.attempt.runs", List.of(
+                    legacyWireReceipt("codex", "hash:111111111111", 200, 2, "OK")));
+
+            recordLegacyProviderState(List.of(combined));
+
+            assertEquals("EXECUTED_NO_EVIDENCE", TraceStore.get("chat.subsystem.legacyWebState"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    private static Map<String, Object> legacyWireReceipt(String provider, String requestId,
+            int httpStatus, int afterFilterCount, String failureClass) {
+        return Map.of("provider", provider, "requestId", requestId, "searchExecutionId", "hash:333333333333",
+                "providerAttemptId", "hash:444444444444", "clientAttemptObserved", true, "providerReceiptObserved", true,
+                "httpStatus", httpStatus, "afterFilterCount", afterFilterCount, "failureClass", failureClass);
+    }
+
+    private static void recordLegacyProviderState(List<Content> docs) {
+        var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "UNVERIFIED",
+                "grounded_web_unverified_release", true, false, false);
+        ChatWorkflow.recordAnswerSubsystemStates(true, false, List.of(), List.of(), docs, true,
+                List.of(), release, false, false, true);
+    }
+
+    @Test
+    void initialSearchTerminalReportsResidualFailureWithReturnedEvidence() {
+        var runs = testRunRegistry();
+        var owner = runs.beginOrJoin(204L).context();
+        var stages = new java.util.ArrayList<String>();
+        owner.observeRagStages(signal -> stages.add(signal.code()));
+        var web = Content.from(TextSegment.from("Industrial sensors",
+                Metadata.from(Map.of("url", "https://example.org/about"))));
+        try (var binding = ChatRunExecutionContext.bind(owner)) {
+            TraceStore.put("chat.subsystem.legacyWebState", "BUDGET_EXHAUSTED");
+            TraceStore.put("chat.subsystem.codexWebState", "VERIFIED_OK");
+            TraceStore.put("web.codex.sourcesCount", 1);
+            ChatWorkflow.reportInitialSearchTerminal(true, false, List.of(web), List.of());
+            TraceStore.put("chat.subsystem.codexWebState", "SKIPPED_BY_POLICY");
+            ChatWorkflow.reportInitialSearchTerminal(true, false, List.of(), List.of());
+            TraceStore.put("chat.subsystem.legacyWebState", "EXECUTED_NO_EVIDENCE");
+            ChatWorkflow.reportInitialSearchTerminal(true, false, List.of(), List.of());
+            assertEquals(List.of("source_search_partial", "source_search_failed", "source_search_completed"), stages);
+        } finally {
+            TraceStore.clear();
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void escapedInitialRetrievalFailureClosesOnlyAnObservedSearchAndPreservesTheCause() {
+        var runs = testRunRegistry();
+        var owner = runs.beginOrJoin(205L).context();
+        var stages = new java.util.ArrayList<String>();
+        var failure = new IllegalStateException("fixture retrieval failure");
+        owner.observeRagStages(signal -> stages.add(signal.code()));
+        var signals = new OrchestrationSignals(false, false, false, false, false, false, false,
+                false, "fixture", false, 0.0, List.of());
+        var vector = new ChatVectorRetrievalStep.Request("fixtures", true, false, false,
+                List.of(), false, () -> true, false, () -> null, "software", () -> "software", signals, null);
+        try (var binding = ChatRunExecutionContext.bind(owner)) {
+            assertSame(failure, assertThrows(IllegalStateException.class,
+                    () -> ChatWorkflow.runInitialRetrieval(() -> { throw failure; })));
+            assertTrue(stages.isEmpty());
+            assertSame(failure, assertThrows(IllegalStateException.class,
+                    () -> ChatWorkflow.runInitialRetrieval(() -> ChatVectorRetrievalStep.run(
+                            vector, () -> query -> { throw failure; }))));
+            assertEquals(List.of("source_search_started", "source_search_failed"), stages);
+        } finally {
+            TraceStore.clear();
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void cancelledInitialRetrievalLeavesSearchClosureWithTheRun() {
+        var runs = testRunRegistry();
+        var owner = runs.beginOrJoin(206L).context();
+        var stages = new java.util.ArrayList<String>();
+        var cancellation = new CancellationException("fixture retrieval cancelled");
+        var failure = new IllegalStateException("fixture retrieval stopped after revocation");
+        owner.observeRagStages(signal -> stages.add(signal.code()));
+        try (var binding = ChatRunExecutionContext.bind(owner)) {
+            ChatRunExecutionContext.reportRagStage("source_search_started", "source search started");
+            assertSame(cancellation, assertThrows(CancellationException.class,
+                    () -> ChatWorkflow.runInitialRetrieval(() -> { throw cancellation; })));
+            assertTrue(runs.cancelExact(206L, owner.clientToken()));
+            assertSame(failure, assertThrows(IllegalStateException.class,
+                    () -> ChatWorkflow.runInitialRetrieval(() -> { throw failure; })));
+            assertEquals(List.of("source_search_started"), stages);
+        } finally {
+            TraceStore.clear();
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void orchestrationModeAndAnswerApprovalDoNotImplyAgentExecution() {
+        var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "APPROVE",
+                "verification_passed", true, false, true);
+        try {
+            TraceStore.put("orch.mode", "NORMAL");
+            ChatWorkflow.recordAnswerSubsystemStates(false, false, List.of(), List.of(), List.of(),
+                    false, List.of(), release, false, false, true);
+            assertEquals("SKIPPED_BY_POLICY", TraceStore.get("chat.subsystem.agentOrchState"));
+
+            TraceStore.put("rag.dynamic.agentCalls", 1);
+            ChatWorkflow.recordAnswerSubsystemStates(false, false, List.of(), List.of(), List.of(),
+                    false, List.of(), release, false, false, true);
+            assertEquals("EXECUTED_NO_EVIDENCE", TraceStore.get("chat.subsystem.agentOrchState"));
+
+            TraceStore.put("chat.agentOrch.verifyVerdict", "PASS");
+            ChatWorkflow.recordAnswerSubsystemStates(false, false, List.of(), List.of(), List.of(),
+                    false, List.of(), release, false, false, true);
+            assertEquals("VERIFIED_OK", TraceStore.get("chat.subsystem.agentOrchState"));
+        } finally {
+            TraceStore.clear();
+        }
+    }
+
+    @Test
     void novaTimeoutFallbackAndTerminalAuthFailureRemainDistinct() {
         var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "APPROVE",
                 "verification_passed", true, false, true);
@@ -520,27 +701,28 @@ class ChatWorkflowDynamicRagRoutingTest {
     }
 
     @Test
-    void orchestrationNeedsAnObservedPassOrReleaseApproval() {
+    void orchestrationNeedsAnObservedExecutionAndPass() {
         var release = new ChatWorkflow.FinalVerificationReleaseDecision("Answer", "UNVERIFIED",
                 "grounded_web_unverified_release", true, false, false);
         try {
-            var method = "agentOrchestrationState";
             TraceStore.put("orch.mode", "agentic");
             TraceStore.put("chat.agentOrch.verifyVerdict", "PASS");
-            assertEquals("EXECUTED_NO_EVIDENCE",
-                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            assertAgentState("SKIPPED_BY_POLICY", release);
             TraceStore.put("rag.dynamic.agentCalls", 1);
-            assertEquals("VERIFIED_OK",
-                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            assertAgentState("VERIFIED_OK", release);
             TraceStore.put("chat.agentOrch.verifyVerdict", "PARTIAL");
-            assertEquals("EXECUTED_NO_EVIDENCE",
-                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            assertAgentState("EXECUTED_NO_EVIDENCE", release);
             TraceStore.put("tool.invoke.receipts", List.of(Map.of()));
-            assertEquals("EXECUTED_NO_EVIDENCE",
-                    ReflectionTestUtils.invokeMethod(ChatWorkflow.class, method, release, true, false).toString());
+            assertAgentState("EXECUTED_NO_EVIDENCE", release);
         } finally {
             TraceStore.clear();
         }
+    }
+
+    private static void assertAgentState(String expected, ChatWorkflow.FinalVerificationReleaseDecision release) {
+        ChatWorkflow.recordAnswerSubsystemStates(false, false, List.of(), List.of(), List.of(),
+                false, List.of(), release, false, false, true);
+        assertEquals(expected, TraceStore.get("chat.subsystem.agentOrchState"));
     }
 
     private static ProductAgentRegistry internalRegistry(ProductAgent nova, String kind) {

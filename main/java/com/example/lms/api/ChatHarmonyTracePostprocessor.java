@@ -258,7 +258,9 @@ final class ChatHarmonyTracePostprocessor {
             String shaped = firstUserFacingSentences(body, requestedSentenceCount, userQuery,
                     evidenceFallback, finalEvidence);
             if (shaped != null && !shaped.isBlank()) {
-                String label = notice.startsWith("> ⚠️ 주의") ? "[일반 지식 · 외부 근거 미확인] "
+                String label = notice.startsWith(com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO)
+                        ? "[일반 지식 · 외부 근거 미확인 · 정보가 틀릴 수 있음] "
+                        : notice.startsWith("> ⚠️ 주의") ? "[일반 지식 · 외부 근거 미확인] "
                         : "[General knowledge · externally unverified] ";
                 String result = label + shaped;
                 traceShape(meta, true, "bounded_general_knowledge_notice",
@@ -915,6 +917,8 @@ final class ChatHarmonyTracePostprocessor {
                 && !"evidence_unverified_release".equals(reason)) return "";
         String ko = "> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식(Parametric Knowledge)을 바탕으로 작성된 답변입니다. 최신 사실이나 공식 발표는 반드시 1차 출처를 직접 확인해 주세요.\n\n";
         String en = "> ⚠️ Note: This explanation is based on general model knowledge. Check current facts against primary sources.\n\n";
+        String currentKo = com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO + "\n\n";
+        if (text.startsWith(currentKo)) return currentKo;
         if (text.startsWith(ko)) return ko;
         if (text.startsWith(en)) return en;
         return "";

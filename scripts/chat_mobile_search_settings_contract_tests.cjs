@@ -230,7 +230,7 @@ function storage() {
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly = false,
-  overrides = {}, sources = {}, surface, templateMode = "AUTO" }) {
+  overrides = {}, sources = {}, surface, templateMode = "AUTO", hasTrace = false }) {
   const doc = document_();
   doc.body = node("body");
   doc.body.dataset.chatSurface = surface;
@@ -256,6 +256,7 @@ function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly =
   const statusEl = place("p", "chat-defaults-status");
   const send = place("button", "sendBtn");
   const input = place("textarea", "messageInput", { value: "draft" });
+  const trace = hasTrace ? place("input", "chatTraceToggle", { type: "checkbox" }) : null;
   model.options = [{ value: "id-2" }, { value: "id-9" }];
   mode.options = ["preferred", "strict", "auto", "oauth_api"].map(value => ({ value }));
   exec.options = ["AUTO", "STRIKE", "SELF_ASK"].map(value => ({ value, defaultSelected: value === templateMode }));
@@ -265,6 +266,7 @@ function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly =
   const localStorage = storage();
   for (const [key, value] of Object.entries(sessionEntries)) sessionStorage.setItem(key, value);
   const calls = [];
+  const listeners = {};
   const snapshot = {
     revision: 0, hash: "a".repeat(64), defaultsVersion: "test", overrides: { ...overrides },
     effective: { ...effective }, factoryDefaults: effective,
@@ -273,7 +275,7 @@ function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly =
   };
   const win = {
     document: doc, sessionStorage, localStorage, Event, CustomEvent,
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, callback) { listeners[type] = callback; }, removeEventListener() {},
     fetch: async (url, options = {}) => {
       const payload = options.body && JSON.parse(options.body);
       calls.push({ url, method: options.method || "GET", payload });
@@ -288,7 +290,7 @@ function bridgeHarness({ effective, scope, sessionEntries = {}, ownerScopeOnly =
     }
   };
   return { doc, win, model, mode, exec, search, rag, rescue, naverBrave,
-    save, statusEl, send, input, sessionStorage, localStorage, calls, snapshot };
+    save, statusEl, send, input, trace, sessionStorage, localStorage, calls, snapshot, listeners };
 }
 
 function continuityHarness({ ownerScope = "scope-1", sessionId = null, record = null } = {}) {
@@ -340,6 +342,97 @@ function chooseExecution(h, value) {
   h.exec.value = value;
   h.exec.dispatchEvent({ type: "change", isTrusted: true });
 }
+
+test('same-owner settings recheck leaves an enabled trace usable during ordinary session notification', async () => {
+  const h = bridgeHarness({ ...homepage, hasTrace: true, sessionEntries: { [CURRENT_KEY]:'42' } });
+  h.model.value = 'id-2';
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.trace.checked, true);
+  const changes = [];
+  h.trace.addEventListener('change', () => changes.push(h.trace.checked));
+  let resolve;
+  const fetch = h.win.fetch;
+  h.win.fetch = (...args) => new Promise(done => { resolve = () => done(fetch(...args)); });
+  h.doc.dispatchEvent(new CustomEvent('brain-state:session', {detail:{sessionId:'42'}}));
+  assert.equal(h.trace.checked, true);
+  assert.equal(h.model.dataset.awxSettingsReady, 'ready');
+  assert.equal(h.send.disabled, false);
+  resolve();
+  await tick();
+  assert.equal(h.trace.disabled, false);
+  assert.deepEqual(changes, []);
+});
+
+test('unknown owner or failed read closes diagnostics and explains why', async () => {
+  const missing = bridgeHarness({ ...homepage, scope: undefined, hasTrace: true });
+  installBridge(missing.win);
+  await tick();
+  assert.equal(missing.trace.checked, false);
+  assert.equal(missing.trace.disabled, true);
+  assert.equal(missing.trace.dataset.tracePreference, 'unavailable');
+  assert.match(missing.trace.title, /권한/);
+
+  const h = bridgeHarness({ ...homepage, hasTrace: true, sessionEntries: { [CURRENT_KEY]:'42' } });
+  h.model.value = 'id-2';
+  installBridge(h.win);
+  await tick();
+  h.win.fetch = async () => { throw new Error('synthetic transport failure'); };
+  h.doc.dispatchEvent(new CustomEvent('brain-state:session', {detail:{sessionId:'42'}}));
+  assert.equal(h.trace.checked, true);
+  await tick();
+  assert.equal(h.trace.checked, false);
+  assert.equal(h.trace.dataset.tracePreference, 'unavailable');
+  assert.match(h.trace.title, /확인하지 못/);
+  assert.equal(h.model.dataset.awxSettingsReady, 'ready');
+});
+
+test('a delayed old trace preference cannot replace a newer owner or explicit OFF', async () => {
+  const h = bridgeHarness({ ...homepage, hasTrace: true, sessionEntries:{[CURRENT_KEY]:'42'} });
+  installBridge(h.win);
+  await tick();
+  const changes = [];
+  h.trace.addEventListener('change', event => changes.push(Boolean(event.detail?.traceOwnerReset)));
+  const older = structuredClone(h.snapshot);
+  let releaseOld;
+  const fetch = h.win.fetch;
+  h.win.fetch = () => new Promise(resolve => { releaseOld = () => resolve({ok:true, redirected:false, json:async()=>older}); });
+  h.doc.dispatchEvent(new CustomEvent('brain-state:session', {detail:{sessionId:'42'}}));
+  h.snapshot.ownerScopeId = 'f'.repeat(64);
+  h.snapshot.overrides.chatTraceEnabled = false;
+  h.win.fetch = fetch;
+  h.doc.dispatchEvent(new CustomEvent('brain-state:session', {detail:{sessionId:'42'}}));
+  await tick();
+  releaseOld();
+  await tick();
+  assert.equal(h.trace.checked, false);
+  assert.equal(h.trace.dataset.tracePreference, 'verified');
+  assert.deepEqual(changes, [true]);
+  assert.equal(h.calls.filter(call => call.method === 'PATCH').length, 0);
+});
+
+test('a genuine OFF is saved through a same-owner session notification and reverified after tab restore', async () => {
+  const h = bridgeHarness({ ...homepage, hasTrace: true, sessionEntries:{[CURRENT_KEY]:'42'} });
+  installBridge(h.win);
+  await tick();
+  assert.equal(h.trace.checked, true);
+  h.trace.checked = false;
+  h.trace.dispatchEvent({type:'change', bubbles:true});
+  h.doc.dispatchEvent(new CustomEvent('brain-state:session', {detail:{sessionId:'42'}}));
+  assert.equal(h.trace.checked, false);
+  await tick();
+  const patches = h.calls.filter(call => call.method === 'PATCH');
+  assert.equal(patches.length, 1);
+  assert.deepEqual(patches[0].payload.set, {chatTraceEnabled:false});
+  assert.equal(patches[0].payload.expectedOwnerScopeId, homepage.scope);
+  h.listeners.pagehide();
+  assert.equal(h.trace.dataset.tracePreference, 'checking');
+  h.listeners.pageshow({persisted:true});
+  await tick();
+  assert.equal(h.trace.dataset.tracePreference, 'verified');
+  assert.equal(h.trace.checked, false);
+  assert.equal(h.trace.disabled, false);
+});
 
 test("the homepage keeps the template strategy when server AUTO is inherited and writes nothing on load", async () => {
   assert.match(chatUi, /<option value="AUTO" selected\b[^>]*>자동<\/option>/);

@@ -73,6 +73,24 @@ class OrchestratorTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.repo = make_repo(Path(self.tmp.name) / "repo")
 
+    def test_audit_journal_failure_keeps_commit_and_original_verification_reference(self):
+        sha = "a" * 40
+        ref = f"var/git-autocommit/runs/{'b' * 32}.json"
+        receipt = {"committed": sha, "receipt": ref, "verificationCount": 1,
+                   "verificationCompletedAtUtc": "2026-12-21T00:00:00+00:00",
+                   "verification": [{"ordinal": 1, "exit": 0}]}
+        with patch.object(orchestrator, "journal_note", return_value="failed:2") as journal:
+            orchestrator._link_verification_receipt(self.repo, "fixture-auto", receipt)
+            journal.assert_called_once_with(self.repo, "fixture-auto",
+                                            f"AUTO:verification-receipt committed={sha}",
+                                            commit=sha, ref=ref)
+        self.assertEqual(receipt["committed"], sha)
+        self.assertEqual(receipt["journalNoteVerification"], "failed:2")
+        failed_run = {**receipt, "verification": [{"ordinal": 1, "exit": 1}]}
+        with patch.object(orchestrator, "journal_note") as journal:
+            orchestrator._link_verification_receipt(self.repo, "fixture-auto", failed_run)
+            journal.assert_not_called()
+
     def test_failed_verification_and_user_window(self):
         path = "scripts/normal.py"
         write(self.repo, path, "a = 1\n")
@@ -178,15 +196,28 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(git_text(self.repo, "rev-parse", "HEAD"), sha)
 
     def test_mixed_path_list_records_unchanged_skipped_paths(self):
+        import work_journal
+
         clean_path = "scripts/clean_file.py"
         dirty_path = "scripts/dirty_file.py"
         write(self.repo, clean_path, "a = 1\n")
         seed(self.repo, [clean_path])
         write(self.repo, dirty_path, "b = 2\n")
+        work_journal.open_journal(self.repo, "fixture-auto", "codex-test", "Bind verified fixture",
+                                  [clean_path, dirty_path])
         code, payload = invoke(self.repo, clean_path, dirty_path)
         self.assertEqual((code, payload["outcome"]), (0, "committed"), payload)
         self.assertEqual(payload["paths"], [dirty_path])
         self.assertEqual(payload["unchangedSkippedPaths"], [clean_path])
+        self.assertEqual(payload["journalNoteVerification"], "ok")
+        _, journal = work_journal.load(self.repo, "fixture-auto", locked=False)
+        audit_event = next(event for event in journal["events"]
+                           if event["text"].startswith("AUTO:verification-receipt "))
+        self.assertEqual(audit_event["refs"], [payload["receipt"]])
+        self.assertEqual(audit_event["commits"], [payload["committed"]])
+        audit = json.loads((self.repo / payload["receipt"]).read_text(encoding="utf-8"))
+        for field in ("committed", "verification", "postimages", "verificationCompletedAtUtc"):
+            self.assertEqual(audit[field], payload[field])
 
     def test_allow_verified_deletions_bypasses_bulk_area_quarantine_for_explicit_unit(self):
         del_paths = [f"scripts/obsolete_{i}.py" for i in range(16)]
@@ -199,6 +230,29 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual((code, payload["deferred"]), (2, "bulk-deletion-area"))
         code2, payload2 = invoke(self.repo, del_paths[0], more=("--allow-verified-deletions",))
         self.assertEqual((code2, payload2["outcome"]), (0, "committed"), payload2)
+
+    def test_ownerless_empty_index_lock_cannot_be_recovered_by_age(self):
+        import os
+        import time
+
+        path = "scripts/owned.py"
+        write(self.repo, path, "own = 1\n")
+        head = seed(self.repo, [path])
+        write(self.repo, path, "own = 2\n")
+        directory = self.repo / ".git"
+        old_index = (directory / "index").read_bytes()
+        lock = directory / "index.lock"
+        lock.write_bytes(b"")
+        old = time.time() - 7 * 3600
+        os.utime(lock, (old, old))
+        code, receipt = invoke(self.repo, path)
+        self.assertEqual((code, receipt["deferred"]), (2, "index-lock"))
+        self.assertEqual(receipt["indexLockRecovery"], {
+            "action": "preserved", "reason": "lock-owner-unproven",
+        })
+        self.assertEqual(lock.read_bytes(), b"")
+        self.assertEqual((directory / "index").read_bytes(), old_index)
+        self.assertEqual(git_text(self.repo, "rev-parse", "HEAD"), head)
 
     def test_stale_empty_index_lock_recovered_on_live_commit_and_preserved_on_dry_run_or_nonempty(self):
         import os

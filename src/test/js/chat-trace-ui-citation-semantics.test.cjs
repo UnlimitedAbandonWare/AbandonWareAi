@@ -4,13 +4,15 @@ const { readFileSync } = require('node:fs');
 const vm = require('node:vm');
 
 const source = readFileSync('main/resources/static/js/chat-trace-ui.js', 'utf8');
+const projection = new vm.Script(readFileSync('main/resources/static/js/chat-mechanism-projection.js', 'utf8'));
 function overview(fields, assistant = {}) {
-  const window = { location: { search: '?debug=1' } };
+  const window = { location: { search: '?debug=1' }, AwxChatProgressView: { capture() {} } };
   const state = { summaryFields: {}, overview: {}, slot: {}, assistant };
   const document = { querySelector: () => null, addEventListener() {} };
   const context = vm.createContext({ window, document, state, fields, URLSearchParams });
+  projection.runInContext(context);
   vm.runInContext(source.replace('  window.AwxChatTraceUi =',
-    '  showOverview(state, fields);\n  window.AwxChatTraceUi ='), context);
+    '  upsertSummary(state.assistant, fields);\n  showOverview(state, fields);\n  window.AwxChatTraceUi ='), context);
   return state.overview.textContent;
 }
 
@@ -21,10 +23,16 @@ test('provider receipts, fusion, prompt sources and terminal sources keep separa
     retrievalFusion: { method: 'WEIGHTED_RRF', nonemptyInputs: 2, outputCount: 4 },
     executionTrace: { facts: { 'prompt.citableEvidenceCount': 3, 'finalAnswer.publicEvidenceCount': 1 } }
   });
-  assert.match(text, /Naver: OK .*반환 8 · 필터 후 7/);
+  assert.match(text, /Naver: 검색 완료 · 반환 8건 · 필터 후 7건/);
   assert.match(text, /가중 RRF · 입력 목록 2개 · 반환 4건/);
   assert.match(text, /프롬프트 인용 가능 출처: 3/);
   assert.match(text, /최종 공개 출처: 1/);
+  const limited = overview({
+    searchProviders: [{ provider: 'naver', outcome: 'FAIL_SOFT', httpStatus: 429,
+      clientAttemptObserved: true, providerReceiptObserved: true }]
+  });
+  assert.match(limited, /Naver: 요청 제한/);
+  assert.doesNotMatch(limited, /Naver: 검색 완료/);
 });
 
 test('zero and missing counts are distinct and controller timing is separate from provider TTFT', () => {

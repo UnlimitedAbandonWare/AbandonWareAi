@@ -540,29 +540,37 @@ public class BraveSearchService implements WebSearchProvider {
         completeFreeTierQuota(reservation, headers, successfulResponse, false);
     }
 
-    public void completeFreeTierQuotaAfter429(QuotaReservation reservation, HttpHeaders headers, String errorBody) {
-        completeFreeTierQuota(reservation, headers, false, isMonthlyQuotaError(errorBody));
+    public void completeFreeTierQuotaAfter429(QuotaReservation reservation, String errorBody) {
+        if ("QUOTA_LIMITED".equals(providerErrorCode(errorBody))) {
+            completeFreeTierQuota(reservation, null, false, true);
+        } else {
+            releaseFreeTierQuota(reservation);
+        }
     }
 
-    public void completeQuotaAfter402(LaneReservation laneReservation, HttpHeaders headers) {
+    public void completeQuotaAfter402(LaneReservation laneReservation, String errorBody) {
+        String errorCode = providerErrorCode(errorBody);
+        if (!"PAYMENT_REQUIRED".equals(errorCode) && !"QUOTA_LIMITED".equals(errorCode)) {
+            if (laneReservation != null) releaseFreeTierQuota(laneReservation.reservation());
+            return;
+        }
         String lane = laneReservation == null ? "legacy" : requestKeyLane(laneReservation.token());
-        if (laneReservation != null && ("free".equals(lane) || "legacy".equals(lane))) {
-            completeFreeTierQuota(laneReservation.reservation(), headers, false, true);
-        } else if (laneReservation != null) {
-            completeFreeTierQuota(laneReservation.reservation(), headers, false);
+        if (laneReservation != null) {
+            boolean freeOrLegacy = "free".equals(lane) || "legacy".equals(lane);
+            completeFreeTierQuota(laneReservation.reservation(), null, false, freeOrLegacy);
         }
         recordLaneQuotaExhausted(lane,
                 ai.abandonware.nova.orch.web.brave.BraveRateLimitState.computeNextMonthStartUtcEpochMs(
                         System.currentTimeMillis()));
     }
 
-    private static boolean isMonthlyQuotaError(String errorBody) {
-        if (errorBody == null || errorBody.length() > 4096) return false;
+    private static String providerErrorCode(String errorBody) {
+        if (errorBody == null || errorBody.length() > 4096) return null;
         try {
             var response = MAPPER.readTree(errorBody);
-            return response != null && "QUOTA_LIMITED".equals(response.path("error").path("code").textValue());
+            return response == null ? null : response.path("error").path("code").textValue();
         } catch (com.fasterxml.jackson.core.JsonProcessingException invalidBody) {
-            return false;
+            return null;
         }
     }
 
@@ -1106,7 +1114,9 @@ public class BraveSearchService implements WebSearchProvider {
 
     /** One client-exchange attempt owns its fields; shared scalar trace values are never read back. */
     private static final class BraveAttemptObservation {
+        private static final String ROWS = "web.brave.attempt.runs";
         private final java.util.Map<String, Object> parent;
+        private final java.util.Map<String, Object> attemptContext;
         private final java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
         private final long startedNs = System.nanoTime();
         private final com.example.lms.debug.ApiFailureRecorder recorder;
@@ -1115,7 +1125,7 @@ public class BraveSearchService implements WebSearchProvider {
         private BraveAttemptObservation(String query, com.example.lms.debug.ApiFailureRecorder recorder) {
             this.recorder = recorder;
             parent = TraceStore.context();
-            java.util.Map<String, Object> attemptContext = TraceStore.searchContext(parent, "providerAttemptId");
+            attemptContext = TraceStore.searchContext(parent, "providerAttemptId");
             row.putAll(TraceStore.searchCorrelation(attemptContext));
             row.put("provider", "brave");
             row.put("queryHash", SafeRedactor.hashValue(query));
@@ -1124,9 +1134,16 @@ public class BraveSearchService implements WebSearchProvider {
             row.put("clientAttemptBoundary", "resttemplate_exchange");
             row.put("providerReceiptObserved", false);
             row.put("startedAtEpochMs", System.currentTimeMillis());
-            for (String key : java.util.List.of("httpStatus", "returnedCount", "afterFilterCount", "failureReason")) row.put(key, "unknown");
             row.put("outcome", "UNKNOWN");
             TraceStore.installContext(attemptContext);
+            try {
+                var pending = new java.util.LinkedHashMap<>(row);
+                pending.put("failureClass", "RESPONSE_NOT_OBSERVED");
+                TraceStore.append(ROWS, pending);
+            } catch (RuntimeException unavailableTraceSink) {
+                TraceStore.put("web.brave.traceSink.unavailable", unavailableTraceSink.getClass().getSimpleName());
+            }
+            for (String key : java.util.List.of("httpStatus", "returnedCount", "afterFilterCount", "failureReason")) row.put(key, "unknown");
         }
 
         private static BraveAttemptObservation start(String query, com.example.lms.debug.ApiFailureRecorder recorder) {
@@ -1180,7 +1197,9 @@ public class BraveSearchService implements WebSearchProvider {
             try {
                 row.put("finishedAtEpochMs", System.currentTimeMillis());
                 row.put("elapsedMs", Math.max(0L, (System.nanoTime() - startedNs) / 1_000_000L));
-                TraceStore.append("web.brave.attempt.runs", java.util.Map.copyOf(row));
+                // The captured context rejects updates after the search returns.
+                var finished = java.util.Map.copyOf(row);
+                attemptContext.compute(ROWS, (key, current) -> replaceAttempt(current, finished));
             } catch (RuntimeException unavailableTraceSink) {
                 TraceStore.put("web.brave.traceSink.unavailable", unavailableTraceSink.getClass().getSimpleName());
                 // A closed observation sink must never replace the provider outcome.
@@ -1188,6 +1207,19 @@ public class BraveSearchService implements WebSearchProvider {
             } finally {
                 TraceStore.installContext(parent);
             }
+        }
+
+        private static Object replaceAttempt(Object current, java.util.Map<String, Object> finished) {
+            Object attemptId = finished.get("providerAttemptId");
+            if (attemptId == null || !(current instanceof java.util.List<?> rows)) return current;
+            for (int index = 0; index < rows.size(); index++) {
+                if (rows.get(index) instanceof java.util.Map<?, ?> row && attemptId.equals(row.get("providerAttemptId"))) {
+                    var updated = new java.util.ArrayList<Object>(rows);
+                    updated.set(index, finished);
+                    return java.util.List.copyOf(updated);
+                }
+            }
+            return current;
         }
     }
 
@@ -1472,27 +1504,30 @@ public class BraveSearchService implements WebSearchProvider {
             String errorBody = e.getResponseBodyAsString();
             if (attempt != null) attempt.errorBody = errorBody;
             TraceStore.put("web.brave.suppressed.http429", true);
-            long retryAfterMs = rateLimitRetryAfterToMs(e.getResponseHeaders());
-            long requestedCooldownMs = Math.max(Math.max(0L, props.cooldownMs()), retryAfterMs);
+            Long retryAfterMs = retryAfterToMs(e.getResponseHeaders());
+            long rateLimitResetMs = rateLimitResetToMs(e.getResponseHeaders());
+            long delayMs = retryAfterMs != null && retryAfterMs > 0L ? retryAfterMs
+                    : rateLimitResetMs > 0L ? rateLimitResetMs : DEFAULT_429_COOLDOWN_MS;
+            long requestedCooldownMs = Math.max(props.cooldownMs(), delayMs);
             long cooldownMs = startCooldown(laneReservation, requestedCooldownMs);
             traceRemoteCooldown("rate-limit", retryAfterMs, cooldownMs);
-            completeFreeTierQuotaAfter429(quotaReservation, e.getResponseHeaders(), errorBody);
+            completeFreeTierQuotaAfter429(quotaReservation, errorBody);
             if (permit != null) {
-                permit.completeRateLimit("wire", e, "http-429", retryAfterMs > 0 ? retryAfterMs : null);
+                permit.completeRateLimit("wire", e, "http-429", delayMs);
                 permit = null;
             }
 
             long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
             traceBraveFailure(safeQuery, topK, 429, "rate-limit", true, false,
                     errorBody, elapsedMs);
-            String msg = (retryAfterMs > 0) ? ("remote 429 retryAfterMs=" + retryAfterMs) : "remote 429";
+            String msg = retryAfterMs != null ? "remote 429 retryAfterMs=" + retryAfterMs : "remote 429";
             return observeBraveResult(attempt, new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.HTTP_429, 429, cooldownMs,
                     msg, elapsedMs), "rate-limit");
         } catch (HttpStatusCodeException e) {
-            if (attempt != null) attempt.errorBody = e.getResponseBodyAsString();
+            String errorBody = e.getResponseBodyAsString();
+            if (attempt != null) attempt.errorBody = errorBody;
             TraceStore.put("web.brave.suppressed.httpStatus", true);
             int code = (e.getStatusCode() != null) ? e.getStatusCode().value() : -1;
-            long retryAfterMs = retryAfterToMs(e.getResponseHeaders());
             long elapsedMs = (System.nanoTime() - t0Ns) / 1_000_000L;
 
             // Brave may return 503 with a Retry-After hint. Treat this as transient backoff
@@ -1501,25 +1536,27 @@ public class BraveSearchService implements WebSearchProvider {
                 // 503 is often short-lived; default to a small cooldown unless server demands longer.
                 long base = Math.max(0L, props.cooldownMs());
                 long defaultCd = Math.min(base, 5000L);
-                long requestedCooldownMs = Math.max(retryAfterMs, defaultCd);
+                Long retryAfterMs = retryAfterToMs(e.getResponseHeaders());
+                long delayMs = retryAfterMs != null && retryAfterMs > 0L ? retryAfterMs : DEFAULT_429_COOLDOWN_MS;
+                long requestedCooldownMs = Math.max(delayMs, defaultCd);
 
                 long cooldownMs = requestedCooldownMs > 0 ? startCooldown(laneReservation, requestedCooldownMs) : 0L;
                 traceRemoteCooldown("http-503", retryAfterMs, cooldownMs);
                 completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
                 if (permit != null) {
-                    permit.completeRateLimit("wire", e, "http-503", retryAfterMs > 0 ? retryAfterMs : null);
+                    permit.completeRateLimit("wire", e, "http-503", delayMs);
                     permit = null;
                 }
 
                 traceBraveFailure(safeQuery, topK, 503, "http-503", false, false,
-                        e.getResponseBodyAsString(), elapsedMs);
-                String msg = (retryAfterMs > 0) ? ("remote 503 retryAfterMs=" + retryAfterMs) : "remote 503";
+                        errorBody, elapsedMs);
+                String msg = retryAfterMs != null ? "remote 503 retryAfterMs=" + retryAfterMs : "remote 503";
                 return observeBraveResult(attempt, new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.HTTP_503, 503, cooldownMs,
                         msg, elapsedMs), "http-503");
             }
 
             if (code == 402) {
-                completeQuotaAfter402(laneReservation, e.getResponseHeaders());
+                completeQuotaAfter402(laneReservation, errorBody);
             } else {
                 // For other HTTP errors, preserve existing behavior (no local cooldown)
                 completeFreeTierQuota(quotaReservation, e.getResponseHeaders(), false);
@@ -1532,7 +1569,7 @@ public class BraveSearchService implements WebSearchProvider {
                 permit = null;
             }
             traceBraveFailure(safeQuery, topK, code, "http-error", code == 429, false,
-                    e.getResponseBodyAsString(), elapsedMs);
+                    errorBody, elapsedMs);
             return observeBraveResult(attempt, new BraveSearchResult(java.util.List.of(), BraveSearchResult.Status.HTTP_ERROR,
                     (code > 0 ? code : null), 0L, "http-error", elapsedMs), "http-error");
         } catch (Exception e) {
@@ -2591,11 +2628,11 @@ public class BraveSearchService implements WebSearchProvider {
         return appliedMs;
     }
 
-    private static void traceRemoteCooldown(String reason, long retryAfterMs, long cooldownMs) {
+    private static void traceRemoteCooldown(String reason, Long retryAfterMs, long cooldownMs) {
         try {
             TraceStore.put("web.brave.cooldown.reason",
                     SafeRedactor.traceLabelOrFallback(reason == null || reason.isBlank() ? "remote" : reason, "remote"));
-            TraceStore.put("web.brave.retryAfterMs", Math.max(0L, retryAfterMs));
+            TraceStore.put("web.brave.retryAfterMs", retryAfterMs);
             TraceStore.put("web.brave.cooldown.hintMs", Math.max(0L, cooldownMs));
         } catch (Throwable ignore) {
             TraceStore.put("web.brave.suppressed.remoteCooldownTrace", true);
@@ -2603,16 +2640,16 @@ public class BraveSearchService implements WebSearchProvider {
         }
     }
 
-    private static long rateLimitRetryAfterToMs(HttpHeaders headers) {
+    private static long rateLimitResetToMs(HttpHeaders headers) {
         if (headers == null || org.springframework.util.StringUtils.hasText(headers.getFirst("Retry-After"))) {
-            return retryAfterToMs(headers);
+            return 0L;
         }
         String reset = headers.getFirst("X-RateLimit-Reset");
         String remaining = headers.getFirst("X-RateLimit-Remaining");
-        if (reset == null || remaining == null) return DEFAULT_429_COOLDOWN_MS;
+        if (reset == null || remaining == null) return 0L;
         String[] resets = reset.split(",", -1);
         String[] quotas = remaining.split(",", -1);
-        if (resets.length != quotas.length) return DEFAULT_429_COOLDOWN_MS;
+        if (resets.length != quotas.length) return 0L;
         String limit = headers.getFirst("X-RateLimit-Limit");
         String[] limits = limit == null ? new String[0] : limit.split(",", -1);
         long waitMs = 0L;
@@ -2630,16 +2667,16 @@ public class BraveSearchService implements WebSearchProvider {
                 // Malformed optional hints retain the existing conservative fallback.
             System.getLogger(BraveSearchService.class.getName()).log(System.Logger.Level.DEBUG,"brave rate-limit hint unparsable",ignored);}
         }
-        return waitMs > 0L ? waitMs : DEFAULT_429_COOLDOWN_MS;
+        return waitMs;
     }
 
-    private static long retryAfterToMs(HttpHeaders headers) {
+    private static Long retryAfterToMs(HttpHeaders headers) {
         if (headers == null) {
-            return DEFAULT_429_COOLDOWN_MS;
+            return null;
         }
         String retryAfter = headers.getFirst("Retry-After");
         if (retryAfter == null || retryAfter.isBlank()) {
-            return DEFAULT_429_COOLDOWN_MS;
+            return null;
         }
         String v = retryAfter.trim();
 
@@ -2647,14 +2684,7 @@ public class BraveSearchService implements WebSearchProvider {
         // 1) delay-seconds
         try {
             long sec = Long.parseLong(v);
-            if (sec <= 0) {
-                return DEFAULT_429_COOLDOWN_MS;
-            }
-            long ms = sec * 1000L;
-            if (ms > MAX_429_COOLDOWN_MS) {
-                ms = MAX_429_COOLDOWN_MS;
-            }
-            return ms;
+            return sec < 0L ? null : Math.min(sec, MAX_429_COOLDOWN_MS / 1000L) * 1000L;
         } catch (NumberFormatException ignore) {
             TraceStore.put("web.brave.suppressed.retryAfterSecondsParse", true);
             TraceStore.put("web.brave.suppressed.retryAfterSecondsParse.errorType", "invalid_number");
@@ -2665,17 +2695,11 @@ public class BraveSearchService implements WebSearchProvider {
         try {
             ZonedDateTime dt = ZonedDateTime.parse(v, DateTimeFormatter.RFC_1123_DATE_TIME);
             long deltaMs = dt.toInstant().toEpochMilli() - System.currentTimeMillis();
-            if (deltaMs <= 0) {
-                return DEFAULT_429_COOLDOWN_MS;
-            }
-            if (deltaMs > MAX_429_COOLDOWN_MS) {
-                deltaMs = MAX_429_COOLDOWN_MS;
-            }
-            return deltaMs;
+            return Math.max(0L, Math.min(deltaMs, MAX_429_COOLDOWN_MS));
         } catch (java.time.DateTimeException ignore) {
             TraceStore.put("web.brave.suppressed.retryAfterDateParse", true);
             TraceStore.put("web.brave.suppressed.retryAfterDateParse.errorType", "invalid_date");
-            return DEFAULT_429_COOLDOWN_MS;
+            return null;
         }
     }
 

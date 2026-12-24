@@ -56,7 +56,22 @@ MAX_EXPERIENCE_COMMITS = 100
 EXPERIENCE_TRAILERS = ("Task-Id", "Failed-Approach", "Pattern", "Follow-Up",
                        "Agent", "Acceptance", "Decision", "Report-Ref",
                        "Metric-Delta")
+REPEATED_TRAILERS = {"Failed-Approach", "Pattern", "Follow-Up", "Report-Ref", "Metric-Delta"}
+PROJECTION_TRAILERS = ("Source-Commit", "Source-Head")
 EXPERIENCE_VALUE_BYTES = 320
+TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+FULL_COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", re.IGNORECASE)
+TRAILER_LINE = re.compile(r"([A-Za-z][A-Za-z0-9-]*):[ \t]*(.*)")
+TRAILER_PARAGRAPH = re.compile(r"\r?\n(?:[ \t]*\r?\n)+")
+MESSAGE_LABEL_KEYS = {"reason", "verify", "constraint", "이유", "검증", "제약"}
+DIFF_LINE = re.compile(
+    r"(?im)^\s*(?:diff --git |@@ |--- [ab]/|\+\+\+ [ab]/|index [0-9a-f]{7,}\.\."
+    r"|(?:Changed-Files|Files|Modified-Files)\s*:)"
+)
+_REPORT_REF_RE = re.compile(
+    r"^(?:docs/|portfolio/|\.ai-context/|scripts/|README\.md|AGENTS\.md)"
+    r"[A-Za-z0-9._/-]*(?::\d+(?:-\d+)?|#[A-Za-z0-9_.-]+)?$"
+)
 EXPERIENCE_CREDENTIAL = re.compile(
     r"\b(?:set-cookie|cookie|authorization)[ \t]*[:=]"
     r"|\b[\w.-]*(?:api[_-]?key|secret|token|password|passwd|credential|private[_-]?key)s?"
@@ -476,6 +491,33 @@ def experience_secret(value: str) -> bool:
     return any(pattern.search(blob) for _, pattern in gate.SECRET_PATTERNS)
 
 
+def task_id_safe(task_id: str) -> bool:
+    return bool(TASK_ID_RE.fullmatch(task_id)) and not experience_secret(task_id)
+
+
+def clean_experience_value(key: str, value: str) -> str:
+    if not isinstance(value, str) or DIFF_LINE.search("\n".join(value.splitlines())):
+        raise ValueError("invalid-experience-trailer")
+    clean = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    if DIFF_LINE.search(clean):
+        raise ValueError("invalid-experience-trailer")
+    if experience_secret(value) or experience_secret(clean):
+        raise ValueError("experience-trailer-secret")
+    try:
+        size = len(clean.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("invalid-experience-trailer") from None
+    if not clean or size > EXPERIENCE_VALUE_BYTES:
+        raise ValueError("invalid-experience-trailer")
+    if key == "Report-Ref" and (
+        ".." in clean
+        or any(p in clean.lower() for p in (".env", ".secret", "auth.json", "var/", "__patch_drop__/"))
+        or not _REPORT_REF_RE.fullmatch(clean)
+    ):
+        raise ValueError("invalid-experience-trailer")
+    return clean
+
+
 def experience_text(value: str, max_bytes: int = EXPERIENCE_VALUE_BYTES) -> str:
     clean = " ".join(value.split())
     if experience_secret(value) or experience_secret(clean):
@@ -503,14 +545,51 @@ def _experience_labels(body: str) -> dict[str, str]:
 
 
 def _experience_trailers(raw: str) -> dict[str, list[str]]:
-    keys = {key.casefold(): key for key in EXPERIENCE_TRAILERS}
+    keys = {key.casefold(): key for key in EXPERIENCE_TRAILERS + PROJECTION_TRAILERS}
     trailers: dict[str, list[str]] = {}
     for line in raw.splitlines():
         key, colon, value = line.partition(":")
         canonical = keys.get(key.strip().casefold())
         if canonical and colon and value.strip():
-            trailers.setdefault(canonical, []).append(experience_text(value))
+            values = trailers.setdefault(canonical, [])
+            safe = experience_text(value)
+            if canonical in PROJECTION_TRAILERS and FULL_COMMIT.fullmatch(safe):
+                safe = safe.lower()
+            if safe not in values:
+                values.append(safe)
     return trailers
+
+
+def _legacy_projection_trailers(body: str, source: str) -> dict[str, list[str]]:
+    """Read one legacy paragraph only when its full source SHA is terminal."""
+    if DIFF_LINE.search(body):
+        return {}
+    paragraphs = TRAILER_PARAGRAPH.split(body.rstrip())
+    if len(paragraphs) < 2:
+        return {}
+    terminal = TRAILER_LINE.fullmatch(paragraphs[-1])
+    if not terminal or terminal[1].casefold() != "source-commit" or terminal[2].lower() != source:
+        return {}
+    keys = {key.casefold(): key for key in EXPERIENCE_TRAILERS}
+    values: dict[str, list[str]] = {}
+    preceding = paragraphs[-2].splitlines()
+    if len(preceding) > 32:
+        return {}
+    for line in preceding:
+        match = TRAILER_LINE.fullmatch(line)
+        if not match or (key := keys.get(match[1].casefold())) is None:
+            return {}
+        try:
+            value = clean_experience_value(key, match[2])
+        except ValueError:
+            return {}
+        accepted = values.setdefault(key, [])
+        if value not in accepted:
+            if (accepted and key not in REPEATED_TRAILERS) or len(accepted) == 8:
+                return {}
+            accepted.append(value)
+    task_ids = values.get("Task-Id", [])
+    return values if task_ids and task_id_safe(task_ids[0]) else {}
 
 
 def _experience_entries(payload: bytes):
@@ -534,9 +613,14 @@ def _experience_entries(payload: bytes):
         paths = [name.decode("utf-8", "replace") for name in names]
         safe = [path for path in paths if not _forbidden_path(path)
                 and not experience_secret(path)]
+        parsed = _experience_trailers(trailers)
+        source = parsed.get("Source-Commit", [])
+        legacy = (_legacy_projection_trailers(body, source[0].lower())
+                  if len(source) == 1 and FULL_COMMIT.fullmatch(source[0]) and not parsed.get("Task-Id")
+                  else {})
         yield {"sha": _text(sha), "short": short, "authorDate": date,
                "subject": experience_text(subject), "changedFiles": safe,
-               "labels": _experience_labels(body), "trailers": _experience_trailers(trailers),
+               "labels": _experience_labels(body), "trailers": parsed, "_legacyTrailers": legacy,
                "sourceFreshness": "drifted" if len(safe) != len(paths) else "current"}
 
 
@@ -548,8 +632,74 @@ def _experience_journal(repo: Path, task_id: str) -> dict | None:
     except (work_journal.ck.CheckpointError, OSError, ValueError, TypeError,
             AttributeError, RecursionError):
         return None
-    return {key: experience_text(doc[key]) for key in ("taskId", "status", "result", "updatedAtUtc")
-            if isinstance(doc.get(key), str)}
+    return doc
+
+
+def _journal_metadata(journal: dict | None) -> dict | None:
+    if journal is None:
+        return None
+    return {key: experience_text(journal[key]) for key in ("taskId", "status", "result", "updatedAtUtc")
+            if isinstance(journal.get(key), str)}
+
+
+def _journal_covers_source(journal: dict | None, sha: str, paths: list[str]) -> bool:
+    import work_journal
+
+    scope = journal and journal.get("plannedScope")
+    events = journal and journal.get("events")
+    if (not paths or not isinstance(scope, list) or not isinstance(events, list)
+            or not all(path in scope for path in paths)):
+        return False
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        commits = event.get("commits")
+        if isinstance(commits, list) and any(isinstance(s, str) and s.lower() == sha for s in commits):
+            return True
+        refs = event.get("refs")
+        if isinstance(refs, list) and any(
+            isinstance(ref, str) and (match := work_journal.COMMIT_REF.fullmatch(ref))
+            and match[1].lower() == sha for ref in refs
+        ):
+            return True
+        note = event.get("text")
+        if isinstance(note, str) and any(
+            re.fullmatch(r"AUTO:committed=" + sha, line, flags=re.IGNORECASE)
+            for line in note.splitlines()
+        ):
+            return True
+    return False
+
+
+def _projected_patch_paths(repo, published, source, expected, git_exe, timeout) -> list[str]:
+    if published == source:
+        return []
+    argv = ["--no-replace-objects", "show", "-s", "--no-notes", "--no-show-signature",
+            "--format=%P%x00%(trailers:only,unfold)"]
+    metadata = run_git(repo, [*argv, source, "--"], git_exe, timeout)
+    if metadata.returncode or b"\0" not in metadata.stdout:
+        return []
+    parents, raw = _text(metadata.stdout).split("\0", 1)
+    canonical = {key: values for key, values in _experience_trailers(raw).items()
+                 if key in EXPERIENCE_TRAILERS}
+    if not FULL_COMMIT.fullmatch(parents) or canonical != expected:
+        return []
+    # Match modes and full pre/post blob names for every changed path. A
+    # projection can preserve its final tree while changing the patch itself.
+    diff = ["--no-replace-objects", "diff-tree", "--no-commit-id", "--raw", "--no-abbrev", "--no-renames",
+            "--no-ext-diff", "--no-textconv", "-r", "-z"]
+    orig = run_git(repo, [*diff, parents, source, "--"], git_exe, timeout)
+    tip = run_git(repo, ["--no-replace-objects", "rev-list", "--parents", "-1", published, "--"], git_exe, timeout)
+    if orig.returncode or not orig.stdout or tip.returncode or len(_text(tip.stdout).split()) != 2:
+        return []
+    projected = run_git(repo, [*diff, published + "^", published, "--"], git_exe, timeout)
+    if projected.returncode or orig.stdout != projected.stdout:
+        return []
+    try:
+        paths = [part.decode("utf-8") for part in orig.stdout.split(b"\0")[1::2]]
+    except UnicodeDecodeError:
+        return []
+    return paths if not any(_forbidden_path(path) or experience_secret(path) for path in paths) else []
 
 
 def _experience_name_set(repo, argv, paths, git_exe, timeout, *, numstat=False) -> set[str]:
@@ -656,10 +806,18 @@ def _mark_experience_freshness(repo, entries, head, git_exe, timeout) -> None:
     diff = ["diff", "--name-only", *diff_flags]
     for entry in entries:
         changed = set(entry["changedFiles"])
-        if changed - present:
+        deleted = changed - present
+        drifted = changed & dirty
+        comparable = changed - deleted - drifted
+        if entry["sha"] != head and comparable:
+            drifted.update(query([*diff, entry["sha"], head], sorted(comparable)))
+        entry["pathFreshness"] = {
+            path: "deleted" if path in deleted else "drifted" if path in drifted else "current"
+            for path in sorted(changed)
+        }
+        if deleted:
             entry["sourceFreshness"] = "deleted"
-        elif (changed & dirty or entry["sha"] != head
-              and query([*diff, entry["sha"], head], sorted(changed))):
+        elif drifted:
             entry["sourceFreshness"] = "drifted"
 
 
@@ -679,7 +837,7 @@ def commit_experience(root, *, limit: int = 20, paths=None, grep: str | None = N
     if Path(top).resolve() != repo:
         raise Denied("not-a-repo-root", 3)
     fmt = "%x00%H%x00%h%x00%aI%x00%s%x00%b%x00%(trailers:only,unfold)"
-    argv = ["log", f"--max-count={limit}", "--no-notes", "--no-show-signature",
+    argv = ["--no-replace-objects", "log", f"--max-count={limit}", "--no-notes", "--no-show-signature",
             f"--format={fmt}", "--encoding=UTF-8", "--name-only", "-z", "--full-diff",
             "--find-renames", "--diff-merges=first-parent"]
     if grep:
@@ -700,12 +858,50 @@ def commit_experience(root, *, limit: int = 20, paths=None, grep: str | None = N
     _mark_experience_freshness(repo, entries, head, git_exe, timeout)
     journals = {}
     for entry in entries:
-        task_ids = entry["trailers"].get("Task-Id", [])
-        if task_ids:
-            task_id = task_ids[-1]
-            if task_id not in journals:
-                journals[task_id] = _experience_journal(repo, task_id)
-            entry.update(taskId=task_id, journal=journals[task_id])
+        trailers = entry["trailers"]
+        legacy = entry.pop("_legacyTrailers")
+        sources = trailers.pop("Source-Commit", [])
+        heads = trailers.pop("Source-Head", [])
+        if any(len(values) != 1 or not FULL_COMMIT.fullmatch(values[0])
+               for values in (sources, heads) if values) or (sources and heads):
+            entry["taskLinkStatus"] = "conflicting-trailers"
+            trailers.pop("Task-Id", None)
+            continue
+        if heads:
+            # A snapshot names its source tip, not an individual source patch.
+            entry.update(sourceHead=heads[0].lower(), taskLinkStatus="snapshot-source-head")
+            trailers.pop("Task-Id", None)
+            continue
+        if sources:
+            entry["sourceCommit"] = sources[0].lower()
+        proposed = legacy or trailers
+        task_ids = proposed.get("Task-Id", [])
+        if not task_ids:
+            continue
+        if (any(len(values) > 1 and key not in REPEATED_TRAILERS for key, values in proposed.items())
+                or not task_id_safe(task_ids[0])):
+            entry["taskLinkStatus"] = "conflicting-trailers"
+            trailers.pop("Task-Id", None)
+            continue
+        task_id = task_ids[0]
+        if task_id not in journals:
+            journals[task_id] = _experience_journal(repo, task_id)
+        journal = journals[task_id]
+        if sources:
+            entry["taskLinkStatus"] = "legacy-candidate" if legacy else "projection-unconfirmed"
+            source = entry["sourceCommit"]
+            matched_paths = (_projected_patch_paths(repo, entry["sha"], source, proposed, git_exe, timeout)
+                             if _journal_covers_source(journal, source, entry["changedFiles"]) else [])
+            if not _journal_covers_source(journal, source, matched_paths):
+                entry["taskIdCandidate"] = task_id
+                trailers.pop("Task-Id", None)
+                continue
+            entry.update(taskLinkStatus="projection-matched", trailers=proposed)
+        else:
+            entry["taskLinkStatus"] = ("direct-matched" if
+                                       _journal_covers_source(journal, entry["sha"], entry["changedFiles"])
+                                       else "direct-journal-unconfirmed")
+        entry.update(taskId=task_id, journal=_journal_metadata(journal))
     return entries
 
 

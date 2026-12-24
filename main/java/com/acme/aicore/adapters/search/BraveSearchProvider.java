@@ -268,9 +268,10 @@ public class BraveSearchProvider implements WebSearchProvider {
                                                 if (ex instanceof WebClientResponseException w) {
                                                     if (isRateLimited(w)) {
                                                         quotaGuard.completeFreeTierQuotaAfter429(quotaReservation,
-                                                                w.getHeaders(), w.getResponseBodyAsString());
+                                                                w.getResponseBodyAsString());
                                                     } else if (w.getStatusCode().value() == 402) {
-                                                        quotaGuard.completeQuotaAfter402(laneReservation, w.getHeaders());
+                                                        quotaGuard.completeQuotaAfter402(laneReservation,
+                                                                w.getResponseBodyAsString());
                                                     } else {
                                                         quotaGuard.completeFreeTierQuota(quotaReservation, w.getHeaders(), false);
                                                     }

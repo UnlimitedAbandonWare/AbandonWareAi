@@ -364,7 +364,7 @@ public record ChatStreamEvent(
                 String narration
         ) {
                 public static final java.util.Set<String> ALLOWED_EVENT_TYPES = java.util.Set.of(
-                        "TASK_STARTED", "PLAN_UPDATED", "SEARCH_STARTED", "EVIDENCE_FOUND",
+                        "TASK_STARTED", "PLAN_UPDATED", "SEARCH_STARTED", "SEARCH_COMPLETED", "EVIDENCE_FOUND",
                         "TOOL_STARTED", "TOOL_COMPLETED", "TOOL_FAILED", "FILE_CHANGED",
                         "VALIDATION_STARTED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
                 public static final java.util.Set<String> ALLOWED_LIFECYCLE_STATES = java.util.Set.of(
@@ -406,6 +406,10 @@ public record ChatStreamEvent(
                         out.put("lifecycleState", lifecycleState);
                         if (actorId != null) out.put("actorId", actorId);
                         if (operationIdHash != null) out.put("operationIdHash", operationIdHash);
+                        if (("SEARCH_STARTED".equals(eventType) || "SEARCH_COMPLETED".equals(eventType))
+                                && taskIdHash != null && taskIdHash.matches("hash:[0-9a-f]{12}")) {
+                                out.put("taskIdHash", taskIdHash);
+                        }
                         if (count != null) out.put("count", count.longValue());
                         if (durationMs != null) out.put("durationMs", durationMs);
                         if (verdict != null) out.put("verdict", verdict);
@@ -615,8 +619,18 @@ public record ChatStreamEvent(
                 Integer eventCount,
                 String failureClass,
                 String reasonCode,
-                Map<String, Integer> stageCounts
+                Map<String, Integer> stageCounts,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                String detailStatus,
+                @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+                String detailReason
         ) {
+                public TraceSignal(String traceIdHash, String requestIdHash, String sessionIdHash,
+                        Integer eventCount, String failureClass, String reasonCode, Map<String, Integer> stageCounts) {
+                        this(traceIdHash, requestIdHash, sessionIdHash, eventCount, failureClass, reasonCode,
+                                stageCounts, null, null);
+                }
+
                 public TraceSignal {
                         traceIdHash = cleanSignal(traceIdHash);
                         requestIdHash = cleanSignal(requestIdHash);
@@ -625,6 +639,16 @@ public record ChatStreamEvent(
                         reasonCode = cleanSignal(reasonCode);
                         eventCount = eventCount == null ? null : Math.max(0, eventCount);
                         stageCounts = stageCounts == null ? Map.of() : Map.copyOf(stageCounts);
+                        if (detailStatus != null && !List.of("observed", "not_observed", "not_requested", "summary_only")
+                                .contains(detailStatus)) detailStatus = null;
+                        if (detailStatus == null || (detailReason != null && !List.of("raw_detail_unavailable",
+                                "raw_search_detail_unavailable", "web_search_not_requested", "detail_render_failed",
+                                "sse_utf8_limit").contains(detailReason))) detailReason = null;
+                }
+
+                public TraceSignal withDetail(String status, String reason) {
+                        return new TraceSignal(traceIdHash, requestIdHash, sessionIdHash, eventCount, failureClass,
+                                reasonCode, stageCounts, status, reason);
                 }
         }
 

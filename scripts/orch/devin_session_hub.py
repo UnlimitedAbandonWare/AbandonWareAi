@@ -394,6 +394,33 @@ def build_continuation_packet(
     }
 
 
+def _unaccepted_runs(ids, sub_root, recent):
+    """Standalone prerequisites are exact run IDs. Rolling edges use task names."""
+    if not ids:
+        return []
+    from scripts.devin_offload_cli import RUN_ID_RE
+    from scripts.devin_runner import read_sub_results
+
+    unique = list(dict.fromkeys(ids))
+    if sub_root == DEFAULT_SUB_ROOT:
+        rows = read_sub_results(unique, timeout=15)
+    else:
+        # Offline archives carry the terminal observation in the record itself.
+        rows = [dict(row, run_id=row["id"]) for row in recent if row.get("id") in unique]
+    unmet = []
+    for rid in unique:
+        found = [row for row in rows if row.get("run_id") == rid]
+        if not RUN_ID_RE.fullmatch(rid) or len(found) != 1:
+            unmet.append(rid)
+            continue
+        row = found[0]
+        if (row.get("state") != "DONE" or row.get("accepted") is not True
+                or row.get("acceptanceStatus") != "PASS" or row.get("returned") is not True
+                or row.get("terminal") is not True):
+            unmet.append(rid)
+    return unmet
+
+
 def preflight_dispatch(
     root: Path,
     spec: dict[str, Any],
@@ -412,7 +439,6 @@ def preflight_dispatch(
     isolated = bool(spec.get("isolated_worktree") or spec.get("worktreePath"))
     gtoks = _goal_tokens(goal)
     recent = _iter_recent_sub_records(sub_root, limit=200)
-    by_id = {str(r.get("id")): r for r in recent}
 
     # Step 1: Active duplicate check
     for rec in recent:
@@ -459,7 +485,7 @@ def preflight_dispatch(
         }
 
     # Step 4: Predecessor independence & conflict policy
-    unmet = [d for d in depends_on if str((by_id.get(d) or {}).get("state") or "") != "DONE"]
+    unmet = _unaccepted_runs(depends_on, sub_root, recent)
     if unmet:
         return {
             "ok": True, "schema": HUB_SCHEMA, "decision": "HOLD_DEPENDENCY", "stepTriggered": 4,

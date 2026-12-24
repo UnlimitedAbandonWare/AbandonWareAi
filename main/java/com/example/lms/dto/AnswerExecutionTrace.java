@@ -28,6 +28,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         executionEvents = executionEvents == null ? List.of() : List.copyOf(executionEvents);
     }
     public static final String KEY = "chat.answer.executionTrace";
+    private static final String SEARCH_ROWS_OMITTED = "search.receipts.omittedCount";
+    private static final String SEARCH_ROWS_COMPACTED = "search.receipts.compacted";
     private static final String PROMOTION_REASON = "rag.evidence.promotion.disabledReason";
     private static final String INITIAL_PROMOTION_REASON = "chat.citableAlias.initialPromotionReason";
     private static final String CITE_RECOVERY_SKIP = "chat.citableAlias.lastSkipReason";
@@ -137,7 +139,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                     "BUDGET_EXHAUSTED", "PROVIDER_BUSY", "PROVIDER_ERROR", "AUTH_OR_QUOTA", "POLICY_SKIPPED",
                     "NO_RELEVANT_EVIDENCE")),
             Map.entry("chat.subsystem.legacyReason", Set.of("VERIFIED_OK", "CLIENT_CANCELLED",
-                    "BUDGET_EXHAUSTED", "PROVIDER_ERROR", "AUTH_OR_QUOTA", "POLICY_SKIPPED")),
+                    "TIMEOUT_OR_BUDGET", "BUDGET_EXHAUSTED", "PROVIDER_ERROR", "AUTH_OR_QUOTA", "POLICY_SKIPPED")),
             Map.entry("chat.search.transformReason", Set.of("unchanged", "query_rewrite", "entity_identity_lookup")),
             Map.entry("chat.search.volatilityClass", Set.of("STABLE_KNOWLEDGE", "PERIODIC_UPDATE", "VOLATILE_FACT")),
             Map.entry("chat.search.freshnessState", FRESHNESS_STATES),
@@ -198,7 +200,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                     "REFERENCE_GENERAL_REASONING",
                     "DEGRADED_PROVIDER_FALLBACK",
                     "RESTRICTED_OR_ACTIONABLE_LIMIT")));
+    private static final String VECTOR_STORE_OPERATIONS = "vector.store.operations.v1";
     private static final List<String> FACTS = List.of(
+            VECTOR_STORE_OPERATIONS,
             "requestedModel", "selectedModel", "observedModel", "observedProvider", "routeId", "observedReason",
             "modelFailureCategory", "factVerifier.releaseMode", "factVerifier.auxiliaryVerifierStatus", "factVerifier.verifiedScope",
             "web.origin.fetchOutcome", "web.origin.fetchAttempts",
@@ -233,6 +237,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "executionMode.effective", "executionMode.reason", "selfask.safetyGate.detail",
             "selfask.exploration.status", "selfask.exploration.axes", "selfask.jev.decisionReason",
             "prompt.targetOutputTokens", "prompt.outputDepth", "ragUsed", "prompt.memoryPresent",
+            "chat.request.useRag", "chat.request.useWebSearch",
             "prompt.memory.compressor.activated", "prompt.memory.compressor.inputLen",
             "prompt.memory.compressor.outputLen", "llm.call.memoryIncluded",
             "rag.compress.applied", "rag.compress.beforeDocs", "rag.compress.afterDocs",
@@ -333,6 +338,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "timeBudget.policy.cumulativeWorkMs", "timeBudget.policy.routePath",
             "timeBudget.policy.duplicateRewardSuppressed",
             "execution.events.totalCount", "execution.events.omittedCount", "execution.terminalSeq",
+            SEARCH_ROWS_OMITTED, SEARCH_ROWS_COMPACTED,
             "inputTokens", "outputTokens", "totalTokens", "serverElapsedMs");
     private static final List<String> RETRIEVAL_PHASE_FACTS = List.of(
             "web.codex.latencyMs", "chat.search.originalQueryLen", "chat.search.transformedQueryLen",
@@ -348,6 +354,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "rag.pipeline.post_generation.latencyMs", "rag.pipeline.verification.latencyMs",
             "rag.pipeline.finalization.latencyMs");
     private static final Set<String> TYPED_BOOLEAN_FACTS = Set.of(
+            "chat.request.useRag", "chat.request.useWebSearch",
             "chat.citableAlias.attempted",
             "rag.dynamic.escalated", "rag.dynamic.kgActivated", "rag.dynamic.earlyStopped",
             "rag.dynamic.duplicateSearchSuppressed", "rag.stream.liveStreamed",
@@ -434,6 +441,16 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             "nativeInputTokens", "nativeOutputTokens", "nativeCachedInputTokens",
             "contributionCount", "delegationReason", "researchTaskHash",
             "cooldownTrigger", "cooldownScope", "hydrationOutcome");
+    private static final Set<String> PROVIDER_RECEIPT_KINDS = Set.of(
+            "provider_wire", "provider_cache", "native_web_search", "responses_web_search");
+    private static final List<String> COMPACT_PROVIDER_FIELDS = List.of(
+            "provider", "engine", "receiptKind", "receiptBinding", "requestId", "retrievalExecutionId",
+            "searchExecutionId", "providerAttemptId", "providerRequestIdHash", "providerResponseIdHash",
+            "httpStatus", "outcome", "failureClass", "failureReason", "clientAttemptBoundary",
+            "clientAttemptObserved", "providerReceiptObserved", "nativeSearchCompleted", "cacheHit",
+            "countScope", "requestCountScope", "requestCount", "resultCount", "returnedCount", "rawSize",
+            "parsedCount", "afterFilterCount", "contributionCount", "nativeSearchCalls", "nativeSearchRequests",
+            "latencyMs", "elapsedMs", "queryHash", "queryLen");
     private static final int SEARCH_ROW_LIMIT = 12;
     private static final Set<String> SEARCH_COUNT_FIELDS = Set.of("waitedMs", "timeoutMs", "resultCount",
             "queryLen", "requestCount", "latencyMs", "elapsedMs", "returnedCount", "rawSize", "parsedCount",
@@ -454,6 +471,9 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
     public static AnswerExecutionTrace capture(Map<String, Object> trace, String requestedModel,
             boolean ragUsed, long elapsedMs) {
         var observed = new LinkedHashMap<>(trace);
+        observed.remove(VECTOR_STORE_OPERATIONS);
+        var storeOperations = vectorStoreOperations(trace);
+        if (storeOperations != null) observed.put(VECTOR_STORE_OPERATIONS, storeOperations);
         if (trace.get("llm.model.requestedExplicit") instanceof String explicit && !explicit.isBlank()) {
             observed.put("requestedModel", explicit);
         } else if (requestedModel != null) {
@@ -477,9 +497,16 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             observed.put("execution.events.totalCount", explicitExecTotal);
             observed.put("execution.events.omittedCount", Math.max(0L, explicitExecTotal - projectedExecEvents.size()));
         }
+        var searches = searchRows(trace);
+        var boundedSearches = capSearchRows(searches, SEARCH_ROW_LIMIT);
+        observed.remove(SEARCH_ROWS_OMITTED);
+        observed.remove(SEARCH_ROWS_COMPACTED);
+        if (boundedSearches.size() < searches.size()) {
+            observed.put(SEARCH_ROWS_OMITTED, searches.size() - boundedSearches.size());
+        }
         var receipt = new AnswerExecutionTrace(publicFacts(observed),
                 stageRows(trace.get("orch.events.v1")),
-                searchRows(trace), rows(toolRows, TOOL_FIELDS, 8),
+                boundedSearches, rows(toolRows, TOOL_FIELDS, 8),
                 rows(trace.get("llm.requestAttempt.summary.v1"), MODEL_ATTEMPT_FIELDS, 8),
                 projectedExecEvents);
         // The same bounded receipt is sent live and can be persisted.
@@ -501,8 +528,12 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                 }
                 receipt = new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), receipt.searches(),
                         receipt.tools(), receipt.modelAttempts(), trimmedEvents);
-            } else if (!receipt.searches().isEmpty() || !receipt.tools().isEmpty()
-                    || !receipt.modelAttempts().isEmpty() || !receipt.executionEvents().isEmpty()) {
+            } else if (!receipt.tools().isEmpty() || !receipt.modelAttempts().isEmpty()) {
+                receipt = new AnswerExecutionTrace(receipt.facts(), List.of(), receipt.searches(), List.of(), List.of(),
+                        receipt.executionEvents());
+            } else if (!receipt.searches().isEmpty()) {
+                receipt = compactSearchReceipt(receipt);
+            } else if (!receipt.executionEvents().isEmpty()) {
                 var facts = new LinkedHashMap<>(receipt.facts());
                 Long total = nonNegativeLong(facts.get("execution.events.totalCount"));
                 if (total != null) {
@@ -520,6 +551,44 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         return receipt;
     }
 
+    private static AnswerExecutionTrace compactSearchReceipt(AnswerExecutionTrace receipt) {
+        var searches = receipt.searches();
+        // Only already projected, bound provider receipts are eligible for compact storage.
+        var compact = searches.stream()
+                .filter(AnswerExecutionTrace::isBoundProviderReceipt)
+                .map(row -> fields(row, COMPACT_PROVIDER_FIELDS))
+                .toList();
+        if (compact.equals(searches)) compact = capSearchRows(searches, searches.size() - 1);
+        var facts = new LinkedHashMap<>(receipt.facts());
+        facts.put(SEARCH_ROWS_COMPACTED, true);
+        long newlyOmitted = searches.size() - compact.size();
+        if (newlyOmitted > 0L) {
+            Long previous = nonNegativeLong(facts.get(SEARCH_ROWS_OMITTED));
+            facts.put(SEARCH_ROWS_OMITTED, (previous == null ? 0L : previous) + newlyOmitted);
+        }
+        return new AnswerExecutionTrace(Collections.unmodifiableMap(facts), List.of(), compact,
+                List.of(), List.of(), receipt.executionEvents());
+    }
+
+    private static List<Map<String, Object>> capSearchRows(List<Map<String, Object>> rows, int limit) {
+        if (rows.size() <= limit) return rows;
+        var firstByProvider = new LinkedHashMap<Object, Map<String, Object>>();
+        for (var row : rows) {
+            if (isBoundProviderReceipt(row)) {
+                firstByProvider.putIfAbsent(row.getOrDefault("provider", row.get("engine")), row);
+            }
+        }
+        var prioritized = new java.util.LinkedHashSet<>(firstByProvider.values());
+        rows.stream().filter(AnswerExecutionTrace::isBoundProviderReceipt).forEach(prioritized::add);
+        prioritized.addAll(rows);
+        return prioritized.stream().limit(limit).toList();
+    }
+
+    private static boolean isBoundProviderReceipt(Map<String, Object> row) {
+        return row.get("receiptBinding") instanceof String binding && !"unknown".equals(binding)
+                && row.get("receiptKind") instanceof String kind && PROVIDER_RECEIPT_KINDS.contains(kind);
+    }
+
     private static List<Map<String, Object>> executionEventRows(Object raw) {
         if (!(raw instanceof List<?> items) || items.isEmpty()) return List.of();
         var valid = new ArrayList<Map<String, Object>>();
@@ -532,6 +601,10 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                     && ChatStreamEvent.ExecutionEventSignal.ALLOWED_EVENT_TYPES.contains(et) ? et : null;
             if (eventType == null) continue;
             out.put("eventType", eventType);
+            if (("SEARCH_STARTED".equals(eventType) || "SEARCH_COMPLETED".equals(eventType))
+                    && row.get("taskIdHash") instanceof String task && task.matches("hash:[0-9a-f]{12}")) {
+                out.put("taskIdHash", task);
+            }
             if (row.get("lifecycleState") instanceof String ls
                     && ChatStreamEvent.ExecutionEventSignal.ALLOWED_LIFECYCLE_STATES.contains(ls)) {
                 out.put("lifecycleState", ls);
@@ -575,7 +648,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
 
     private static final Set<String> TRACE_PINNED_MILESTONES = Set.of(
             "TASK_STARTED", "PLAN_UPDATED", "EVIDENCE_FOUND", "FILE_CHANGED",
-            "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
+            "SEARCH_COMPLETED", "TOOL_FAILED", "VALIDATION_COMPLETED", "TASK_COMPLETED", "TASK_CANCELLED");
 
     private static List<Map<String, Object>> evictOneExecutionEventRow(List<Map<String, Object>> rows) {
         if (rows.size() <= 1) return List.of();
@@ -590,7 +663,14 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             }
         }
         if (evictIdx < 0) {
+            // A long series of evidence updates must not displace a real search outcome.
             evictIdx = 1;
+            for (int i = 1; i < lastIdx; i++) {
+                if (!"SEARCH_COMPLETED".equals(rows.get(i).get("eventType"))) {
+                    evictIdx = i;
+                    break;
+                }
+            }
         }
         var copy = new ArrayList<Map<String, Object>>(rows.size() - 1);
         for (int i = 0; i < rows.size(); i++) {
@@ -694,7 +774,6 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
                 projected.put("receiptKind", bound.receiptKind());
                 projected.put("receiptBinding", bound.binding());
                 rows.add(Collections.unmodifiableMap(projected));
-                if (rows.size() == SEARCH_ROW_LIMIT) return List.copyOf(rows);
             }
         }
         return List.copyOf(rows);
@@ -767,6 +846,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         var row = bound.candidate().row();
         String provider = row.get("provider") instanceof String value ? value
                 : row.get("engine") instanceof String value ? value : bound.candidate().sourceKey();
+        String attemptId = bound.candidate().providerAttemptId();
+        if (attemptId != null) return provider + "|" + bound.receiptKind() + "|" + attemptId;
         Object scope = row.get("requestCountScope");
         if (scope == null) scope = row.get("countScope");
         if (scope == null) scope = row.get("clientAttemptBoundary");
@@ -920,6 +1001,78 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
         return summary;
     }
 
+    public static List<ChatStreamEvent.VectorRetrievalSnapshot> vectorRetrievalSnapshots(
+            Map<String, Object> meta, java.util.function.Function<Object, String> skipLabel) {
+        if (!(meta.get("vector.retrieval.executions.v1") instanceof List<?> rows) || rows.isEmpty()) return null;
+        List<ChatStreamEvent.VectorRetrievalSnapshot> snapshots = new ArrayList<>();
+        for (Object value : rows) {
+            if (snapshots.size() >= 32) break;
+            if (!(value instanceof Map<?, ?> row)) continue;
+            Object expected = meta.get("vector.retrieval.bindings.v1") instanceof Map<?, ?> bindings
+                    ? bindings.get(row.get("executionId")) : null;
+            Map<?, ?> binding = expected instanceof Map<?, ?> valueBinding ? valueBinding : Map.of();
+            Object ownerId = meta.get("vector.retrieval.ownerId");
+            Object requestId = meta.get("requestId");
+            if (!(requestId instanceof String id) || id.isBlank()) requestId = meta.get("x-request-id");
+            String requestHash = requestId instanceof String id && !id.isBlank() ? SafeRedactor.hashValue(id) : null;
+            String retrievalHash = meta.get("retrievalExecutionId") instanceof String id && !id.isBlank()
+                    ? SafeRedactor.hashValue(id) : null;
+            boolean bound = ownerId instanceof String id
+                    && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                    && ownerId.equals(binding.get("ownerId")) && ownerId.equals(row.get("ownerId"))
+                    && java.util.Objects.equals(requestHash, binding.get("requestIdHash"))
+                    && java.util.Objects.equals(binding.get("requestIdHash"), row.get("requestIdHash"))
+                    && java.util.Objects.equals(binding.get("retrievalExecutionIdHash"), row.get("retrievalExecutionIdHash"))
+                    && (retrievalHash == null || retrievalHash.equals(binding.get("retrievalExecutionIdHash")))
+                    && (!row.containsKey("requestId") || java.util.Objects.equals(requestId, row.get("requestId")))
+                    && (!row.containsKey("retrievalExecutionId")
+                        || java.util.Objects.equals(meta.get("retrievalExecutionId"), row.get("retrievalExecutionId")));
+            Integer[] counts = new Integer[4];
+            String[] keys = {"storeAttempts", "storeResponses", "rawMatchCount", "keptCount"};
+            for (int i = 0; i < keys.length; i++) {
+                Object count = row.get(keys[i]);
+                if (count instanceof Integer n && n >= 0 && n <= 1000000) counts[i] = n;
+            }
+            snapshots.add(new ChatStreamEvent.VectorRetrievalSnapshot(
+                    row.get("executionId") instanceof String id ? id : null,
+                    row.get("outcome") instanceof String outcome ? outcome : null,
+                    counts[0], counts[1], counts[2], counts[3], bound, skipLabel.apply(row.get("skipReason"))));
+        }
+        return snapshots.isEmpty() ? null : List.copyOf(snapshots);
+    }
+
+    // Preserve I/O only for complete sets of verified operations whose match counts were unavailable.
+    // Execution IDs deduplicate live events and are never persisted in this fact.
+    private static List<Map<String, Integer>> vectorStoreOperations(Map<String, Object> trace) {
+        Object input = trace.get("vector.retrieval.executions.v1");
+        if (!(input instanceof List<?> rows) || rows.isEmpty() || rows.size() > 32) return null;
+        var snapshots = vectorRetrievalSnapshots(trace, ignored -> null);
+        if (snapshots == null || snapshots.size() != rows.size()) return null;
+        var distinct = new LinkedHashMap<String, Map<String, Integer>>();
+        for (var row : snapshots) {
+            if (!Boolean.TRUE.equals(row.bindingVerified()) || row.executionId() == null
+                    || !"UNKNOWN".equals(row.outcome()) || row.storeAttempts() == null
+                    || row.storeResponses() == null || row.storeResponses() <= 0) return null;
+            var counts = Map.of("attempts", row.storeAttempts(), "responses", row.storeResponses());
+            var previous = distinct.putIfAbsent(row.executionId(), counts);
+            if (previous != null && !previous.equals(counts)) return null;
+        }
+        return List.copyOf(distinct.values());
+    }
+
+    private static List<Map<String, Integer>> checkedStoreOperations(Object value) {
+        if (!(value instanceof List<?> rows) || rows.isEmpty() || rows.size() > 32) return null;
+        var checked = new ArrayList<Map<String, Integer>>();
+        for (Object item : rows) {
+            if (!(item instanceof Map<?, ?> row) || row.size() != 2
+                    || !(row.get("attempts") instanceof Integer attempts) || attempts > 1_000_000
+                    || !(row.get("responses") instanceof Integer responses) || responses <= 0
+                    || responses > attempts) return null;
+            checked.add(Map.of("attempts", attempts, "responses", responses));
+        }
+        return List.copyOf(checked);
+    }
+
     private static Map<String, Object> fusionSummary(Object value) {
         // Persist only the same bounded counts and method as the live pipeline snapshot.
         if (!(value instanceof Map<?, ?> row)
@@ -940,6 +1093,7 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             return value instanceof String rp && rp.matches("[a-z0-9_]{1,24}(?::[a-z0-9_]{1,24}){0,5}") ? rp : null;
         }
         if ("retrieval.order.executions".equals(key)) return retrievalOrderExecutions(value);
+        if (VECTOR_STORE_OPERATIONS.equals(key)) return checkedStoreOperations(value);
         if ("retrieval.fusion.completed.v1".equals(key)) return fusionSummary(value);
         if ("factVerifier.comparisonTrust".equals(key)) return comparisonTrust(value);
         if ("factVerifier.entityCheck.first".equals(key) || "factVerifier.entityCheck.last".equals(key)) {
@@ -1051,6 +1205,8 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             return status != null && status >= 100L && status <= 599L ? status : null;
         }
         if (SEARCH_COUNT_FIELDS.contains(key)) return nonNegativeLong(value);
+        if (SEARCH_ROWS_OMITTED.equals(key)) return nonNegativeLong(value);
+        if (SEARCH_ROWS_COMPACTED.equals(key)) return value instanceof Boolean flag ? flag : null;
         if (TYPED_BOOLEAN_FACTS.contains(key)) return value instanceof Boolean flag ? flag : null;
         if (TYPED_LONG_FACTS.contains(key) || PHASE_METRICS.contains(key)) return nonNegativeLong(value);
         if (TYPED_LABEL_FACTS.contains(key) && !(value instanceof String)) return null;
@@ -1092,10 +1248,11 @@ public record AnswerExecutionTrace(Map<String, Object> facts, List<Map<String, O
             if (!(root.get("facts") instanceof Map<?, ?> raw)) return null;
             var facts = publicFacts(raw);
             if (!facts.containsKey("serverElapsedMs")) return null;
-            return new AnswerExecutionTrace(facts, rows(root.get("stages"), STAGE_FIELDS, 20),
-                    rows(root.get("searches"), SEARCH_FIELDS, 12), rows(root.get("tools"), TOOL_FIELDS, 8),
+            var trace = new AnswerExecutionTrace(facts, rows(root.get("stages"), STAGE_FIELDS, 20),
+                    rows(root.get("searches"), SEARCH_FIELDS, SEARCH_ROW_LIMIT), rows(root.get("tools"), TOOL_FIELDS, 8),
                     rows(root.get("modelAttempts"), MODEL_ATTEMPT_FIELDS, 8),
                     executionEventRows(root.get("executionEvents")));
+            return MAPPER.writeValueAsBytes(trace).length <= MAX_BYTES ? trace : null;
         } catch (Exception invalid) {
             return null;
         }

@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = Path(__file__).resolve().parent
@@ -19,6 +20,27 @@ import conditional_memory_router as cmr  # noqa: E402
 
 
 class ConditionalMemoryRouterTests(unittest.TestCase):
+    def test_stage2_reuses_catalog_result_at_git_boundary(self):
+        cat = {"status": "ok", "entries": [{
+            "id": "HK-CASE", "sourceFreshness": "current", "score": 99,
+            "identifierMatch": "exact", "validityClass": "IMMEDIATE_REUSE",
+            "commits": ["a" * 40], "summary": "Synthetic fixture",
+        }]}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("dev_knowledge_catalog.query_catalog", return_value=cat) as lookup, \
+                patch("git_experience_recall.recall", return_value={"entries": []}) as git:
+            root = Path(directory)
+            s1 = {"triggers": []}
+            current = cmr.retrieve_stage2_scoped(root, s1, ask="HK-CASE")
+            self.assertFalse(current["usedGitFallback"])
+            git.assert_not_called()
+            past = cmr.retrieve_stage2_scoped(root, s1, ask="커밋 이력")
+            self.assertTrue(past["usedGitFallback"])
+            self.assertIs(git.call_args.kwargs["catalog_result"], cat)
+            self.assertTrue(git.call_args.kwargs["force_git"])
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(git.call_count, 1)
+
     def test_01_stage1_clean_short_circuits_with_zero_history_scans(self):
         res = cmr.conditional_recall(ROOT, ask="README.md typo cleanup", targets=["README.md"])
         self.assertEqual(res["stageReached"], 1)

@@ -282,7 +282,7 @@ def lookup(root, topic):
                 'topic': str(e.get('domain') or ''),
                 'summary': str(e.get('summary') or ''),
                 'revalidateWhen': str(e.get('revalidateWhen') or e.get('reuseGuidance') or ''),
-                'verifiedAt': str(e.get('lastVerifiedAt') or e.get('period') or '') or None,
+                'verifiedAt': e.get('lastVerifiedAt') or None,
                 'current': is_cur,
                 'verification': 'CURRENT' if is_cur else 'evidence_needed',
             }))
@@ -297,11 +297,12 @@ def lookup(root, topic):
                 'topic': str(w.get('validityClass') or ''),
                 'summary': str(w.get('warning') or ''),
                 'revalidateWhen': '',
-                'verifiedAt': '2026-12-13T00:00:00+09:00',
-                'current': True,
-                'verification': 'CURRENT',
+                'verifiedAt': None,
+                'current': False,
+                'verification': 'evidence_needed',
             }))
-    scored_rows.sort(key=lambda item: (item[1]['current'], item[0], item[1]['verifiedAt'] or '', item[1]['path']), reverse=True)
+    # Preserve the catalog's ordering on ties. Path names carry no relevance signal.
+    scored_rows.sort(key=lambda item: (item[1]['current'], item[0]), reverse=True)
     return [r for _rel, r in scored_rows]
 
 

@@ -4,6 +4,8 @@ import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.service.chat.ChatRunExecutionContext;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -11,6 +13,7 @@ import java.util.Set;
 final class ChatWorkflowRequestTraceEnvelope {
     private static final String PREFETCH = "chat.workflow.controllerPrefetch.internal";
     private static final String OPENAI_RESPONSES_RUNS = "web.openai.attempt.runs";
+    private static final String WEB_AWAIT_EVENTS = "web.await.events";
     private static final String OPENAI_ADMITTED = "web.openai.admitted";
     private static final Set<String> COUNT_FIELDS = Set.of("rawSize", "rawCount", "parsedCount", "returnedCount",
             "afterBlockedCount", "afterStrictCount", "formattedBeforeDedupCount", "afterDedupCount", "afterFilterCount");
@@ -70,9 +73,16 @@ final class ChatWorkflowRequestTraceEnvelope {
                 if (accepted.size() == 32) break;
                 if (!(item instanceof Map<?, ?> row) || !provider.equals(row.get("provider"))
                         || !retrievalExecutionId.equals(row.get("retrievalExecutionId"))
+                        || (hashed(row.get("requestId")) && !requestHash.equals(row.get("requestId")))
                         || !(row.get("startedAtEpochMs") instanceof Number start) || start.longValue() < startedAtEpochMs
-                        || !(row.get("finishedAtEpochMs") instanceof Number end) || end.longValue() < start.longValue() || end.longValue() > now
+                        || start.longValue() > now
                         || !hashed(row.get("searchExecutionId")) || !hashed(row.get("providerAttemptId"))) continue;
+                if (!(row.get("finishedAtEpochMs") instanceof Number end)) {
+                    var pending = pendingProviderWire(provider, requestHash, row);
+                    if (!pending.isEmpty()) accepted.add(pending);
+                    continue;
+                }
+                if (end.longValue() < start.longValue() || end.longValue() > now) continue;
                 if ("codex_auth".equals(provider)) {
                     if (run.codexSearchAllowed() && accepted.isEmpty()) {
                         Map<String, Object> safe = nativeSearchRow(row, start.longValue(), end.longValue(), requestHash);
@@ -129,6 +139,8 @@ final class ChatWorkflowRequestTraceEnvelope {
             }
             if (!accepted.isEmpty()) rows.put(key, List.copyOf(accepted));
         }
+        var waits = controllerPrefetchWaits(requestHash, retrievalExecutionId, startedAtEpochMs, now);
+        if (!waits.isEmpty()) rows.put(WEB_AWAIT_EVENTS, waits);
         var naverRows = rows.get("web.naver.filter.runs");
         var braveRows = rows.getOrDefault("web.brave.attempt.runs", List.of());
         if (naverRows != null && TraceStore.get("web.naver.masked.runs") instanceof List<?> masks) {
@@ -237,9 +249,59 @@ final class ChatWorkflowRequestTraceEnvelope {
                         Map.copyOf(rows), Map.copyOf(dynamicFacts), Map.copyOf(internalFacts)));
     }
 
+    private static Map<String, Object> pendingProviderWire(String provider, String requestHash, Map<?, ?> row) {
+        if (!requestHash.equals(row.get("requestId")) || !Boolean.TRUE.equals(row.get("clientAttemptObserved"))
+                || !Boolean.FALSE.equals(row.get("providerReceiptObserved")) || Boolean.TRUE.equals(row.get("cacheHit"))
+                || row.containsKey("finishedAtEpochMs")) return Map.of();
+        boolean observedStart = switch (provider) {
+            case "brave" -> "resttemplate_exchange".equals(row.get("clientAttemptBoundary"))
+                    && "RESPONSE_NOT_OBSERVED".equals(row.get("failureClass")) && !row.containsKey("httpStatus");
+            case "naver" -> "webclient_subscription".equals(row.get("clientAttemptBoundary"))
+                    && "unknown".equals(row.get("failureClass")) && "unknown".equals(row.get("httpStatus"));
+            default -> false;
+        };
+        if (!observedStart || COUNT_FIELDS.stream().anyMatch(key -> row.containsKey(key) && !"unknown".equals(row.get(key)))) {
+            return Map.of();
+        }
+        var safe = new java.util.LinkedHashMap<String, Object>();
+        for (String key : List.of("provider", "requestId", "retrievalExecutionId", "searchExecutionId", "providerAttemptId",
+                "startedAtEpochMs", "clientAttemptBoundary", "clientAttemptObserved", "providerReceiptObserved")) {
+            safe.put(key, row.get(key));
+        }
+        if (hashed(row.get("queryHash"))) safe.put("queryHash", row.get("queryHash"));
+        safe.put("failureClass", "RESPONSE_NOT_OBSERVED");
+        safe.put("outcome", "UNKNOWN");
+        return Map.copyOf(safe);
+    }
+
     static ControllerPrefetch takeControllerPrefetch(ChatRequestDto req) {
         Object value = TraceStore.get(PREFETCH);
         return value instanceof ControllerPrefetch prefetch && matches(req, prefetch) ? prefetch : null;
+    }
+
+    private static List<Map<String, Object>> controllerPrefetchWaits(String requestHash, String retrievalExecutionId,
+            long startedAtEpochMs, long now) {
+        if (!(TraceStore.get(WEB_AWAIT_EVENTS) instanceof List<?> source)) return List.of();
+        var accepted = new java.util.ArrayList<Map<String, Object>>();
+        for (Object item : source) {
+            if (accepted.size() == 32) break;
+            if (!(item instanceof Map<?, ?> row) || !"light".equals(row.get("stage"))
+                    || !"public_light".equals(row.get("step")) || !requestHash.equals(row.get("requestId"))
+                    || !retrievalExecutionId.equals(row.get("retrievalExecutionId"))
+                    || !hashed(row.get("searchExecutionId")) || !hashed(row.get("providerAttemptId"))
+                    || !(row.get("tsMs") instanceof Number time) || time.longValue() < startedAtEpochMs || time.longValue() > now
+                    || !(row.get("engine") instanceof String engine) || !Set.of("naver", "brave", "exa").contains(engine)
+                    || !(row.get("cause") instanceof String cause) || !Set.of("ok", "timeout", "budget_exhausted",
+                            "cancelled", "interrupted", "execution", "done_null").contains(cause)
+                    || !(row.get("timeoutMs") instanceof Number timeout) || timeout.longValue() < 0L || timeout.longValue() > 1_500L
+                    || !(row.get("waitedMs") instanceof Number waited) || waited.longValue() < 0L || waited.longValue() > 1_000_000L) continue;
+            accepted.add(Map.ofEntries(
+                    Map.entry("stage", "light"), Map.entry("step", "public_light"), Map.entry("engine", engine),
+                    Map.entry("cause", cause), Map.entry("requestId", requestHash), Map.entry("retrievalExecutionId", retrievalExecutionId),
+                    Map.entry("searchExecutionId", row.get("searchExecutionId")), Map.entry("providerAttemptId", row.get("providerAttemptId")),
+                    Map.entry("tsMs", time.longValue()), Map.entry("timeoutMs", timeout.longValue()), Map.entry("waitedMs", waited.longValue())));
+        }
+        return List.copyOf(accepted);
     }
 
     static Map<String, Object> nativeSearchRow(Map<?, ?> row, long start, long end) {
@@ -338,26 +400,28 @@ final class ChatWorkflowRequestTraceEnvelope {
     static void restoreControllerPrefetch(ChatRequestDto req, ControllerPrefetch prefetch) {
         if (prefetch == null || !matches(req, prefetch) || !prefetch.traceHash().equals(TraceStore.get("trace.id"))) return;
         prefetch.rows().forEach((key, incoming) -> {
-            if (TraceStore.get(key) instanceof List<?> existing && !existing.isEmpty()) {
-                var merged = new java.util.ArrayList<Object>(existing);
-                var seenAttempts = new java.util.HashSet<Object>();
-                for (Object item : existing) {
-                    if (item instanceof Map<?, ?> row && row.get("providerAttemptId") != null) {
-                        seenAttempts.add(row.get("providerAttemptId"));
-                    }
-                }
-                for (Map<String, Object> row : incoming) {
-                    Object attemptId = row.get("providerAttemptId");
-                    if (attemptId == null || seenAttempts.add(attemptId)) merged.add(row);
-                }
-                TraceStore.put(key, java.util.List.copyOf(merged));
-            } else {
-                TraceStore.put(key, incoming);
-            }
+            List<?> existing = TraceStore.get(key) instanceof List<?> rows ? rows : List.of();
+            TraceStore.put(key, mergeRequestAttempts(prefetch.requestHash(), existing, incoming));
         });
         prefetch.dynamicFacts().forEach(TraceStore::put);
         prefetch.internalFacts().forEach(TraceStore::putInternal);
     }
+
+    private static List<Map<?, ?>> mergeRequestAttempts(String requestHash, List<?> existing, List<?> incoming) {
+        var merged = new ArrayList<Map<?, ?>>();
+        var seenAttempts = new HashSet<AttemptIdentity>();
+        for (List<?> batch : List.of(existing, incoming)) {
+            for (Object item : batch) {
+                if (!(item instanceof Map<?, ?> row) || !requestHash.equals(row.get("requestId"))) continue;
+                Object attemptId = row.get("providerAttemptId");
+                var identity = new AttemptIdentity(row.get("retrievalExecutionId"), row.get("searchExecutionId"), attemptId);
+                if (attemptId == null || seenAttempts.add(identity)) merged.add(row);
+            }
+        }
+        return List.copyOf(merged);
+    }
+
+    private record AttemptIdentity(Object retrievalId, Object searchId, Object attemptId) { }
 
     private static boolean matches(ChatRequestDto req, ControllerPrefetch prefetch) {
         var run = ChatRunExecutionContext.current();

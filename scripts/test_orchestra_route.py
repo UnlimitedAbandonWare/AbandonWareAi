@@ -4,6 +4,7 @@ Run: python -B scripts/test_orchestra_route.py   (exit 0 = all pass)
 --no-classifiers keeps it offline; boundary inputs are crafted fixtures.
 """
 import json
+from datetime import datetime, timezone
 import hashlib
 import shutil
 import subprocess
@@ -176,6 +177,7 @@ def main():
         check("research apply stores DEVIN", r["applied"] and stored["lane"] == "DEVIN")
 
         # Exercise both idea branches with and without Grok.
+        rules = routing.load_json(RULES)
         for label, fields in (
             ("vague", {"summary": "아이디어: 해볼까"}),
             ("default", {"summary": "Compare available approaches for the proposed feature "
@@ -183,9 +185,20 @@ def main():
                          "files": ["notes/example.txt"]}),
         ):
             s = sig_new(**{"from": "user", "kind": "idea", **fields})
-            r = route(s["id"])
+            # The availability branch must remain testable after the scheduled cutoff.
+            r = routing.decide(ROOT, STORE, s, rules, now=datetime(2026, 12, 12, tzinfo=timezone.utc))
+            r["nextAgent"] = routing.next_agent(r["lane"], s, rules)
             check(f"{label} idea->GROKBOT_AMPLIFY",
                   r["lane"] == "GROKBOT_AMPLIFY" and r["nextAgent"] == "grokbot")
+            live = route(s["id"])
+            disabled, _ = routing._grok_cli_auto_disabled(ROOT)
+            if disabled:
+                check(f"{label} disabled->read-only DEVIN",
+                      live["lane"] == "DEVIN" and live["nextAgent"] == "devin"
+                      and live["requiredInputs"] == {"access": "read-only"})
+            else:
+                check(f"{label} enabled->GROKBOT_AMPLIFY",
+                      live["lane"] == "GROKBOT_AMPLIFY" and live["nextAgent"] == "grokbot")
             r = route(s["id"], ["--grokbot-absent"])
             check(f"{label} absent->read-only DEVIN",
                   r["lane"] == "DEVIN" and r["nextAgent"] == "devin"

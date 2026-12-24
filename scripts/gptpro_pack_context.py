@@ -225,6 +225,7 @@ def build_start_here(profile: str, sha7: str, dirty: bool, kst_now: str,
         "- 답할 때 `파일:줄`로 명시. 추측은 `확인 필요`로 표시할 것.",
         "- 비밀값(.env, API 키, 토큰)은 이 팩에 없으니 요청하지 말 것 — env 이름 수준으로만 안내.",
         "- 팩에 없는 파일은 `확인 필요`로 표시하고 경로를 적어 줄 것.",
+        "- 정정안은 `.ai-context/OPERATIONS.md`에 따라 작업, 대체할 판본, 소스·맥락 SHA, 근거와 다음 검사를 적고 검토 전에는 적용하지 말 것.",
         "",
     ]
     return "\n".join(lines)

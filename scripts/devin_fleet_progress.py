@@ -70,7 +70,7 @@ import runpy
 import sys
 
 bridge = runpy.run_path(sys.argv[1])
-ledger = bridge["ledger_get"]()
+ledger = None
 hash_spec = bridge["spec_hash"]
 runs_entries = None
 recent_cache = None
@@ -92,6 +92,13 @@ for name, spec in json.load(sys.stdin).items():
                      or record.get("requestedModel") == spec["model"])))
             and record.get("workBinding") == spec["registrationBinding"] and not record.get("dryRun")
         )
+    if spec.get("existing_run_id"):
+        rid = spec["existing_run_id"]
+        if _matches(bridge["load_rec"](rid), rid):
+            found[name] = rid
+        continue
+    if ledger is None:
+        ledger = bridge["ledger_get"]()
     ids = set()
     keys = {identity, *hashes}
     for rid in {ledger[key] for key in keys if ledger.get(key)}:
@@ -401,7 +408,9 @@ def _load_campaign_tasks_for_deps(deps) -> dict:
 
 def _resolve_dep_actual_stage(ref: str, deps, jobs: dict) -> str:
     if ref in jobs and not str(ref).startswith("crosswave:"):
-        if jobs[ref].get("stage") == "PASS" and unregistered_acceptance(jobs[ref]):
+        from devin_fleet_supervisor_helper import directly_accepted
+        if jobs[ref].get("stage") == "PASS" and (
+                not directly_accepted(jobs[ref]) or unregistered_acceptance(jobs[ref])):
             return "REVIEW"
         return str(jobs[ref].get("stage") or "DEPENDENCY_HOLD")
     if not str(ref).startswith("crosswave:"):
@@ -567,6 +576,8 @@ def normalize_plan(doc, fleet, namespace, **validation_options):
     validate_execution_contracts(raw, norms, ancestors)
     for norm in norms:
         index = norm["index"]
+        if names[index] in seeds and norm.get("requireNativeDevin"):
+            norm["existing_run_id"] = seeds[names[index]]
         if names[index] in findings:
             norm["on_finding"] = findings[names[index]]
         if raw[index].get("requireNativeDevin") is True:
@@ -674,9 +685,11 @@ def record_native_status(job, row):
         prior = {}
     snapshot = {"run_id": rid}
     for source in (prior, row):
-        for key in ("nativeStarted", "alternateStarted", "returned"):
+        for key in ("nativeStarted", "alternateStarted", "returned", "accepted"):
             if type(source.get(key)) is bool:
                 snapshot[key] = source[key]
+        if source.get("acceptanceStatus") in ("PASS", "FAIL", "UNKNOWN", "UNVERIFIED"):
+            snapshot["acceptanceStatus"] = source["acceptanceStatus"]
         status = source.get("state")
         if status in ("PENDING", "DISPATCHING", "RUNNING", "DONE", "NEEDS_CONFIRM", "FAILED", "BLOCKED", "STOPPED",
                       "UNKNOWN", "INTERRUPTED_REBOOT", "DEFERRED_PRE_REBOOT", "DELIVERY_UNKNOWN"):
@@ -719,7 +732,10 @@ def registration_binding(spec, root):
                 preimages[name.casefold()] = hashlib.file_digest(stream, "sha256").hexdigest()
         except FileNotFoundError:
             preimages[name.casefold()] = None
-    return {"contextSha256": hashlib.sha256(spec["context"].strip().encode()).hexdigest(),
+    from devin_plan_tools import handoff_context
+    from devin_offload_cli import MAX_CONTEXT_BYTES
+    context = handoff_context(spec, MAX_CONTEXT_BYTES)
+    return {"contextSha256": hashlib.sha256(context.strip().encode()).hexdigest(),
             "scopePreimages": preimages}
 
 
@@ -940,25 +956,32 @@ def fleet_status(worker, native):
 
 
 def receipt_outcome(status, receipt, expected):
+    if not isinstance(status, dict) or not isinstance(receipt, dict) or not expected:
+        return None
     result = receipt.get("result_json")
     if (status.get("returned") is not True or receipt.get("ok") is not True
+            or receipt.get("returned", True) is not True or status.get("terminal", True) is not True
+            or receipt.get("terminal", True) is not True
+            or receipt.get("run_id", status.get("run_id")) != status.get("run_id")
             or receipt.get("state") != status.get("state") or not isinstance(result, dict)):
         return None
     checks = result.get("acceptance")
-    if not isinstance(checks, list) or not all(isinstance(row, dict) for row in checks):
+    if not isinstance(checks, list) or not checks or not all(isinstance(row, dict) for row in checks):
         return None
-    if (status["state"] == "DONE" and status.get("accepted") is True
-            and receipt.get("accepted") is True and result.get("status") in ("DONE", "PASS")
-            and all(row.get("result") == "PASS" and isinstance(row.get("evidence"), str)
-                    and row["evidence"].strip() for row in checks)
-            and sorted(str(row.get("check") or "").strip() for row in checks) == sorted(expected)):
+    labels = [str(row.get("check") or "").strip() for row in checks]
+    if len(set(labels)) != len(labels) or sorted(labels) != sorted(expected):
+        return None
+    if any(row.get("result") not in ("PASS", "FAIL") or not isinstance(row.get("evidence"), str)
+           or not row["evidence"].strip() for row in checks):
+        return None
+    if (status.get("state") == "DONE" and result.get("status") in ("DONE", "PASS")
+            and all(r.get("accepted") is True and r.get("acceptanceStatus", "PASS") == "PASS"
+                    and r.get("verdict") in (None, "", "DONE", "PASS") for r in (status, receipt))
+            and all(row["result"] == "PASS" for row in checks)):
         return "PASS"
-    if (status.get("acceptanceStatus") == receipt.get("acceptanceStatus") == "FAIL"
-            and status["state"] in ("DONE", "FAILED")
-            and any(isinstance(check, dict) and check.get("check") in expected
-                    and check.get("result") == "FAIL" and isinstance(check.get("evidence"), str)
-                    and check["evidence"].strip() and not BOUNDARY.search(check["evidence"])
-                    for check in checks)):
+    if (all(r.get("accepted") is False and r.get("acceptanceStatus") == "FAIL"
+            for r in (status, receipt)) and status.get("state") in ("DONE", "FAILED")
+            and any(row["result"] == "FAIL" and not BOUNDARY.search(row["evidence"]) for row in checks)):
         return "FAIL"
     return None
 
@@ -1165,6 +1188,33 @@ def _circuit_active(state):
     return bool(state.get("hybridResilience"))
 
 
+def _unconfirmed_native_seeds(jobs, specs, fleet):
+    """Match a pinned prior registration locally without discovering any other run."""
+    pending, held = {}, set()
+    for name, spec in specs.items():
+        rid = spec.get("existing_run_id")
+        if not rid or not spec.get("requireNativeDevin"):
+            continue
+        job = jobs[name]
+        held.add(name)
+        if job.get("run_id") != rid:
+            continue
+        try:
+            binding = job.get("registrationBinding") or registration_binding(spec, fleet.REPO_ROOT)
+        except (OSError, ValueError):
+            continue
+        pending[name] = dict(spec, registrationBinding=binding)
+    if pending:
+        found = lookup_registrations(pending, fleet.offload.DEVIN_SUB) or {}
+        for name, spec in pending.items():
+            if found.get(name) == spec["existing_run_id"]:
+                held.remove(name)
+    for name in held:
+        jobs[name].update(stage="REVIEW", accepted=False, acceptanceStatus="UNVERIFIED",
+                          blockerReason="existing-registration-unconfirmed")
+    return held
+
+
 def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe_only=False):
     from vibe_chat_autorefresh import packaged_path, scoped_postimages
 
@@ -1197,8 +1247,9 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
         if job["stage"] == "PASS" and unregistered_acceptance(job, spec):
             job.update(stage="REVIEW", accepted=False, acceptanceStatus="UNVERIFIED",
                        blockerReason="unregistered_acceptance")
+    unconfirmed = _unconfirmed_native_seeds(jobs, specs, fleet)
     active = {j["run_id"]: name for name, j in jobs.items()
-              if j.get("run_id") and (j["stage"] not in FINISHED or (j["stage"] == "PASS" and j.get("acceptanceCoverage")))
+              if name not in unconfirmed and j.get("run_id") and (j["stage"] not in FINISHED or (j["stage"] == "PASS" and j.get("acceptanceCoverage")))
               and j.get("executor") != "sol62_fallback"}
     if not active:
         return {}
@@ -1250,6 +1301,8 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
         job["started"] |= row.get("started") is True
         if row:
             job["pid"] = row.get("pid") if not row.get("terminal") else None
+            if row.get("terminal") and row.get("modelSeen"):
+                job["modelSeen"] = row["modelSeen"]
             for fld in ("devin_run_dir", "reason", "startedAt", "verdict", "httpStatus", "fallback",
                         "fallbackProvider", "holdSeconds", "retryAfter", "cooldownUntilUtc", "acceptanceStatus"):
                 if fld in row and row.get(fld) is not None:
@@ -1277,7 +1330,11 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
             job.update(stage="ACCESS_HOLD", blockerReason=reason)
             observe_native_review(state, job, row, reason, deadline, fleet.REPO_ROOT, fleet.offload.DEVIN_SUB)
             continue
-        if specs[name].get("requireNativeDevin") is True and row.get("fallbackProvider"):
+        if specs[name].get("requireNativeDevin") is True and (
+                row.get("fallbackProvider") or row.get("alternateStarted") is True or
+                (row.get("terminal") is True and (row.get("nativeStarted") is not True
+                 or row.get("requireNativeDevin") is not True
+                 or row.get("requestedModel") != specs[name].get("model")))):
             job.update(stage="ACCESS_HOLD", blockerReason="native_devin_acceptance_required")
             continue
         if recovery is not None and row.get("started") is True:
@@ -1318,6 +1375,10 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
         if outcome is None and receipt_checklist_mismatch(receipt, specs[name]["acceptance"]):
             job.update(blockerReason="acceptance-checklist-mismatch", failureClass="ACCEPTANCE_CHECKLIST_MISMATCH")
             continue
+        if outcome is None and (row.get("accepted") is True or receipt.get("accepted") is True
+                                or specs[name].get("requireNativeDevin")):
+            job.update(accepted=False, acceptanceStatus="UNVERIFIED", blockerReason="receipt-unconfirmed")
+            continue
         if not observe_only and recovery is not None and outcome != "PASS":
             if prepare_replacement(path, job, row, receipt, recovery, fleet.REPO_ROOT,
                                    spec=specs[name], jobs=jobs, state=state, fleet=fleet):
@@ -1335,6 +1396,9 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
                 # Keep this run eligible for context recovery if the campaign resumes.
                 continue
         if job["access"] == "edit":
+            if outcome != "PASS":
+                job.update(stage=outcome, accepted=False, **receipt_fields)
+                continue
             runtime = any(packaged_path(p) for p in job["allowed_paths"])
             if runtime and (outcome != "PASS" or not any(
                     isinstance(v, dict) and v.get("state") == "DONE" and v.get("accepted") is True
@@ -1357,8 +1421,11 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
             if job.get("released") is not True:
                 job["stage"] = "RELEASE_PENDING"
                 continue
-        job.update(stage=outcome, **receipt_fields)
+        job.update(stage=outcome, accepted=outcome == "PASS", **receipt_fields)
         if outcome == "PASS":
+            # A late, proven receipt supersedes the prior observation for this same ID.
+            if job.get("verdict") and not row.get("verdict"):
+                job["previousVerdict"] = job.pop("verdict")
             if cb is not None:
                 cb.record_success(worker=name)
             repo_root = getattr(fleet, "REPO_ROOT", None)
@@ -1497,7 +1564,9 @@ def materialize_findings(jobs, specs, fleet):
 
 
 def ready_for_review(jobs):
-    if any(j["stage"] == "PASS" and unregistered_acceptance(j) for j in jobs.values()):
+    from devin_fleet_supervisor_helper import directly_accepted
+    if any(j["stage"] == "PASS" and (not directly_accepted(j) or unregistered_acceptance(j))
+           for j in jobs.values()):
         return False
     stages = {job["stage"] for job in jobs.values()}
     return bool(stages <= FINISHED and "PASS" in stages and all(
@@ -1521,7 +1590,8 @@ def recheck_review_receipts(jobs, fleet, pending_review=None):
         receipt = receipts.get(rid, {})
         if (unregistered_acceptance(jobs[name]) or receipt.get("ok") is not True
                 or (receipt.get("accepted") is not True and rid != pending_review)
-                or receipt.get("state") != "DONE"
+                or receipt.get("state") != "DONE" or receipt.get("returned", True) is not True
+                or (rid != pending_review and receipt.get("acceptanceStatus", "PASS") != "PASS")
                 or result_digest(receipt.get("result_json")) != jobs[name].get("resultSha256")):
             absent.append(name)
     return absent, receipts
@@ -1699,9 +1769,12 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         if job["stage"] == "READY" and ext_dealer and ext_dealer not in {"auto", "devin", "in-flight"}:
             job["blockerReason"] = f"external_dealer:{ext_dealer}"
             continue
-        if (not ready(job, dependencies[name], jobs, finding=spec.get("on_finding"))
-                or running_scope_overlap(job, jobs) or slots <= 0):
+        if not ready(job, dependencies[name], jobs, finding=spec.get("on_finding")):
             continue
+        if running_scope_overlap(job, jobs) or slots <= 0:
+            job["blockerReason"] = "admission-slots-full" if slots <= 0 else "active-scope-overlap"
+            continue
+        job.pop("blockerReason", None)
         if time.monotonic() + 2 * CALL_SEC > deadline:
             yielded = True
             continue
@@ -1772,6 +1845,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                 save(path, state)
                 continue
             job["continuityRegistrationRef"] = ref
+        if "toolRoute" in spec:
+            job["toolRoute"] = spec["toolRoute"]
         job.update(stage="SUBMITTING", registrationBinding=binding, receiptLookups=0,
                    receiptLookupVersion=RECEIPT_LOOKUP_VERSION, registrationStartedAt=coord.utc_now().isoformat())
         call_args = args
@@ -1848,7 +1923,9 @@ def running_scope_overlap(job, jobs):
     if job["stage"] != "READY" or job["access"] != "edit":
         return False
     # A terminal edit with missing evidence still owns its paths.
-    return any(other["access"] == "edit" and other["stage"] not in FINISHED | {"READY", "DEPENDENCY_HOLD"}
+    return any(other["access"] == "edit" and (
+                   other["stage"] not in FINISHED | {"READY", "DEPENDENCY_HOLD"}
+                   or other["stage"] == "FAIL" and not other.get("released") and other.get("run_id"))
                and any(coord.overlap(a.lower(), b.lower())
                        for a in job["allowed_paths"] for b in other["allowed_paths"])
                for other in jobs.values())

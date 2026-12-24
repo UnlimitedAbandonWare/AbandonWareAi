@@ -52,6 +52,84 @@ def history(tmp_path):
     return History(tmp_path / "repo")
 
 
+def test_split_projection_recovers_four_candidates_without_claiming_a_missing_source(history):
+    originals = []
+    for n in range(4):
+        msg = (f"Synthetic projection {n}\n\n"
+               f"Task-Id: fixture-{n}\nAgent: fixture\n\nSource-Commit: {'a' * 40}\n")
+        originals.append(history.record({"a.txt": str(n).encode()}, msg))
+    bulk = history.record({"bulk.txt": b"bulk"}, f"Bulk\n\nReason: combined\n\nSource-Commit: {'b' * 40}\n")
+    parsed = history.git("log", "--first-parent", "-5", "--format=%(trailers:only,unfold)")
+    assert parsed.count(b"Task-Id:") == 0
+    for n in range(4):
+        history.record({"a.txt": str(n).encode()},
+                       f"New projection {n}\n\nTask-Id: fixture-{n}\n"
+                       f"Agent: fixture\nSource-Commit: {'a' * 40}\n")
+    assert history.git("log", "-4", "--format=%(trailers:only,unfold)").count(b"Task-Id:") == 4
+    rows = {row["sha"]: row for row in inspect_git.commit_experience(history.root, limit=9)}
+    assert "taskIdCandidate" not in rows[bulk] and "taskId" not in rows[bulk]
+    assert [rows[sha].get("taskIdCandidate") for sha in originals] == [
+        f"fixture-{n}" for n in range(4)
+    ]
+    assert all("taskId" not in rows[sha] for sha in originals)
+
+
+@pytest.mark.parametrize("block", [
+    "> Task-Id: ignored\nAgent: fixture",
+    "Task-Id: one\nTask-Id: other\nAgent: fixture",
+    "Task-Id: ../invalid\nAgent: fixture",
+    "Task-Id: ignored\nAgent: password=synthetic",
+    "Task-Id: ignored\nArbitrary: unsupported",
+])
+def test_split_projection_rejects_ambiguous_preceding_block(history, block):
+    history.record({"a.txt": b"a"}, f"Projection\n\n{block}\n\nSource-Commit: {'c' * 40}\n")
+    row = inspect_git.commit_experience(history.root, limit=1)[0]
+    assert "taskIdCandidate" not in row and "taskId" not in row
+
+
+@pytest.mark.parametrize("variant", ["exact", "combined", "wrong-metadata", "wrong-preimage", "wrong-scope",
+                                     "short-source-ref", "snapshot"])
+def test_projected_task_is_attached_only_for_matching_journal_and_patch(history, variant):
+    base = history.record({"a.txt": b"before\n"}, "Base")
+    message = ("Repair lookup\n\nTask-Id: source-fixture\nAgent: fixture\n"
+               "Decision: Keep both paths\nReport-Ref: docs/fixture.md\n"
+               "Metric-Delta: 2/2 under fixture conditions\n")
+    source = history.record({"a.txt": b"after\n"}, message)
+    original = inspect_git.commit_experience(history.root, limit=1)[0]
+    assert original["taskLinkStatus"] == "direct-journal-unconfirmed"
+    history.head = base
+    files = {"a.txt": b"after\n"}
+    if variant == "combined":
+        files["other.txt"] = b"additional\n"
+    if variant == "wrong-preimage":
+        history.record({"a.txt": b"other parent\n"}, "Other parent")
+    projected_message = message
+    if variant == "wrong-metadata":
+        projected_message = message.replace("Keep both paths", "Discard both paths")
+    source_key = "Source-Head" if variant == "snapshot" else "Source-Commit"
+    signed = history.record(files, f"{projected_message}\n{source_key}: {source}\n")
+    directory = history.root / "data/agent-handoff/codex-autonomy/source-fixture"
+    directory.mkdir(parents=True)
+    path = directory / "journal.json"
+    path.write_text(json.dumps({"schemaVersion": "awx.work_journal.v1", "taskId": "source-fixture",
+                                "plannedScope": ["other.txt"] if variant == "wrong-scope" else ["a.txt"],
+                                "events": [{"commits": [source[:8] if variant == "short-source-ref" else source]}]}),
+                    encoding="utf-8")
+    row = inspect_git.commit_experience(history.root, limit=1)[0]
+    assert row["sha"] == signed and signed != source
+    if variant == "snapshot":
+        assert row["taskLinkStatus"] == "snapshot-source-head"
+        assert row["sourceHead"] == source and "taskId" not in row
+    elif variant == "exact":
+        assert row["taskLinkStatus"] == "projection-matched"
+        assert row["sourceCommit"] == source and row["taskId"] == "source-fixture"
+        for key in ("Decision", "Report-Ref", "Metric-Delta"):
+            assert row["trailers"][key] == original["trailers"][key]
+    else:
+        assert row["taskLinkStatus"] == "legacy-candidate"
+        assert row["taskIdCandidate"] == "source-fixture" and "taskId" not in row
+
+
 def test_projects_body_labels_trailers_and_full_path_names(history, capsys):
     sha = history.record({"src/가나다.txt": b"a\n", "other.txt": b"b\n"}, """Repair retrieval
 
@@ -117,8 +195,17 @@ def test_checks_head_worktree_and_deleted_paths(history):
     (history.root / "a.txt").write_bytes(b"uncommitted\n")
     row = inspect_git.commit_experience(history.root, limit=1)[0]
     assert row["sha"] == tip and row["sourceFreshness"] == "drifted"
+    assert row["pathFreshness"] == {"a.txt": "drifted"}
     (history.root / "a.txt").unlink()
     assert inspect_git.commit_experience(history.root, limit=1)[0]["sourceFreshness"] == "deleted"
+
+
+def test_target_path_freshness_preserves_current_part_of_a_drifted_commit(history):
+    source = history.record({"changed.txt": b"a", "same.txt": b"b"}, "two paths")
+    history.record({"changed.txt": b"c", "same.txt": b"b"}, "change one")
+    row = inspect_git.commit_experience(history.root, revision=source)[0]
+    assert row["sourceFreshness"] == "drifted"
+    assert row["pathFreshness"] == {"changed.txt": "drifted", "same.txt": "current"}
 
 
 def test_handles_empty_commits_and_unresolved_task_ids(history):

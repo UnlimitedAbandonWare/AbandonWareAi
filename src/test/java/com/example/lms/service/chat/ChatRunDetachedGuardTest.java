@@ -446,6 +446,16 @@ class ChatRunDetachedGuardTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void detachAndExplicitStopCancelAnActiveProviderHttpConnection(boolean explicitStop) throws Exception {
+        assertProviderConnectionCancelled(explicitStop, false);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void detachAndExplicitStopCancelBeforeProviderResponseHeaders(boolean explicitStop) throws Exception {
+        assertProviderConnectionCancelled(explicitStop, true);
+    }
+
+    private static void assertProviderConnectionCancelled(boolean explicitStop, boolean holdResponseHeaders) throws Exception {
         var requestObserved = new java.util.concurrent.CountDownLatch(1);
         var peerClosed = new java.util.concurrent.CountDownLatch(1);
         var requests = new java.util.concurrent.atomic.AtomicInteger();
@@ -456,6 +466,7 @@ class ChatRunDetachedGuardTest {
                             connection.channel().closeFuture().addListener(done -> peerClosed.countDown()));
                     return request.receive().then(reactor.core.publisher.Mono.defer(() -> {
                         requestObserved.countDown();
+                        if (holdResponseHeaders) return reactor.core.publisher.Mono.<Void>never();
                         return response.header("Content-Type", "text/event-stream")
                                 .sendString(reactor.core.publisher.Flux.interval(java.time.Duration.ofMillis(100))
                                         .map(tick -> ": fixture heartbeat\n\n")).then();

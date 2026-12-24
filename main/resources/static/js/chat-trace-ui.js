@@ -9,6 +9,9 @@
   const SNAPSHOT_ID = /^[A-Za-z0-9_.:-]{1,160}$/;
   const FIELD_KEY = /^[A-Za-z0-9_.:-]{1,80}$/;
   const FIELD_VALUE = /^[\x20-\x7E]{0,160}$/;
+  const DETAIL_STATUSES = new Set(["observed", "not_observed", "not_requested", "summary_only"]);
+  const DETAIL_REASONS = new Set(["raw_detail_unavailable", "raw_search_detail_unavailable", "web_search_not_requested",
+    "sse_utf8_limit", "detail_render_failed", "detail_serialization_failed"]);
   const RUNTIME_KINDS = new Set(["request-scope", "plan-mode", "answer-mode", "debug-live",
     "debug-final", "transformer", "stream-event", "fallback-evidence", "execution-mode"]);
   const TAGS = ["details", "summary", "div", "span", "p", "strong", "em", "small", "code",
@@ -16,17 +19,18 @@
     "h3", "h4", "dl", "dt", "dd", "br", "b"];
   const byAssistant = new WeakMap();
   const byPanel = new WeakMap();
+  const retiredAssistants = new WeakSet();
   let activeSnapshotFetches = 0;
   const traceToggle = document.querySelector("[data-chat-trace-toggle]");
   const disclosureParts = ["details.search-trace", "details.trace-orch", "details.trace-ablation-contributors"];
   const ablationSelector = ".trace-ablation, .trace-ablation-saved";
-  if (traceToggle && new URLSearchParams(window.location?.search || "").get("inspector") === "1") {
-    traceToggle.checked = true;
+  function tracePreference() {
+    if (!traceToggle || !document.querySelector("[data-admin-diagnostics]")) return null;
+    return traceToggle.dataset.tracePreference || "checking";
   }
 
   function enabled() {
-    return Boolean(document.querySelector("[data-admin-diagnostics]") &&
-      document.querySelector("[data-chat-trace-toggle]")?.checked);
+    return tracePreference() === "verified" && traceToggle.checked;
   }
 
   function withDebugQuery(path) {
@@ -39,7 +43,60 @@
     const note = document.createElement("p");
     note.className = "awx-trace-status";
     note.textContent = message;
-    state.body.replaceChildren(note);
+    if (state.livePreview) {
+      note.className += " awx-trace-status-update";
+      state.body.querySelector(".awx-trace-status-update")?.remove();
+      state.body.appendChild(note);
+    } else state.body.replaceChildren(note);
+  }
+
+  function showPreferenceNotice(state, preference) {
+    const checking = preference === "checking";
+    state.preferenceNotice = true;
+    state.summary.textContent = "이 답변 추적 · " + (checking ? "표시 권한 확인 중" : "표시 권한 미확인");
+    state.overview.textContent = "";
+    state.action.hidden = true;
+    state.panel.hidden = false;
+    state.slot.hidden = false;
+    state.body.replaceChildren();
+    status(state, checking ? "개인 설정과 표시 권한을 확인하는 중입니다." : "개인 설정과 표시 권한을 확인하지 못했습니다.");
+  }
+
+  const snapshotAttributes = ["traceSnapshotId", "traceStorage", "traceError"];
+
+  function suspendTraceDetail(state, preference) {
+    abortSnapshot(state);
+    if (!state.preferenceNotice && !state.panel.hidden) {
+      // Keep the sanitized working nodes detached so their disclosure and controls survive revalidation.
+      const attributes = Object.fromEntries(snapshotAttributes.map(key => [key, state.panel.dataset[key]]));
+      state.suspendedDetail = {
+        overview: state.overview.textContent,
+        metadata: Array.from(state.metadata.childNodes),
+        body: Array.from(state.body.childNodes),
+        attributes
+      };
+      state.metadata.replaceChildren();
+      for (const key of snapshotAttributes) delete state.panel.dataset[key];
+    }
+    state.ablationRequested = false;
+    showPreferenceNotice(state, preference);
+  }
+
+  function resumeTraceDetail(state) {
+    const suspended = state.suspendedDetail;
+    state.suspendedDetail = null;
+    state.preferenceNotice = false;
+    if (!suspended) {
+      showOverview(state, publicSummaries.get(state.assistant) || {});
+      status(state, "이 답변과 연결된 저장 상세가 있으면 표시합니다.");
+      return;
+    }
+    state.overview.textContent = suspended.overview;
+    state.metadata.replaceChildren(...suspended.metadata);
+    state.body.replaceChildren(...suspended.body);
+    for (const [key, value] of Object.entries(suspended.attributes)) {
+      if (value !== undefined) state.panel.dataset[key] = value;
+    }
   }
 
   function abortSnapshot(state) {
@@ -52,8 +109,17 @@
   function updateTraceAction(state) {
     const ablation = state.body.querySelector(ablationSelector);
     const root = state.body.querySelector("details.search-trace");
-    const search = root?.firstElementChild?.textContent?.trim().startsWith("Search Trace");
-    state.summary.textContent = "이 답변 추적" + (search ? " · 검색 상세" : "") + (ablation ? " · 기여분해" : "");
+    const web = publicSummaries.get(state.assistant)?.mechanismProjection?.lanes?.web;
+    const searched = web?.rows?.some(row => !row.hasConflict &&
+      ["start_observed", "receipt_observed", "cache_observed"].includes(row.evidenceLevel));
+    const search = state.detailStatus !== "not_requested" && (searched ||
+      state.detailReason === "raw_search_detail_unavailable" ||
+      root?.firstElementChild?.textContent?.trim().startsWith("Search Trace"));
+    const partial = state.detailStatus === "not_observed" || state.detailStatus === "summary_only" ||
+      ["truncated", "missing_or_evicted"].includes(state.panel.dataset.traceError);
+    state.summary.textContent = "이 답변 추적" + (search ? " · 검색 상세" : "") +
+      (partial ? " · 일부 기록 없음" : state.detailStatus === "not_requested" ? " · 검색하지 않음" : "") +
+      (ablation ? " · 기여분해" : "");
     const terminalNotice = state.body.querySelector(".trace-final .trace-ablation-status");
     const canCheck = state.sessionId && state.snapshotId && !state.loaded &&
       !terminalNotice && !state.panel.dataset.traceError;
@@ -87,7 +153,7 @@
   }
 
   function ensurePanel(assistant) {
-    if (!assistant || !assistant.parentElement) return null;
+    if (!assistant || !assistant.parentElement || retiredAssistants.has(assistant)) return null;
     const existing = byAssistant.get(assistant);
     if (existing && existing.panel.isConnected) return existing;
     const panel = document.createElement("details");
@@ -121,13 +187,14 @@
     else assistant.parentElement.insertBefore(slot, assistant.nextSibling);
     const state = { assistant, slot, panel, summary, action, overview, metadata, signals, body, snapshotId: null,
       diagnosticNodes: new Map(), scoreKeys: [], summaryFields: {},
-      controller: null, loading: false, loaded: false, version: 0, live: false, liveMarkup: false,
+      controller: null, loading: false, loaded: false, version: 0, live: false, liveFinal: false, livePreview: false,
+      detailStatus: null, detailReason: null,
       autoOpened: false, manualPanel: false, manualParts: new Set() };
     byAssistant.set(assistant, state);
     byPanel.set(panel, state);
     action.addEventListener("click", () => openAblation(state));
     panel.addEventListener("toggle", () => {
-      if (panel.open && state.snapshotId && !state.liveMarkup) loadSnapshot(state);
+      if (panel.open && state.snapshotId && !state.liveFinal) loadSnapshot(state);
     });
     panel.addEventListener("click", event => {
       const details = event.target.closest?.("summary")?.parentElement;
@@ -424,8 +491,9 @@
     }
     mergeAnswerObservations(summary, fields);
     mergeSubsystemObservations(summary, facts);
-    for (const key of ["ragRequested", "webRequested"]) {
-      if (Object.prototype.hasOwnProperty.call(fields || {}, key))
+    for (const [key, fact] of [["ragRequested", "chat.request.useRag"], ["webRequested", "chat.request.useWebSearch"]]) {
+      if (typeof facts?.[fact] === "boolean") summary[key] = facts[fact];
+      else if (Object.prototype.hasOwnProperty.call(fields || {}, key))
         summary[key] = typeof fields[key] === "boolean" ? fields[key] : null;
     }
     const mode = facts?.['orch.mode'] ?? fields?.['orch.mode'];
@@ -594,8 +662,9 @@
     state.overview.textContent = "이 답변 추적 · 모델: " + model +
       (summary.requestedModel ? " · 요청 모델: " + summary.requestedModel : "") +
       " · 응답 제공자: " + provider + (observations?.length ? " · " + observations.join(" · ") : "") +
-      " · RAG 요청: " + (summary.ragRequested === false ? "OFF (SKIPPED)" : summary.ragRequested === true ? "ON" : "미관측") +
-      " · RAG 실행: " + (summary.vectorRetrieval ?? "미관측") +
+      (web?.observationNote ? " · 검색 기록 상태: " + web.observationNote : "") +
+      " · 내부 벡터 검색 요청: " + (summary.ragRequested === false ? "OFF" : summary.ragRequested === true ? "ON" : "미관측") +
+      " · 벡터 검색 실행: " + (summary.vectorRetrieval ?? "미관측") +
       (summary.retrievalFusion ? " · 검색 융합: " + summary.retrievalFusion : "") +
       " · 웹 요청: " + (summary.webRequested === false ? "OFF" : summary.webRequested === true ? "ON" : "미관측") +
       (summary.originFetch ? " · 외부 원문: " + summary.originFetch : "") +
@@ -675,12 +744,20 @@
       if (options.restored) publicView.restore?.(assistant, summary);
       else publicView.capture(assistant, summary);
     }
-    if (!enabled()) return null;
+    if (!enabled()) {
+      const preference = tracePreference();
+      if (preference !== "checking" && preference !== "unavailable") return null;
+      const state = ensurePanel(assistant);
+      if (!state) return null;
+      showPreferenceNotice(state, preference);
+      return state.panel;
+    }
     const state = ensurePanel(assistant);
     if (!state) return null;
     if (!options.restored) state.live = true;
     state.panel.hidden = false;
     showOverview(state, fields || {});
+    updateTraceAction(state);
     // Live graph binding follows this summary update in the final-event handler.
     if (!options.restored && Array.isArray(fields?.traceEvidence)) {
       queueMicrotask(() => {
@@ -710,6 +787,11 @@
     state.panel.open = true;
     state.panel.querySelector("summary")?.focus();
     return true;
+  }
+
+  function needsRecovery(assistant) {
+    const state = byAssistant.get(assistant);
+    return enabled() && !retiredAssistants.has(assistant) && !state?.snapshotId && !state?.liveFinal;
   }
 
   function sanitizedTrace(html, snapshot) {
@@ -1186,7 +1268,7 @@
     }
   }
 
-  function showHtml(state, html, snapshot) {
+  function showHtml(state, html, snapshot, suppliedStatus) {
     try {
       if (snapshot && String(html).trimEnd().endsWith("<!-- truncated -->")) {
         status(state, "저장 한도로 상세가 잘렸습니다. 답변의 실행 요약은 계속 표시됩니다.");
@@ -1194,21 +1276,26 @@
       }
       const safe = sanitizedTrace(html, snapshot);
       if (!safe) {
-        if (!state.liveMarkup && !state.loaded) status(state, String(html || "").length > MAX_HTML
+        if (!state.liveFinal && !state.loaded) status(state, String(html || "").length > MAX_HTML
           ? "트레이스 크기 제한: 60,000자 초과. 잘린 상세 대신 저장된 요약을 확인하세요."
           : "트레이스 표시 불가");
         return false;
       }
-      const preview = !snapshot && Boolean(safe.querySelector("details.trace-preview"));
-      if (!snapshot && !preview && !safe.querySelector("details.trace-final") &&
-          state.body.querySelector("details.trace-final")) return false;
-      if (preview && (state.loaded || state.body.querySelector("details.trace-final, .trace-ablation"))) return false;
+      const root = safe.matches?.("details.search-trace") ? safe : safe.querySelector("details.search-trace");
+      const preview = root?.classList.contains("trace-preview");
+      const summaryOnly = suppliedStatus === "not_observed" || suppliedStatus === "summary_only" ||
+        root?.classList.contains("trace-metadata-only") ||
+        /\btrace_unavailable\b/.test(root?.firstElementChild?.textContent || "");
+      if (preview && (snapshot || state.loaded || state.liveFinal || state.detailStatus)) return false;
+      if (!snapshot && state.liveFinal && (!root?.classList.contains("trace-final") || summaryOnly)) return false;
+      if (summaryOnly && state.livePreview) return "summary";
       if (!preview) recognizeSavedAblation(safe);
       wireTraceSteps(safe);
       wirePipelineEvents(safe);
       wireAwaitControls(safe);
       const focusTarget = applyTraceDisclosure(state, safe, snapshot);
       state.body.replaceChildren(safe);
+      state.livePreview = Boolean(preview);
       if (preview) {
         const notice = document.createElement("p");
         notice.className = "awx-trace-status";
@@ -1216,27 +1303,46 @@
         state.body.prepend(notice);
       }
       focusTarget?.focus({ preventScroll: true });
-      updateTraceAction(state);
-      return true;
+      return preview ? "preview" : summaryOnly ? "summary" : "final";
     } catch (_) {
-      if (!state.liveMarkup && !state.loaded) status(state, "트레이스 표시 불가");
+      if (!state.liveFinal && !state.loaded) status(state, "트레이스 표시 불가");
       return false;
     }
   }
 
   function upsert(assistant, view) {
     if (!enabled()) return null;
-    if (typeof view?.html !== "string" || !view.html.trim()) return null;
+    const html = typeof view?.html === "string" && view.html.trim() ? view.html : null;
+    const detailStatus = DETAIL_STATUSES.has(view?.detailStatus) ? view.detailStatus : null;
+    const detailReason = DETAIL_REASONS.has(view?.detailReason) ? view.detailReason : null;
+    if (!html && (!detailStatus || detailStatus === "observed")) return null;
     const state = ensurePanel(assistant);
     if (!state) return null;
     state.live = true;
     state.panel.hidden = false;
     state.slot.hidden = false;
-    if (showHtml(state, view.html, false)) {
-      state.liveMarkup = true;
-      if (state.loading && state.body.querySelector(".trace-ablation")) abortSnapshot(state);
+    const kind = html && showHtml(state, html, false, detailStatus);
+    if (kind === "final") {
+      state.liveFinal = true;
+      state.detailStatus = detailStatus === "not_requested" ? detailStatus : "observed";
+      state.detailReason = null;
+      if (state.loading) abortSnapshot(state);
       if (state.ablationRequested && state.panel.open && revealAblation(state)) state.ablationRequested = false;
+    } else if (!state.liveFinal && !state.loaded && kind !== "preview") {
+      if (detailStatus && detailStatus !== "observed") {
+        state.detailStatus = detailStatus;
+        state.detailReason = detailReason;
+        if (!html || state.livePreview) status(state, detailStatus === "not_requested" ? "정책에 따라 웹 검색을 생략했습니다."
+          : detailReason === "sse_utf8_limit" ? "전송 크기 제한으로 상세를 생략했습니다. 저장된 상세를 확인할 수 있습니다."
+          : detailReason === "raw_search_detail_unavailable" ? "검색은 관측됐지만 원시 상세를 수집하지 못했습니다."
+          : detailReason === "detail_render_failed" ? "상세 화면을 생성하지 못했습니다."
+          : detailReason === "detail_serialization_failed" ? "상세 기록을 전송 가능한 형태로 만들지 못했습니다."
+          : "원시 상세를 확인하지 못했습니다.");
+      } else if (kind === "summary" || html?.length > MAX_HTML) {
+        state.detailStatus = "summary_only";
+      }
     }
+    updateTraceAction(state);
     return state.panel;
   }
 
@@ -1290,7 +1396,10 @@
         state.signals.replaceChildren();
         state.diagnosticNodes.clear();
         state.scoreKeys.length = 0;
-        state.liveMarkup = false;
+        state.liveFinal = false;
+        state.livePreview = false;
+        state.detailStatus = null;
+        state.detailReason = null;
         state.body.replaceChildren();
         state.panel.open = false;
         state.autoOpened = false;
@@ -1342,7 +1451,7 @@
     }
     if (!state.live && !state.loaded) status(state, "저장된 요약입니다. 상세는 펼칠 때 조회합니다.");
     updateTraceAction(state);
-    if (state.panel.open && !state.liveMarkup) loadSnapshot(state);
+    if (state.panel.open && !state.liveFinal) loadSnapshot(state);
     return state.panel;
   }
 
@@ -1405,10 +1514,17 @@
         return;
       }
       const truncated = html.trimEnd().endsWith("<!-- truncated -->");
-      state.loaded = showHtml(state, html, true);
+      const kind = showHtml(state, html, true);
+      state.loaded = Boolean(kind);
       if (state.loaded) {
         const header = response.headers?.get?.("x-trace-storage");
         const storage = header === "ring" || header === "durable_projection" ? header : "unknown";
+        if (state.detailStatus !== "not_requested") {
+          if (kind === "final" && !storedTruncated && storage !== "durable_projection") {
+            state.detailStatus = "observed";
+            state.detailReason = null;
+          } else if (!state.detailStatus || state.detailStatus === "observed") state.detailStatus = "summary_only";
+        }
         state.panel.dataset.traceStorage = storage;
         delete state.panel.dataset.traceError;
         const provenance = document.createElement("p");
@@ -1451,6 +1567,7 @@
       const state = byPanel.get(panel);
       if (!state) continue;
       abortSnapshot(state);
+      state.suspendedDetail = null;
       byAssistant.delete(state.assistant);
       byPanel.delete(panel);
       state.slot.remove();
@@ -1459,20 +1576,33 @@
 
   document.addEventListener("change", event => {
     if (!event.target?.matches?.("[data-chat-trace-toggle]")) return;
+    const ownerReset = event.detail?.traceOwnerReset === true;
+    const preference = tracePreference();
+    const preferencePending = !ownerReset && (preference === "checking" || preference === "unavailable");
+    if (ownerReset) {
+      for (const assistant of document.querySelectorAll(".message.assistant")) retiredAssistants.add(assistant);
+    }
     for (const panel of document.querySelectorAll('[data-role="trace"]')) {
       const state = byPanel.get(panel);
       if (!state) continue;
-      if (!enabled()) {
+      if (preferencePending && !retiredAssistants.has(state.assistant)) {
+        suspendTraceDetail(state, preference);
+        continue;
+      }
+      if (ownerReset || !enabled()) {
+        if (ownerReset) retiredAssistants.add(state.assistant);
         abortSnapshot(state);
-        delete panel.dataset.traceSnapshotId;
-        delete panel.dataset.traceStorage;
-        delete panel.dataset.traceError;
+        for (const key of snapshotAttributes) delete panel.dataset[key];
+        state.suspendedDetail = null;
         state.ablationRequested = false;
         state.snapshotId = null;
         state.sessionId = undefined;
         state.loaded = false;
         state.live = false;
-        state.liveMarkup = false;
+        state.liveFinal = false;
+        state.livePreview = false;
+        state.detailStatus = null;
+        state.detailReason = null;
         state.summaryAvailable = false;
         state.summaryFields = {};
         state.overview.textContent = "";
@@ -1480,20 +1610,24 @@
         state.metadata.replaceChildren(state.signals);
         state.diagnosticNodes.clear();
         state.scoreKeys.length = 0;
+        state.manualParts.clear();
         state.body.replaceChildren();
-        panel.hidden = true;
+        state.preferenceNotice = false;
+        state.autoOpened = false;
+        state.manualPanel = false;
+        panel.hidden = state.slot.hidden = true;
         panel.open = false;
-        state.slot.hidden = true;
       } else {
+        if (state.preferenceNotice) resumeTraceDetail(state);
         panel.hidden = !state.snapshotId && !state.live && !state.summaryAvailable;
         state.slot.hidden = panel.hidden;
-        if (panel.open && state.snapshotId) loadSnapshot(state);
+        if (panel.open && state.snapshotId && !state.liveFinal) loadSnapshot(state);
       }
       updateTraceAction(state);
     }
   });
 
-  window.addEventListener?.("pagehide", () => dispose(document));
+  window.addEventListener?.("pagehide", event => { if (!event.persisted) dispose(document); });
   window.AwxChatTraceUi = { enabled, withDebugQuery, upsert, upsertSummary, upsertDiagnostic,
-    restore, upsertLegacySummary, openAnswerTrace, planStageLines, dispose };
+    restore, upsertLegacySummary, openAnswerTrace, needsRecovery, planStageLines, dispose };
 })();

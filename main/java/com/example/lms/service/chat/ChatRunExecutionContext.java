@@ -183,6 +183,10 @@ public final class ChatRunExecutionContext {
         return emittedRagStageCodes.add(stageCode + "|" + normLane);
     }
 
+    public boolean hasObservedSourceSearchStart() {
+        return emittedRagStageCodes.stream().anyMatch(stage -> stage.startsWith("source_search_started|"));
+    }
+
     private static String inferRagStageLane(String code, String message) {
         if ("search_expansion_started".equals(code)) {
             return (message == null || message.isBlank()) ? "expansion" : message.strip();

@@ -370,11 +370,35 @@ async function probeHeartbeat(ctx, origin, expectedBuildId, report, opts = {}) {
   }
 }
 
+const ASSISTANT_ANSWERS = '#chatWindow .message.assistant';
+const ANSWER_TRACE_PANEL = 'xpath=following-sibling::*['
+  + 'contains(concat(" ",normalize-space(@class)," ")," message ") or @data-chat-mechanism]'
+  + '[1][self::details[@data-chat-mechanism]]';
+const ANSWER_TRACE_RECEIPT = '[data-chat-execution-trace]:not(summary, summary *)';
+
+export async function inspectAnswerTrace(answer) {
+  const owner = await answer.evaluate(node => {
+    let panelCount = 0;
+    let open = false;
+    for (let sibling = node.nextElementSibling; sibling && !sibling.matches('.message'); sibling = sibling.nextElementSibling) {
+      if (!sibling.matches('[data-chat-mechanism]')) continue;
+      panelCount += 1;
+      open = sibling.matches('details') && sibling.open;
+    }
+    return { panelCount, open: panelCount === 1 && open, traceTurnId: node.dataset.answerTraceTurnId };
+  });
+  const panel = answer.locator(ANSWER_TRACE_PANEL);
+  const receipt = panel.locator(ANSWER_TRACE_RECEIPT);
+  const receiptCount = await receipt.count();
+  return { ...owner, panel, heading: panel.locator(':scope > summary'), receipt,
+    receiptCount, receiptVisible: receiptCount === 1 && await receipt.isVisible() };
+}
+
 async function runChatSmoke(page, report, timeout, opts = {}) {
   const smoke = report.chatSmoke = { attempted: true, sent: false, signal: null, traceVerified: null };
   try {
     const send = page.locator('#sendBtn');
-    const selector = '#chatWindow [data-stream-started-at]';
+    const selector = ASSISTANT_ANSWERS + '[data-stream-started-at]';
     const before = await page.locator(selector).count();
     await page.locator('#messageInput').fill('ping');
     const enabled = await page.waitForFunction(() => document.querySelector('#sendBtn')?.disabled === false,
@@ -389,21 +413,21 @@ async function runChatSmoke(page, report, timeout, opts = {}) {
     smoke.signal = 'answer-rendered';
     if (opts.requireExecutionTrace !== false) {
       const turn = page.locator(selector).nth(before);
-      const targetPanel = turn.locator('xpath=following-sibling::*['
-        + 'not(contains(concat(" ",normalize-space(@class)," ")," answer-provenance ")) and '
-        + 'not(contains(concat(" ",normalize-space(@class)," ")," awx-trace-slot "))'
-        + '][1][@data-chat-mechanism]').filter({ has: page.locator('[data-chat-execution-trace]') });
-      if (!await targetPanel.count()) {
-        smoke.traceVerified = false;
+      const trace = await inspectAnswerTrace(turn);
+      smoke.traceVerified = false;
+      if (trace.panelCount !== 1 || trace.receiptCount !== 1) {
         report.errors.push('chat_smoke_trace_missing');
+      } else if (!trace.open || !trace.receiptVisible) {
+        report.errors.push('chat_smoke_trace_not_default_open');
       } else {
-        const heading = targetPanel.locator(':scope > summary');
-        const receipt = targetPanel.locator('[data-chat-execution-trace]');
-        await clickTraceFixture(heading, 'smoke');
-        const okOpen = await receipt.isVisible() && Boolean((await receipt.textContent() || '').trim());
-        await clickTraceFixture(heading, 'smoke');
-        const okClosed = !(await receipt.isVisible());
-        smoke.traceVerified = okOpen && okClosed;
+        const text = (await trace.receipt.textContent()).trim();
+        await clickTraceFixture(trace.heading, 'smoke');
+        const closed = await inspectAnswerTrace(turn);
+        await clickTraceFixture(trace.heading, 'smoke');
+        const reopened = await inspectAnswerTrace(turn);
+        smoke.traceVerified = Boolean(text) && closed.panelCount === 1 && closed.receiptCount === 1
+          && !closed.open && !closed.receiptVisible && reopened.panelCount === 1
+          && reopened.open && reopened.receiptVisible && (await reopened.receipt.textContent()).trim() === text;
         if (!smoke.traceVerified) report.errors.push('chat_smoke_trace_disclosure_failed');
       }
     }
@@ -590,22 +614,148 @@ export function finalTraceSignals(body) {
   return signals;
 }
 
-export function traceDefaultOpenExpected(trace) {
-  const facts = trace?.facts;
-  const searchFailed = Array.isArray(trace?.searches) && trace.searches.some(row =>
-    /^(?:HTTP_5[0-9]{2}|ERROR|FAILED|FAILURE|TIMEOUT)$/.test(row?.outcome || row?.status || ''));
-  return searchFailed || Boolean(facts && ((Number.isSafeInteger(facts.fallbackCount) && facts.fallbackCount > 0)
-    || facts['answer.mode'] === 'FALLBACK_EVIDENCE'
-    || facts['finalAnswer.presentationHeld'] === true
-    || facts['guard.degradedToEvidence'] === true));
+export function traceDefaultOpenExpected({ restored = false } = {}) {
+  return !restored;
+}
+
+// Independent wire expectation for the attention class and badges.
+function traceReceiptScope(row) {
+  const kind = [row.receiptScope, row.receiptKind, row.countScope, row.requestCountScope]
+    .find(v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/.test(v))?.toLowerCase() || '';
+  if (kind.includes('method')) return 'method';
+  if (kind.includes('wait')) return 'await';
+  if (kind.includes('cache')) return 'cache';
+  if (/native|codex/.test(kind)) return 'native';
+  if (kind.includes('filter')) return 'filter';
+  if (/single_response|provider_response|wire|http/.test(kind)) return 'provider';
+  if (row.nativeMode || row.researchTaskHash) return 'native';
+  if (row.cacheHit === true && row.clientAttemptObserved !== true) return 'cache';
+  if (Object.hasOwn(row, 'clientAttemptObserved') || Object.hasOwn(row, 'providerReceiptObserved')) return 'provider';
+  if (['waitedMs', 'timeoutMs', 'engine'].some(k => Object.hasOwn(row, k))) return 'await';
+  return 'unknown';
+}
+
+function traceCount(value) {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]{0,6})$/.test(value)) value = Number(value);
+  return Number.isSafeInteger(value) && value >= 0 && value <= 1000000 ? value : null;
+}
+
+export function traceAttentionExpected(trace) {
+  const facts = trace?.facts || {};
+  const release = facts['finalAnswer.releaseStatus'];
+  if ((Number.isSafeInteger(facts.fallbackCount) && facts.fallbackCount > 0)
+      || facts['answer.mode'] === 'FALLBACK_EVIDENCE' || facts['guard.degradedToEvidence'] === true
+      || facts['finalAnswer.presentationHeld'] === true || facts['finalAnswer.releaseAllowed'] === false
+      || ['HOLD', 'WITHHELD', 'REJECT'].includes(String(release).toUpperCase())
+      || facts['rag.lineage.silentDrop'] === true) return true;
+
+  let hit = traceCount(facts['prompt.webCount']) > 0 || traceCount(facts['prompt.citableEvidenceCount']) > 0;
+  for (const row of Array.isArray(trace?.searches) ? trace.searches : []) {
+    if (!row) continue;
+    const scope = traceReceiptScope(row);
+    if ((scope === 'provider' || scope === 'unknown')
+        && /^(?:HTTP_5[0-9]{2}|HTTP_ERROR|ERROR|EXCEPTION|FAILED|FAILURE|TIMEOUT)$/.test(row.outcome || row.status || '')) return true;
+    if (scope === 'method' && ['PROVIDER_ERROR', 'PARSE_ERROR', 'TRANSFORM_ERROR',
+      'ITEM_MAPPING_ERROR', 'TIMEOUT_OR_BUDGET'].includes(row.failureReason)) return true;
+    if (['provider', 'filter', 'cache'].includes(scope)) {
+      const returned = traceCount(row.returnedCount) ?? traceCount(row.rawCount)
+        ?? traceCount(row.rawSize) ?? traceCount(row.parsedCount);
+      if (returned > 0 || traceCount(row.afterFilterCount) > 0) hit = true;
+    }
+  }
+  if (!hit || traceCount(facts['finalAnswer.publicEvidenceCount']) !== 0) return false;
+  const status = String(facts['finalAnswer.verificationStatus'] || '').toLowerCase();
+  return status !== 'partial' && (release === 'UNVERIFIED'
+    || ['pass', 'insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent'].includes(status));
+}
+
+export function traceExecutionFactsMatch(facts, visibleLines) {
+  const expected = [];
+  if (facts?.observedModel) expected.push('실제 모델 ' + facts.observedModel);
+  if (facts?.observedProvider) expected.push('응답 제공자 ' + facts.observedProvider);
+  if (Number.isSafeInteger(facts?.serverElapsedMs) && facts.serverElapsedMs >= 0) {
+    expected.push('서버에서 답변 준비까지 (ms) ' + facts.serverElapsedMs.toLocaleString('ko-KR'));
+  }
+  if (typeof facts?.ragUsed === 'boolean') {
+    expected.push('웹·내부 검색 근거 사용 집계 ' + (facts.ragUsed ? '예' : '아니요'));
+  }
+  return expected.length > 0 && expected.every(line => visibleLines.includes(line));
+}
+
+async function identifyTraceAnswer(answer) {
+  const { text, ...identity } = await answer.evaluate(node => ({
+    text: node.dataset.ariaText || '', traceTurnId: node.dataset.answerTraceTurnId,
+    messageId: node.dataset.turnId, sessionId: node.dataset.sessionId, state: node.dataset.state,
+    failed: Boolean(node.dataset.failureKind)
+  }));
+  if (!text.trim() || identity.state !== 'ready' || identity.failed) throw new Error('trace-owning-answer-missing');
+  return { ...identity, answerHash: sha256(text) };
+}
+
+async function traceReceiptHash(trace) {
+  if (trace.panelCount !== 1 || !trace.open || !trace.receiptVisible) return null;
+  const text = await trace.receipt.textContent();
+  return text?.trim() ? sha256(text) : null;
+}
+
+function traceIsClosed(trace) {
+  return trace.panelCount === 1 && trace.receiptCount === 1 && !trace.open && !trace.receiptVisible;
+}
+
+async function verifyPreviousTraces(captured) {
+  for (const saved of captured) {
+    const trace = await inspectAnswerTrace(saved.answer);
+    const identity = await identifyTraceAnswer(saved.answer);
+    if (identity.traceTurnId !== saved.traceTurnId || identity.answerHash !== saved.answerHash
+        || await traceReceiptHash(trace) !== saved.receiptHash) {
+      throw new Error('trace-previous-answer-changed');
+    }
+  }
+}
+
+async function verifyFreshTrace(answer, final, model, timeout, captured) {
+  await answer.locator(ANSWER_TRACE_PANEL).locator(':scope > summary').waitFor({ state: 'visible', timeout })
+    .catch(() => { throw new Error('trace-live-panel-count'); });
+  const identity = await identifyTraceAnswer(answer);
+  if (identity.traceTurnId !== String(final.traceTurnId)
+      || captured.some(saved => saved.traceTurnId === identity.traceTurnId)) {
+    throw new Error('trace-live-answer-binding');
+  }
+
+  const trace = await inspectAnswerTrace(answer);
+  if (trace.panelCount !== 1 || trace.receiptCount !== 1) throw new Error('trace-live-panel-count');
+  if (trace.open !== traceDefaultOpenExpected() || !trace.receiptVisible) throw new Error('trace-default-open-missing');
+  const facts = final.executionTrace.facts;
+  const attention = traceAttentionExpected(final.executionTrace);
+  if (await trace.panel.evaluate(node => node.classList.contains('chat-mechanism-attention')) !== attention)
+    throw new Error('trace-attention-mismatch');
+  const { bareModelId } = createRequire(import.meta.url)('./browser_model_select.js');
+  if (!facts.observedModel || bareModelId(facts.observedModel) !== bareModelId(model)
+      || !['chatgpt_oauth', 'chatgpt-oauth'].includes(facts.observedProvider)) {
+    throw new Error('trace-model-unobserved-or-mismatch');
+  }
+  const visibleLines = await trace.receipt.locator(':scope > dd > span:visible').allInnerTexts();
+  if (!traceExecutionFactsMatch(facts, visibleLines)) throw new Error('trace-wire-ui-mismatch');
+  const receiptHash = await traceReceiptHash(trace);
+
+  await verifyPreviousTraces(captured);
+  await clickTraceFixture(trace.heading, 'live');
+  if (!traceIsClosed(await inspectAnswerTrace(answer))) throw new Error('trace-collapse-failed');
+  await verifyPreviousTraces(captured);
+  await clickTraceFixture(trace.heading, 'live');
+  if (!receiptHash || await traceReceiptHash(await inspectAnswerTrace(answer)) !== receiptHash)
+    throw new Error('trace-reopen-mismatch');
+  const reopened = await identifyTraceAnswer(answer);
+  if (reopened.traceTurnId !== identity.traceTurnId || reopened.answerHash !== identity.answerHash)
+    throw new Error('trace-live-answer-binding');
+  await verifyPreviousTraces(captured);
+  return { ...identity, answer, receiptHash, attention, observedModel: facts.observedModel };
 }
 
 async function verifyLiveExecutionTrace(page, model, timeout, result) {
-  const { bareModelId } = createRequire(import.meta.url)('./browser_model_select.js');
   await page.setViewportSize({ width: 1200, height: 900 });
   await selectTraceModel(page, model);
-  const panels = page.locator('#chatWindow [data-chat-mechanism]:has([data-chat-execution-trace])');
-  const before = await panels.count();
+  const answers = page.locator(ASSISTANT_ANSWERS);
   const origin = new URL(page.url()).origin;
   const prompts = ['[devin-test] 검증용입니다. 파란색 채소 이름 두 개만 아주 짧게 답해주세요.',
     '[devin-test] 앞서 답한 이름 중 첫 번째만 쓰고 그 앞에 "둘째 답변"을 붙여 주세요.',
@@ -630,26 +780,8 @@ async function verifyLiveExecutionTrace(page, model, timeout, result) {
   });
   const captured = [];
   let sessionId = null;
-  const identify = async panel => {
-    const answer = await panel.evaluate(node => {
-      let prev = node.previousElementSibling;
-      while (prev && !prev.matches('.message')) prev = prev.previousElementSibling;
-      if (!prev?.matches('.message.assistant')) return null;
-      return { text: prev.dataset.ariaText || '', traceTurnId: prev.dataset.answerTraceTurnId,
-        messageId: prev.dataset.turnId, sessionId: prev.dataset.sessionId, state: prev.dataset.state };
-    });
-    if (!answer?.text.trim() || answer.state !== 'ready') throw new Error('trace-owning-answer-missing');
-    const { text, ...identity } = answer;
-    return { ...identity, answerHash: sha256(text) };
-  };
-  const autoPanelsOpen = async () => {
-    for (const saved of captured) {
-      if (!saved.defaultOpen) continue;
-      if (!await panels.nth(before + saved.index).evaluate(node => node.open)) return false;
-    }
-    return true;
-  };
-  for (const [index, prompt] of prompts.entries()) {
+  for (const prompt of prompts) {
+    const before = await answers.count();
     await page.locator('#messageInput').fill(prompt);
     permittedPrompt = prompt;
     approvedRequest = null;
@@ -671,53 +803,20 @@ async function verifyLiveExecutionTrace(page, model, timeout, result) {
       throw new Error('trace-wire-identity-missing');
     sessionId ??= String(final.sessionId);
     if (sessionId !== String(final.sessionId)) throw new Error('trace-wire-session-changed');
-    const facts = final.executionTrace.facts;
-    const defaultOpen = traceDefaultOpenExpected(final.executionTrace);
-    const panel = panels.nth(before + index);
-    const heading = panel.locator(':scope > summary');
-    await heading.waitFor({ state: 'visible', timeout });
-    if (await panels.count() !== before + index + 1) throw new Error('trace-live-panel-count');
-    const initiallyOpen = await panel.evaluate(node => node.open);
-    if (defaultOpen) {
-      if (!initiallyOpen) throw new Error('trace-default-open-missing');
-      result.defaultOpened = (result.defaultOpened || 0) + 1;
-    } else {
-      if (initiallyOpen) throw new Error('trace-unexpected-default-open');
-      await heading.click();
-      result.manualExpanded = (result.manualExpanded || 0) + 1;
-    }
-    const receipt = panel.locator('[data-chat-execution-trace]');
-    await receipt.waitFor({ state: 'visible', timeout: 5000 });
-    const text = await receipt.textContent();
-    const actual = text?.match(/실제 모델 ([A-Za-z0-9_.:/+@-]+)/)?.[1];
-    if (!actual || bareModelId(actual) !== bareModelId(model)
-        || bareModelId(facts.observedModel) !== bareModelId(model)
-        || !['chatgpt_oauth', 'chatgpt-oauth'].includes(facts.observedProvider))
-      throw new Error('trace-model-unobserved-or-mismatch');
-    const answer = await identify(panel);
-    if (answer.traceTurnId !== String(final.traceTurnId)
-        || captured.some(saved => saved.traceTurnId === answer.traceTurnId))
-      throw new Error('trace-live-answer-binding');
-    result.observedModels.push(actual);
-    captured.push({ index, ...answer, receiptHash: sha256(text), defaultOpen });
-    if (!defaultOpen) {
-      if (!await autoPanelsOpen()) throw new Error('trace-auto-open-collapsed-during-manual-expand');
-      await heading.click();
-      if (await receipt.isVisible()) throw new Error('trace-collapse-failed');
-      if (!await autoPanelsOpen()) throw new Error('trace-auto-open-collapsed-during-manual-expand');
-    }
+    const saved = await verifyFreshTrace(answers.nth(before), final, model, timeout, captured);
+    if (await answers.count() !== before + 1) throw new Error('trace-live-answer-count');
+    if (captured.length) result.manualExpandedWithAutoOpen += 1;
+    captured.push(saved);
+    result.observedModels.push(saved.observedModel);
+    result.defaultOpened += 1;
+    if (!saved.attention) result.defaultOpenedWithoutAttention += 1;
+    result.manualExpanded += 1;
   }
-  const autoTurn = captured.find(saved => saved.defaultOpen);
-  const manualTurn = captured.find(saved => !saved.defaultOpen);
-  result.autoOpenCoverage = autoTurn ? 'OBSERVED' : 'NOT_OBSERVED';
-  if (autoTurn && manualTurn) {
-    const heading = panels.nth(before + manualTurn.index).locator(':scope > summary');
-    await heading.click();
-    if (!await autoPanelsOpen()) throw new Error('trace-auto-open-collapsed-during-manual-expand');
-    await heading.click();
-    if (!await autoPanelsOpen()) throw new Error('trace-auto-open-collapsed-during-manual-expand');
-    result.manualExpandedWithAutoOpen += 1;
-  }
+  result.autoOpenCoverage = 'OBSERVED';
+  await verifyRestoredTraces(page, origin, sessionId, captured, result);
+}
+
+async function verifyRestoredTraces(page, origin, sessionId, captured, result) {
   await page.setViewportSize({ width: 390, height: 844 });
   const [historyResponse] = await Promise.all([
     page.waitForResponse(response => {
@@ -730,31 +829,34 @@ async function verifyLiveExecutionTrace(page, model, timeout, result) {
   if (historyResponse.status() !== 200) throw new Error('trace-mobile-history-http');
   const history = await historyResponse.json();
   const savedTurns = Array.isArray(history?.messages)
-    ? history.messages.filter(row => row?.role === 'assistant').slice(-prompts.length) : [];
-  if (String(history?.id) !== sessionId || savedTurns.length !== prompts.length
+    ? history.messages.filter(row => row?.role === 'assistant').slice(-captured.length) : [];
+  if (String(history?.id) !== sessionId || savedTurns.length !== captured.length
       || savedTurns.some(row => !Number.isSafeInteger(row.turnId) || row.turnId <= 0 || !row.executionTrace?.facts))
     throw new Error('trace-mobile-history-identity');
   const restoredIds = new Set();
   for (const [index, saved] of captured.entries()) {
-    const panel = panels.nth(before + index);
-    const heading = panel.locator(':scope > summary');
-    await heading.waitFor({ state: 'visible', timeout: 15000 });
-    if (await panel.evaluate(node => node.open)) throw new Error('trace-mobile-unexpected-default-open');
-    await heading.click();
-    const receipt = panel.locator('[data-chat-execution-trace]');
-    const restored = await identify(panel);
-    if (restored.messageId !== String(savedTurns[index].turnId)
-        || restoredIds.has(restored.messageId) || restored.sessionId !== sessionId
-        || (saved.messageId && restored.messageId !== saved.messageId))
+    const turnId = String(savedTurns[index].turnId);
+    const answers = page.locator(ASSISTANT_ANSWERS + '[data-turn-id="' + turnId + '"]');
+    await answers.first().waitFor({ state: 'visible', timeout: 15000 });
+    if (await answers.count() !== 1 || restoredIds.has(turnId)) throw new Error('trace-mobile-answer-binding');
+    const answer = answers.first();
+    await answer.locator(ANSWER_TRACE_PANEL).locator(':scope > summary').waitFor({ state: 'visible', timeout: 15000 });
+    const restored = await identifyTraceAnswer(answer);
+    if (restored.sessionId !== sessionId || (saved.messageId && restored.messageId !== saved.messageId)
+        || (restored.traceTurnId && restored.traceTurnId !== saved.traceTurnId)) {
       throw new Error('trace-mobile-answer-binding');
-    restoredIds.add(restored.messageId);
-    if (!await receipt.isVisible() || restored.answerHash !== saved.answerHash
-        || sha256(await receipt.textContent()) !== saved.receiptHash)
+    }
+    restoredIds.add(turnId);
+    const trace = await inspectAnswerTrace(answer);
+    if (trace.open !== traceDefaultOpenExpected({ restored: true }) || !traceIsClosed(trace))
+      throw new Error('trace-mobile-unexpected-default-open');
+    await clickTraceFixture(trace.heading, 390);
+    if (restored.answerHash !== saved.answerHash || await traceReceiptHash(await inspectAnswerTrace(answer)) !== saved.receiptHash)
       throw new Error('trace-mobile-history-mismatch');
-    if (!await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 2))
+    if (!await trace.panel.evaluate(node => node.scrollWidth <= node.clientWidth + 2))
       throw new Error('trace-mobile-layout-overflow');
-    await heading.click();
-    if (await receipt.isVisible()) throw new Error('trace-mobile-collapse-failed');
+    await clickTraceFixture(trace.heading, 390);
+    if (!traceIsClosed(await inspectAnswerTrace(answer))) throw new Error('trace-mobile-collapse-failed');
     result.restoredAtMobileWidth += 1;
   }
 }
@@ -946,7 +1048,8 @@ export async function verifyChatPage(opts, deps = {}) {
       if (!passed) report.errors.push('execution_trace_disclosure_failed');
       if (opts.traceLiveModel) {
         const live = report.executionTrace.live = { status: 'NOT_RUN', sent: 0, wire: [], observedModels: [],
-          restoredAtMobileWidth: 0, defaultOpened: 0, manualExpanded: 0, manualExpandedWithAutoOpen: 0 };
+          restoredAtMobileWidth: 0, defaultOpened: 0, defaultOpenedWithoutAttention: 0,
+          manualExpanded: 0, manualExpandedWithAutoOpen: 0 };
         const fresh = [...requiredAssets, '/css/chat-trace.css'].every(asset => report.freshness.probed.some(
           row => row.path === asset && HEX64.test(row.expected) && row.result === 'FRESH'));
         const mismatch = report.freshness.probed.some(row => !['FRESH', 'NO_EXPECTATION'].includes(row.result));

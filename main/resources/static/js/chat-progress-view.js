@@ -58,13 +58,13 @@
   let syncingPending = false;
 
   const executionEventTypes = new Set([
-    'TASK_STARTED', 'PLAN_UPDATED', 'SEARCH_STARTED', 'EVIDENCE_FOUND',
+    'TASK_STARTED', 'PLAN_UPDATED', 'SEARCH_STARTED', 'SEARCH_COMPLETED', 'EVIDENCE_FOUND',
     'TOOL_STARTED', 'TOOL_COMPLETED', 'TOOL_FAILED', 'FILE_CHANGED',
     'VALIDATION_STARTED', 'VALIDATION_COMPLETED', 'TASK_COMPLETED', 'TASK_CANCELLED'
   ]);
   const lifecycleLabels = new Map([
     ['PLANNED', '계획됨'], ['STARTED', '실행 중'], ['WAITING', '결과 대기'],
-    ['COMPLETED', '완료'], ['FAILED', '실패'], ['CANCELLED', '중단됨'],
+    ['COMPLETED', '완료'], ['PARTIAL', '부분 완료'], ['FAILED', '실패'], ['CANCELLED', '중단됨'],
     ['SKIPPED', '생략'], ['PERSISTED', '저장 완료'], ['EPHEMERAL', '임시 응답']
   ]);
 
@@ -95,6 +95,8 @@
     const stage = boundedText(raw.stage, 64);
     const reasonCode = boundedText(raw.reasonCode, 64);
     const opIdHash = boundedText(raw.operationIdHash ?? raw.opIdHash, 80);
+    if (eventType === 'SEARCH_COMPLETED' && (actorId !== 'retrieval:rag' || !taskIdHash || !opIdHash
+        || !['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'].includes(lifecycleState))) return null;
     const targetPath = boundedText(raw.targetPath, 160);
     const changeKind = boundedText(raw.changeKind, 24);
     const preSha256 = boundedText(raw.preSha256, 64);
@@ -113,7 +115,7 @@
   }
 
   const PINNED_UI_MILESTONES = new Set([
-    'TASK_STARTED', 'PLAN_UPDATED', 'EVIDENCE_FOUND', 'FILE_CHANGED',
+    'TASK_STARTED', 'PLAN_UPDATED', 'SEARCH_COMPLETED', 'EVIDENCE_FOUND', 'FILE_CHANGED',
     'TOOL_FAILED', 'VALIDATION_COMPLETED', 'TASK_COMPLETED', 'TASK_CANCELLED'
   ]);
   const openRagStates = new Set(['STARTED', 'RUNNING', 'WAITING']);
@@ -130,7 +132,9 @@
           && openRagStates.has(latest.lifecycleState) ? start : null;
         start = ev;
         latest = ev;
-      } else if (!start || (!unboundPredecessor && ev.taskIdHash === start.taskIdHash && ev.opIdHash === start.opIdHash)) {
+      } else if ((!start && ev.eventType !== 'SEARCH_COMPLETED')
+          || (start && !unboundPredecessor && latest.eventType !== 'SEARCH_COMPLETED'
+            && ev.taskIdHash === start.taskIdHash && ev.opIdHash === start.opIdHash)) {
         latest = ev;
       }
     }
@@ -156,7 +160,9 @@
         return { ledger, added: true };
       }
     }
-    const dedupeKey = signal.seq != null && signal.seq > 0
+    const dedupeKey = signal.eventType === 'SEARCH_COMPLETED'
+      ? JSON.stringify([signal.eventType, signal.taskIdHash, signal.opIdHash])
+      : signal.seq != null && signal.seq > 0
       ? `${signal.taskIdHash || 'run'}:${signal.seq}:${signal.eventType}:${signal.opIdHash || signal.actorId || ''}:${signal.lifecycleState || ''}`
       : `${signal.eventType}:${signal.actorId}:${signal.opIdHash || ''}:${signal.targetPath || ''}:${signal.lifecycleState}`
         + (signal.eventType === 'SEARCH_STARTED' ? `:${signal.verdict || ''}` : '');
@@ -237,7 +243,7 @@
     const opByKey = new Map();
     const actorHistory = new Map();
     for (const ev of ledger.events) {
-      if (ev.actorId && ev.actorId !== 'chat:turn' && ev.actorId !== 'chat:planner' && ev.actorId !== 'system') {
+      if (ev.actorId && !['chat:turn', 'chat:planner', 'system', 'retrieval:rag'].includes(ev.actorId)) {
         out.actors.set(ev.actorId, ev.lifecycleState);
       }
       if (ev.eventType === 'SEARCH_STARTED') {
@@ -822,12 +828,13 @@
         if (res.ledger) ledger = res.ledger;
       }
     }
-    if (!ledger || !ledger.events.length) return;
     const facts = summary?.executionTrace?.facts || {};
     const traceOmitted = receiptCount(facts['execution.events.omittedCount']);
-    if (traceOmitted != null) {
+    if (traceOmitted > 0) {
+      ledger = ledger || getOrCreateExecutionLedger(view.assistant);
       ledger.serverOmittedCount = Math.max(Number(ledger.serverOmittedCount || 0), traceOmitted);
     }
+    if (!ledger || (!ledger.events.length && !ledger.serverOmittedCount)) return;
     const digest = summarizeExecutionLedger(ledger);
     const silentDrop = facts['rag.lineage.silentDrop'] === true;
     const quietDirect = digest.route === 'DIRECT_ANSWER'
@@ -904,15 +911,15 @@
       }));
     }
     if (typeof facts['rag.lineage.status'] === 'string') {
-      const rCount = receiptCount(facts['rag.lineage.retrievedCount']) ?? 0;
+      const retrieved = receiptCountText(facts['rag.lineage.retrievedCount']);
       const gCount = receiptCount(facts['rag.lineage.graphRetrievedCount']) ?? 0;
       const gDeliv = receiptCount(facts['rag.lineage.graphDeliveredCount']) ?? 0;
-      const pCount = receiptCount(facts['rag.lineage.promptEvidenceCount']) ?? 0;
-      const fCount = receiptCount(facts['finalAnswer.publicEvidenceCount']) ?? 0;
+      const prompt = receiptCountText(facts['rag.lineage.promptEvidenceCount']);
+      const publicEvidence = receiptCountText(facts['finalAnswer.publicEvidenceCount']);
       const brokenStage = typeof facts['rag.lineage.firstBrokenStage'] === 'string' ? facts['rag.lineage.firstBrokenStage'] : null;
       const recoveryAct = typeof facts['rag.lineage.recoveryAction'] === 'string' ? facts['rag.lineage.recoveryAction'] : null;
       const lineageLines = [
-        `탐색 ${rCount}건${gCount > 0 ? ` (GraphRAG ${gCount}건)` : ''} → 프롬프트 ${pCount}건 → 최종 출처 ${fCount}건${gDeliv > 0 ? ` (GraphRAG 반영 ${gDeliv}건)` : ''}`
+        `탐색 ${retrieved}${gCount > 0 ? ` (GraphRAG ${gCount}건)` : ''} → 프롬프트 ${prompt} → 최종 출처 ${publicEvidence}${gDeliv > 0 ? ` (GraphRAG 반영 ${gDeliv}건)` : ''}`
       ];
       if (brokenStage && brokenStage !== 'NONE') {
         lineageLines.push(`최초 단절 단계: ${brokenStage}`);
@@ -1019,7 +1026,7 @@
     'chat.search.autoDecision.vectorFirst': '저장 자료 우선 확인',
     'chat.search.autoDecision.vectorCovered': '저장 자료로 근거 충족',
     'chat.search.autoDecision.vectorGapSearch': '자료 부족 후 웹 탐색',
-    'chat.search.autoDecision.webVerification': '웹 근거 교차검증 진행',
+    'chat.search.autoDecision.webVerification': '웹 근거 교차검증 시작 신호',
     'chat.citableAlias.initialPromotionReason': '첫 근거 승격 결과',
     'chat.citableAlias.attempted': '추가 검색 시도',
     'chat.citableAlias.lastSkipReason': '추가 검색 생략 사유',
@@ -1035,7 +1042,7 @@
     'executionMode.effective': '적용된 실행 전략', 'executionMode.reason': '전략 사유',
     'selfask.safetyGate.detail': '추가 검색 제한 사유',
     'prompt.outputDepth': '초안 프롬프트 설명 수준', 'prompt.targetOutputTokens': '초안 프롬프트 출력 목표 토큰',
-    ragUsed: 'RAG 사용', 'prompt.memoryPresent': '메모리 포함', 'prompt.historyRendered': '대화 이력 포함',
+    ragUsed: '웹·내부 검색 근거 사용 집계', 'prompt.memoryPresent': '메모리 포함', 'prompt.historyRendered': '대화 이력 포함',
     'extremez.execute.activated': 'Extreme Z 실행', 'extremez.execute.skipped': 'Extreme Z 생략',
     'extremez.execute.reason': 'Extreme Z 사유', 'guard.action': '가드레일 조치',
     'guard.final.action': '최종 가드레일', 'guard.degradedToEvidence': '근거만 반환',
@@ -1043,10 +1050,10 @@
     'finalAnswer.releaseReason': '공개 또는 보류 사유', 'finalAnswer.verificationStatus': '근거 검증',
     'finalAnswer.releaseDetail': '부분 답변 보류 상세', 'finalAnswer.presentationHeld': '화면 본문 보류',
     'finalAnswer.presentationReason': '화면 표시 판정',
-    'factVerifier.corrective.attempts': '답변 재생성 횟수',
+    'factVerifier.corrective.attempts': '교정·재검사 시도',
     'factVerifier.corrective.firstStage': '교정 시작 단계',
     'factVerifier.corrective.firstReason': '교정 시작 사유',
-    'factVerifier.corrective.stopReason': '재생성·재검증 결과',
+    'factVerifier.corrective.stopReason': '교정·재검사 결과',
     'factVerifier.meta.status': '출처 의미 검증 판정',
     'factVerifier.terminalStage': '검증 종료 단계', 'factVerifier.terminalReason': '검증 종료 결과',
     'claimVerifier.judge.disabledReason': '주장 판정 미완료 사유',
@@ -1058,7 +1065,8 @@
     'chat.llm.oauthResponses': 'OAuth 응답 수신',
     'chat.llm.rejectedTransports': '전송 전 차단된 비OAuth 호출',
     'chat.llm.oauth.draft': 'OAuth 답변 생성', 'chat.llm.oauth.verification': 'OAuth 사실 검증',
-    'chat.llm.oauth.query': 'OAuth 검색 질의', 'chat.llm.oauth.context': 'OAuth 대화 컨텍스트',
+    'chat.llm.oauth.query': 'OAuth 검색 질의', 'chat.llm.oauth.expansion': 'OAuth 검색 확장',
+    'chat.llm.oauth.context': 'OAuth 대화 컨텍스트',
     'chat.llm.oauth.repair': 'OAuth 답변 복구', 'chat.llm.oauth.other': 'OAuth 기타 호출',
     'chatgpt.oauth.generation.effortRequested': '요청한 추론 강도',
     'chatgpt.oauth.generation.effortSent': '공급자에 전송한 추론 강도',
@@ -1222,7 +1230,7 @@
       ['기존웹', 'chat.subsystem.legacyWebState'],
       ['VectorRAG', 'chat.subsystem.vectorRagState'],
       ['GraphRAG', 'chat.subsystem.graphRagState'],
-      ['오케스트레이션', 'chat.subsystem.agentOrchState'],
+      ['상위 오케스트레이션 판정', 'chat.subsystem.agentOrchState'],
       ['근거전달', 'chat.evidence.deliveryState']
     ].flatMap(([label, key]) => {
       const value = receipt.facts[key];
@@ -1231,12 +1239,15 @@
     });
     detailRow(list, '6종 서브시스템 상태', subsystemLines);
     detailRow(list, '근거 기여 경로', summary.mechanismProjection?.subsystems?.contributingLanes || []);
-    detailRow(list, '에이전트 검증', labeledValues(receipt.facts, {
-      'rag.dynamic.agentCalls': '실행 횟수',
-      'chat.agentOrch.executedAgents': '실행 에이전트',
-      'chat.agentOrch.stage': '단계',
-      'chat.agentOrch.verifyVerdict': '판정',
-      'chat.agentOrch.synergyApplied': '교차 검증',
+    if (receipt.facts['chat.subsystem.legacyReason'] === 'TIMEOUT_OR_BUDGET') {
+      detailRow(list, '기존 웹 검색 사유', ['대기 시간 또는 검색 예산 한도']);
+    }
+    detailRow(list, '내부 에이전트 검증', labeledValues(receipt.facts, {
+      'rag.dynamic.agentCalls': '검증기 호출 횟수',
+      'chat.agentOrch.executedAgents': '실행한 검증 에이전트',
+      'chat.agentOrch.stage': '검증 단계',
+      'chat.agentOrch.verifyVerdict': '검증기 판정',
+      'chat.agentOrch.synergyApplied': '교차검증 적용',
       'chat.agentOrch.roleSwapReason': '제한 사유',
       'chat.agentOrch.cooldownNonRetryable': '재시도 제한'
     }));
@@ -1246,24 +1257,18 @@
       'finalAnswer.releaseStatus': '답변 공개',
       'finalAnswer.releaseReason': '공개 판정 사유'
     }));
-    const serverNoticeCode = receipt.facts['timeBudget.policy.userNoticeCode'];
-    const serverNoticeText = Object.hasOwn(SERVER_BUDGET_NOTICES, serverNoticeCode)
-      ? SERVER_BUDGET_NOTICES[serverNoticeCode] : null;
-    const budgetPolicyLines = [
-      ...(serverNoticeText ? [serverNoticeText] : []),
-      ...labeledValues(receipt.facts, {
-        'timeBudget.policy.decision': '판단',
-        'timeBudget.policy.causeClass': '원인',
-        'timeBudget.policy.pivotReason': '사유',
-        'timeBudget.policy.elapsedMs': '경과(ms)',
-        'timeBudget.policy.budgetMs': '예산(ms)',
-        'timeBudget.policy.remainingMs': '잔여(ms)',
-        'timeBudget.policy.reserveMs': '예약(ms)',
-        'timeBudget.policy.cumulativeWorkMs': '누적작업(ms)',
-        'timeBudget.policy.routePath': '경로',
-        'timeBudget.policy.duplicateRewardSuppressed': '중복보상억제'
-      })
-    ];
+    const budgetPolicyLines = labeledValues(receipt.facts, {
+      'timeBudget.policy.decision': '판단',
+      'timeBudget.policy.causeClass': '원인',
+      'timeBudget.policy.pivotReason': '사유',
+      'timeBudget.policy.elapsedMs': '경과(ms)',
+      'timeBudget.policy.budgetMs': '예산(ms)',
+      'timeBudget.policy.remainingMs': '잔여(ms)',
+      'timeBudget.policy.reserveMs': '예약(ms)',
+      'timeBudget.policy.cumulativeWorkMs': '누적작업(ms)',
+      'timeBudget.policy.routePath': '경로',
+      'timeBudget.policy.duplicateRewardSuppressed': '중복보상억제'
+    });
     if (budgetPolicyLines.length > 0) {
       detailRow(list, '시간 예산 및 경로 판단', budgetPolicyLines);
     }
@@ -1321,6 +1326,7 @@
     }
     const searchProjection = window.AwxChatMechanismProjection;
     const web = summary.mechanismProjection?.lanes?.web;
+    if (web?.observationNote) detailRow(list, '검색 기록 상태', [web.observationNote]);
     for (const [key, label, limit] of [['stages', '단계 및 분기', 20], ['searches', '검색 처리', 12],
       ['tools', '도구 호출', 8], ['modelAttempts', '모델 호출 경로', 8]]) {
       if (!Array.isArray(receipt[key])) continue;
@@ -1350,13 +1356,15 @@
     const strategy = summary.executionMode?.effective ?? facts?.['executionMode.effective'];
     const fallback = Number.isSafeInteger(facts?.fallbackCount) && facts.fallbackCount > 0;
     const evidenceFallback = facts?.['answer.mode'] === 'FALLBACK_EVIDENCE';
-    const held = facts?.['finalAnswer.presentationHeld'] === true;
+    const release = String(facts?.['finalAnswer.releaseStatus'] || '').toUpperCase();
+    const held = facts?.['finalAnswer.presentationHeld'] === true || facts?.['finalAnswer.releaseAllowed'] === false
+      || ['HOLD', 'WITHHELD', 'REJECT'].includes(release);
     const degraded = facts?.['guard.degradedToEvidence'] === true;
     const searches = summary.executionTrace?.searches;
     const searchFailed = Array.isArray(searches) && searches.some(row => {
       const scope = receiptScope(row);
       return (scope === 'provider' || scope === 'unknown')
-        && /^(?:HTTP_5[0-9]{2}|ERROR|FAILED|FAILURE|TIMEOUT)$/.test(row?.outcome || row?.status || '');
+        && /^(?:HTTP_5[0-9]{2}|HTTP_ERROR|EXCEPTION|ERROR|FAILED|FAILURE|TIMEOUT)$/.test(row?.outcome || row?.status || '');
     });
     const methodFailed = Array.isArray(searches) && searches.some(row => receiptScope(row) === 'method'
       && ['PROVIDER_ERROR', 'PARSE_ERROR', 'TRANSFORM_ERROR', 'ITEM_MAPPING_ERROR', 'TIMEOUT_OR_BUDGET'].includes(row?.failureReason));
@@ -1372,13 +1380,18 @@
       ? facts['finalAnswer.verificationStatus'].toLowerCase() : '';
     const searchSucceeded = providerHit || (promptWebCount ?? 0) > 0 || (citableCount ?? 0) > 0;
     const citationLinkIncomplete = searchSucceeded && publicEvidenceCount === 0 && verificationStatus === 'pass';
-    const verificationIncomplete = searchSucceeded && publicEvidenceCount === 0 && !citationLinkIncomplete
+    const verificationIncomplete = !held && verificationStatus !== 'partial'
+      && searchSucceeded && publicEvidenceCount === 0 && !citationLinkIncomplete
       && (facts?.['finalAnswer.releaseStatus'] === 'UNVERIFIED'
         || facts?.['finalAnswer.releaseStatus'] === 'REJECT'
         || ['partial', 'insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent'].includes(verificationStatus));
-    const verifiedComplete = searchSucceeded && publicEvidenceCount > 0
-      && facts?.['finalAnswer.releaseStatus'] === 'APPROVE'
-      && !['partial', 'insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent', 'not_run'].includes(verificationStatus);
+    const verifiedComplete = !held && searchSucceeded && publicEvidenceCount > 0
+      && facts?.['finalAnswer.releaseStatus'] === 'APPROVE' && verificationStatus === 'pass';
+    const noticeCode = facts?.['timeBudget.policy.userNoticeCode'];
+    const incompatibleNotice = ['EVIDENCE_READY', 'LOW_MARGINAL_GAIN_ANSWER'].includes(noticeCode)
+      && (release === 'UNVERIFIED'
+        || ['insufficient', 'unknown', 'fail_soft', 'rejected', 'inconsistent', 'not_run'].includes(verificationStatus));
+    const partial = !held && verificationStatus === 'partial';
 
     const compression = summary.memoryCompression;
     const lineageDrop = facts?.['rag.lineage.silentDrop'] === true;
@@ -1405,9 +1418,9 @@
       [summary.vectorSearchOutcome === 'EMPTY', '벡터 검색 · 채택 후보 없음', ''],
       [compression, '기억 압축', 'compression'],
       [summary.documentCompression, '검색 문서 압축', 'compression'],
-      [Object.hasOwn(SERVER_BUDGET_NOTICES, facts?.['timeBudget.policy.userNoticeCode']),
-        SERVER_BUDGET_NOTICES[facts?.['timeBudget.policy.userNoticeCode']],
-        facts?.['timeBudget.policy.userNoticeCode'] === 'BUDGET_REACHED_PARTIAL' ? 'bypass' : '']
+      [partial, '일부 내용만 확인했습니다.', 'bypass'],
+      [!held && !partial && !incompatibleNotice && Object.hasOwn(SERVER_BUDGET_NOTICES, noticeCode),
+        SERVER_BUDGET_NOTICES[noticeCode], noticeCode === 'BUDGET_REACHED_PARTIAL' ? 'bypass' : '']
     ];
     view.badges.replaceChildren();
     for (const [observed, text, tone] of badges) {
@@ -1543,6 +1556,7 @@
       PROVIDER_ERROR: '제공자 어댑터 오류', AUTH_OR_CONFIG: '인증·설정 문제',
       RATE_LIMIT: '요청 제한', RATE_LIMIT_LOCAL: '요청 제한', TIMEOUT_OR_BUDGET: '시간·예산 초과',
       CLIENT_CANCELLED: '클라이언트 취소', BREAKER_OR_COOLDOWN: '제공자 대기',
+      timeout: '시간 초과', RESPONSE_NOT_OBSERVED: '응답 미관측',
       PARSE_ERROR: '응답 해석 실패', TRANSFORM_ERROR: '응답 변환 실패', ITEM_MAPPING_ERROR: '응답 항목 해석 실패',
       UNKNOWN: '원인 미확인'
     };
@@ -1564,6 +1578,7 @@
     const outcome = receiptOutcome(row);
     const failure = receiptFailure(row);
     if (scope === 'provider' || scope === 'filter') {
+      if (row.receiptBinding === 'unknown') return [...parts, '검색 기록 연결 확인 불가'].join(' · ');
       if (Object.hasOwn(row, 'httpStatus')) {
         const status = receiptHttpStatus(row);
         parts.push(status == null ? 'HTTP 상태 미관측' : 'HTTP ' + status);
@@ -1589,6 +1604,11 @@
       const returned = firstReceiptCount(row, ['returnedCount', 'rawCount', 'rawSize', 'parsedCount']);
       parts.push((scope === 'filter' ? '필터 입력 ' : '제공자 반환 ') + (returned == null ? '미관측' : returned.toLocaleString('ko-KR') + '건'));
       parts.push('필터 후 ' + receiptCountText(row.afterFilterCount));
+      if (/^hash:[a-f0-9]{12}$/.test(row.queryHash) && row.queryHash !== 'hash:017ad73325fc') {
+        parts.push('질의 ' + row.queryHash);
+      }
+      const latency = formatLatency(row.latencyMs);
+      if (latency) parts.push(latency);
     } else if (scope === 'method') {
       parts.push('메서드 호출 ' + receiptCountText(row.requestCount, '회'));
       parts.push('메서드 결과 ' + receiptCountText(row.resultCount));
@@ -1629,9 +1649,14 @@
 
   function scopedSearchLines(label, rows) {
     if (!Array.isArray(rows)) return [];
-    const lines = rows.filter(row => receiptProvider(row) === label).slice(0, 4)
-      .map(row => label + ' · ' + formatSearchReceiptRow(row, false)).filter(Boolean);
-    return [...new Set(lines)];
+    const lines = new Map();
+    for (const row of rows.filter(row => receiptProvider(row) === label).slice(0, 12)) {
+      const line = label + ' · ' + formatSearchReceiptRow(row, false);
+      const key = /^hash:[a-f0-9]{12}$/.test(row.providerAttemptId)
+        ? receiptScope(row) + ':' + row.providerAttemptId : line;
+      lines.set(key, lines.has(key) && lines.get(key) !== line ? label + ' · 검색 기록 충돌' : line);
+    }
+    return [...lines.values()];
   }
 
   function formatSearchSummary(raw, returnedLabel = '반환') {
@@ -1694,8 +1719,8 @@
 
   function updateTimeline(view, summary) {
     const { timeline, observed, firstAnswer, elapsed, evidence, restored, display } = view;
-    const requested = (label, enabled) => typeof enabled === 'boolean'
-      ? `${label} ${enabled ? '켜짐' : '꺼짐'}` : null;
+    const requested = (label, enabled) => `${label} ${typeof enabled === 'boolean' ? (enabled ? '켜짐' : '꺼짐') : '미관측'}`;
+    const lanes = summary.mechanismProjection?.lanes;
     const ran = phase => observed?.has(phase) === true;
     const searches = [
       ['벡터 검색', summary.vectorRetrieval, '저장소 반환'],
@@ -1704,10 +1729,13 @@
     ];
     timeline.replaceChildren();
     detailRow(timeline, '관측', [
-      requested('RAG 요청', summary.ragRequested), requested('웹 검색 요청', summary.webRequested)
+      requested('내부 벡터 검색 요청', summary.ragRequested), requested('웹 검색 요청', summary.webRequested),
+      ['receipt_observed', 'cache_observed'].includes(lanes?.web?.evidenceLevel) && '웹 검색 사용 관측',
+      lanes?.graph?.subsystemState === 'SKIPPED_BY_POLICY' && '그래프 탐색 정책상 생략'
     ]);
     detailRow(timeline, '실행 전략', strategyLines(summary.executionMode));
     detailRow(timeline, '실행', [
+      lanes?.web?.observationNote,
       ran('strategy') && '검색 전략 수립 시작',
       ...searches.flatMap(([label, raw, returnedLabel]) => {
         const scoped = label === '벡터 검색' ? [] : scopedSearchLines(label, summary.executionTrace?.searches);
@@ -1754,6 +1782,40 @@
       if (view.scores && wasOpen) view.scores.open = true;
     }
   }
+
+  function revealFreshMechanism(assistant, panel, heading) {
+    if (typeof chatScrollFollowPinned !== 'boolean' || !chatScrollFollowPinned
+        || typeof writeChatScrollTop !== 'function' || typeof latestAssistantMessage !== 'function'
+        || latestAssistantMessage() !== assistant || transcript.clientHeight <= 0) return;
+
+    const viewportTop = transcript.getBoundingClientRect().top + transcript.clientTop;
+    const viewportBottom = viewportTop + transcript.clientHeight;
+    const summary = heading.getBoundingClientRect();
+    const answer = assistant.getBoundingClientRect();
+    const summaryShift = Math.max(0, summary.bottom - viewportBottom);
+    // Keep the whole answer when it fits with the summary, or retain its last visible portion.
+    const answerAnchor = summary.bottom - answer.top <= transcript.clientHeight
+      ? answer.top : answer.bottom - 24;
+    const availableShift = Math.min(summary.top - viewportTop, Math.max(summaryShift, answerAnchor - viewportTop));
+    const mapHead = panel.querySelector('.chat-mechanism-map__head')?.getBoundingClientRect();
+    const mapRow = mapHead?.height > 0 ? mapHead
+      : panel.querySelector('.chat-mechanism-map__title')?.getBoundingClientRect();
+    const target = mapRow?.height > 0 && mapRow.bottom - viewportBottom <= availableShift ? mapRow : summary;
+    const shift = Math.min(availableShift, target.bottom + 8 - viewportBottom);
+    if (shift > 0) writeChatScrollTop(transcript.scrollTop + shift);
+  }
+
+  // Recheck wrapped badges without moving a reader or a restored turn.
+  function followOpenSummary() {
+    if (typeof latestAssistantMessage !== 'function') return;
+    const assistant = latestAssistantMessage();
+    const view = stageSections.get(assistant);
+    if (!view?.panel.open || view.restored || !view.panel.isConnected ||
+        view.panel.contains(document.activeElement)) return;
+    const heading = view.panel.querySelector('summary');
+    if (heading) revealFreshMechanism(assistant, view.panel, heading);
+  }
+  window.addEventListener?.('resize', followOpenSummary);
 
   function renderMechanism({ assistant, summary, observed, elapsed, firstAnswer, restored, display }, count) {
     if (!assistant?.matches?.('.message.assistant') || !transcript.contains(assistant) ||
@@ -1805,9 +1867,17 @@
     const provenance = sibling?.matches('.awx-trace-slot') ? sibling.nextElementSibling : sibling;
     if (provenance?.matches('.answer-provenance')) provenance.after(panel);
     else assistant.after(panel);
+    if (!restored) {
+      stageView.disclosureSet = true;
+      if (!stageView.legacyUnobserved) panel.open = true;
+    }
     updateTraceSections(stageView, summary);
     completed.add(assistant);
     if (!restored) {
+      if (panel.open) {
+        revealFreshMechanism(assistant, panel, heading);
+        window.requestAnimationFrame?.(followOpenSummary);
+      }
       queueMicrotask(() => {
         if (stageView.panel.isConnected && window.ChatEvidenceGraph?.view?.(assistant)?.status === 'ready') {
           updateTraceSections(stageView, stageView.lastSummary || summary);

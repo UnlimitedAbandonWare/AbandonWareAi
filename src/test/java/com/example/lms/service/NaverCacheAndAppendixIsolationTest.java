@@ -181,9 +181,19 @@ class NaverCacheAndAppendixIsolationTest {
         assertFalse(preserved.contains("vector-v1"));
 
         TraceStore.clear();
-        String unclosedFence = "```python\nunclosed = [V1]\n\n미종결 펜스 뒤 실제 인용 [V2]와 짝수 역슬래시 \\\\[V1]은 유지됩니다.";
+        String fence = "```python\nexample = [V1]\n";
+        String prose = "\n\n실제 인용 [V2]와 짝수 역슬래시 \\\\[V1]은 유지됩니다.";
+        String unclosedFence = fence + prose;
         String unclosedFenceResult = attribution.appendFinalEvidenceAppendix(unclosedFence, List.of(v1, v2));
-        assertTrue(unclosedFenceResult.contains("vector-v1"));
-        assertTrue(unclosedFenceResult.contains("vector-v2"));
+        assertEquals(unclosedFence, unclosedFenceResult);
+        assertEquals(0, TraceStore.get("rag.evidence.appendix.count"));
+        assertEquals("skipped_no_body_markers", TraceStore.get("rag.evidence.appendix.mode"));
+
+        TraceStore.clear();
+        String closedFence = fence + "```" + prose;
+        String closedFenceResult = attribution.appendFinalEvidenceAppendix(closedFence, List.of(v1, v2));
+        assertTrue(closedFenceResult.contains("vector-v1"));
+        assertTrue(closedFenceResult.contains("vector-v2"));
+        assertEquals(2, TraceStore.get("rag.evidence.appendix.count"));
     }
 }

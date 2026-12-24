@@ -283,7 +283,98 @@ test('S03: live wait cube reflects observed SSE phases and skipped retrieval wit
   assert.equal(cube.dataset.activeLayer, 'bot');
 });
 
-test('search receipts agree in the closed summary and detail for all providers, live and restored', () => {
+test('live and restored summaries distinguish request flags from observed search lanes', () => {
+  for (const restored of [false, true]) {
+    const h = loadUiHarness({ adminDiag: false });
+    for (const observed of [false, true]) {
+      const answer = h.node('article');
+      answer.className = 'message assistant';
+      answer.dataset.state = 'ready';
+      h.chatWindow.append(answer);
+      const facts = {
+        ragUsed: true,
+        'web.codex.searchCallObserved': true,
+        'chat.subsystem.graphRagState': 'SKIPPED_BY_POLICY',
+        'chat.subsystem.legacyReason': 'TIMEOUT_OR_BUDGET',
+        ...(observed && restored ? { 'chat.request.useRag': false } : {})
+      };
+      const fields = { executionTrace: { facts }, ...(observed && !restored ? { ragRequested: false } : {}) };
+      h.traceUi.upsertSummary(answer, fields, { restored });
+      if (!restored) h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: {} });
+      const text = answer.nextElementSibling.textContent;
+      assert.ok(text.includes('내부 벡터 검색 요청 ' + (observed ? '꺼짐' : '미관측')));
+      assert.match(text, /웹 검색 사용 관측/);
+      assert.match(text, /그래프 탐색 정책상 생략/);
+      assert.match(text, /대기 시간 또는 검색 예산 한도/);
+      assert.doesNotMatch(text, /HTTP [45]\d{2}/);
+    }
+    assert.equal(h.getFetchCalls(), 0);
+  }
+});
+
+test('search completion is bound to the recorded operation across live replay and restore', () => {
+  const h = loadUiHarness({ adminDiag: false });
+  const start = { eventType: 'SEARCH_STARTED', seq: 1, taskIdHash: 'task1',
+    actorId: 'retrieval:rag', operationIdHash: 'query1', lifecycleState: 'STARTED' };
+  for (const [state, label] of [['COMPLETED', '완료'], ['PARTIAL', '부분 완료'],
+    ['FAILED', '실패'], ['CANCELLED', '중단됨'], [null, '시작 기록 (종료 미관측)']]) {
+    for (const restored of [false, true]) {
+      const answer = h.node('article');
+      answer.className = 'message assistant';
+      answer.dataset.state = 'ready';
+      h.chatWindow.append(answer);
+      const terminal = { ...start, eventType: 'SEARCH_COMPLETED', seq: 5, lifecycleState: state };
+      const rows = [start, { ...terminal, seq: 2, taskIdHash: 'task2', lifecycleState: 'FAILED' },
+        { ...terminal, seq: 3, operationIdHash: 'other', lifecycleState: 'FAILED' },
+        { ...terminal, seq: 4, actorId: 'retrieval:public_evidence', eventType: 'EVIDENCE_FOUND', lifecycleState: 'COMPLETED' }];
+      if (state) rows.push(terminal, { ...terminal, seq: 6, lifecycleState: 'FAILED' });
+      if (!restored) rows.forEach(event => h.pv.observeExecutionEvent(answer, event));
+      h.traceUi.upsertSummary(answer, { executionTrace: {
+        executionEvents: rows, facts: { 'execution.events.omittedCount': 5 }
+      } }, { restored });
+      if (!restored) h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: {} });
+      const text = answer.nextElementSibling.textContent;
+      assert.ok(text.includes('자료 검색 · ' + label), state + ' ' + restored);
+      assert.match(text, /출처 연결 · 완료/);
+      assert.match(text, /실행 이벤트 5건 생략/);
+    }
+  }
+});
+
+test('stored budget values preserve omissions, exact zero, and the final release decision', () => {
+  const h = loadUiHarness({ adminDiag: false });
+  const base = { 'timeBudget.policy.elapsedMs': 63301, 'timeBudget.policy.userNoticeCode': 'EVIDENCE_READY',
+    'finalAnswer.releaseStatus': 'UNVERIFIED', 'finalAnswer.verificationStatus': 'partial' };
+  const render = facts => {
+    const answer = h.node('article');
+    answer.className = 'message assistant';
+    answer.dataset.state = 'ready';
+    h.chatWindow.append(answer);
+    h.traceUi.upsertSummary(answer, { executionTrace: { facts } }, { restored: true });
+    const panel = answer.nextElementSibling;
+    assert.doesNotMatch(panel.textContent, /답변에 필요한 근거를 확보했습니다/);
+    return panel;
+  };
+  const missing = render(base);
+  assert.match(missing.textContent, /경과\(ms\) 63,301/);
+  assert.doesNotMatch(missing.textContent, /(?:예산|잔여|누적작업|예약)\(ms\) \d/);
+  const remaining = render({ ...base, 'timeBudget.policy.remainingMs': 10 });
+  assert.match(remaining.textContent, /잔여\(ms\) 10/);
+  for (const cause of ['NONE', 'PARENT_BUDGET_EXHAUSTED', 'PROVIDER_RATE_LIMIT_429', 'AUTH_OR_FORBIDDEN', 'USER_CANCELLED']) {
+    const previous = render({ ...base, 'timeBudget.policy.remainingMs': 0,
+      'timeBudget.policy.decision': 'STOP', 'timeBudget.policy.causeClass': cause });
+    assert.match(previous.textContent, /잔여\(ms\) 0/);
+    assert.ok(previous.textContent.includes('원인 ' + cause));
+    assert.match(previous.querySelector('summary').textContent, /일부 내용만 확인했습니다/);
+  }
+  const held = render({ ...base, 'finalAnswer.releaseAllowed': false,
+    'finalAnswer.releaseStatus': 'HOLD', 'finalAnswer.releaseReason': 'claim_source_binding_unresolved' });
+  assert.match(held.querySelector('summary').textContent, /답변 보류/);
+  assert.match(held.textContent, /claim_source_binding_unresolved/);
+  assert.doesNotMatch(held.textContent, /일부 내용만 확인했습니다/);
+});
+
+test('search receipts agree in fresh open and restored closed panels for all providers', () => {
   for (const restored of [false, true]) {
     for (const provider of ['naver', 'brave', 'serpapi', 'tavily', 'exa']) {
       const h = loadUiHarness();
@@ -301,8 +392,38 @@ test('search receipts agree in the closed summary and detail for all providers, 
       assert.match(panel.querySelector('summary').textContent, /웹 검색 완료 · 반환 3건 · 필터 후 2건/, provider);
       assert.match(panel.textContent, /검색 처리/);
       assert.match(panel.textContent, /반환 3건 · 필터 후 2건/);
-      assert.equal(Boolean(panel.open), false);
+      assert.equal(Boolean(panel.open), !restored);
+      if (!restored) {
+        panel.querySelector('summary').click();
+        panel.open = false; // Fake DOM does not implement the native details toggle.
+        h.traceUi.upsertSummary(answer, { executionTrace: {
+          facts: { 'finalAnswer.presentationHeld': true }, searches: [row]
+        } });
+        h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 0 } });
+        assert.equal(answer.nextElementSibling, panel);
+        assert.equal(panel.open, false, 'late warning or replay must respect a manual close');
+        assert.match(panel.textContent, /반환 3건 · 필터 후 2건/);
+      }
     }
+  }
+});
+
+test('execution history distinguishes missing prompt evidence from an observed zero', () => {
+  for (const [count, expected] of [[undefined, '미관측'], [0, '0건'], [3, '3건']]) {
+    const h = loadUiHarness({ adminDiag: false });
+    const answer = h.node('article');
+    answer.className = 'message assistant';
+    answer.dataset.state = 'ready';
+    h.chatWindow.append(answer);
+    const facts = { 'rag.lineage.status': 'OK', 'rag.lineage.retrievedCount': 8,
+      'finalAnswer.publicEvidenceCount': 1 };
+    if (count !== undefined) facts['rag.lineage.promptEvidenceCount'] = count;
+    const executionEvents = [{ eventType: 'SEARCH_STARTED', seq: 1, taskIdHash: 'task1',
+      actorId: 'retrieval:rag', operationIdHash: 'query1', lifecycleState: 'STARTED' }];
+    h.traceUi.upsertSummary(answer, { executionTrace: { facts, executionEvents } });
+    h.fakeDoc.dispatchEvent({ type: 'brain-state:answer', detail: { evidenceCount: 1 } });
+    assert.ok(answer.nextElementSibling.textContent.includes(
+      '탐색 8건 → 프롬프트 ' + expected + ' → 최종 출처 1건'), expected);
   }
 });
 

@@ -132,6 +132,32 @@ function scopedLines(text) {
     /제공자 응답|제공자 필터|검색 메서드|검색 대기|캐시 결과|관측 범위 미확인/.test(line));
 }
 
+test('equal wire counts do not collapse distinct attempts or duplicate replays', () => {
+  const wire = { ...receiptFixture().executionTrace.searches[0], providerAttemptId: 'hash:123456789abc',
+    latencyMs: 83, queryHash: 'hash:0123456789ab' };
+  const other = { ...wire, providerAttemptId: 'hash:fedcba987654' };
+  const summary = { executionTrace: { searches: [wire, wire, other] } };
+  for (const render of [renderLive, renderRestored]) {
+    const text = render(summary);
+    assert.equal((text.match(/Brave · 제공자 응답 · HTTP 200/g) || []).length, 2);
+    assert.match(text, /83\s*ms/);
+    assert.match(text, /0123456789ab/);
+    assert.doesNotMatch(render({ executionTrace: { searches: [{ ...wire, queryHash: 'hash:017ad73325fc' }] } }),
+      /017ad73325fc/);
+  }
+});
+
+test('unbound responses cannot claim success in either receipt renderer', () => {
+  for (const render of [renderLive, renderRestored]) {
+    const trace = { searches: [{ provider: 'brave', receiptKind: 'provider_wire', receiptBinding: 'unknown',
+      providerReceiptObserved: true, clientAttemptObserved: true, outcome: 'OK', httpStatus: 200, returnedCount: 4 }] };
+    const text = render({ executionTrace: trace, mechanismProjection: { lanes: { web: { observationNote: '9건 생략' } } } });
+    assert.doesNotMatch(text, /검색 완료|HTTP 200|제공자 반환 4건/);
+    assert.match(text, /연결 확인 불가/);
+    assert.match(text, /9건 생략/);
+  }
+});
+
 function receiptFixture() {
   return {
     brave: 'OK (검색 완료) · 반환 8 · 필터 후 8',

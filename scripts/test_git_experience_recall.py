@@ -209,7 +209,8 @@ def test_verified_regression_and_tool_reuse_signals_are_compact(tmp_path, git_ro
     assert result["entries"][0]["verified"] is True
     assert result["entries"][0]["pitfall"] == "reread every skill"
     assert result["entries"][0]["reuse"] == "reuse fresh pack"
-    assert line.startswith("[git:current:verified]")
+    assert line.startswith("[git:current:reported]")
+    assert result["entries"][0]["verificationScope"] == "historical-report"
     assert "pitfall=reread every skill" in line
     assert "reuse=reuse fresh pack" in line
 
@@ -219,6 +220,8 @@ def test_stale_rows_do_not_advertise_verified_signals(tmp_path, git_rows):
     row["trailers"] = {
         "Failed-Approach": ["reread every skill"],
         "Pattern": ["reuse fresh pack"],
+        "Decision": ["Keep the previous parser boundary"],
+        "Follow-Up": ["Recheck the prior test fixture"],
         "Acceptance": ["verified-by-pytest"],
     }
     row["journal"] = {"result": "verified"}
@@ -231,6 +234,8 @@ def test_stale_rows_do_not_advertise_verified_signals(tmp_path, git_rows):
     assert "verified" not in line
     assert "pitfall=" not in line
     assert "reuse=" not in line
+    assert "Keep the previous parser boundary" not in line
+    assert "Recheck the prior test fixture" not in line
 
 
 @pytest.mark.parametrize("acceptance", ["unverified", "not verified", "verification failed", "PARTIAL"])
@@ -337,5 +342,189 @@ def test_catalog_federation_preserves_distinct_commitless_entries_and_warnings(t
     res = experience.recall(tmp_path, ask="bm25", limit=5, max_bytes=1500, dedupe_provenance=True)
     refs = [r["ref"] for r in res["entries"]]
     assert "HK-DOC-ONE" in refs and "HK-DOC-TWO" in refs
+
+
+def test_catalog_bound_answer_uses_no_git_history(tmp_path, monkeypatch):
+    catalog = {"status": "ok", "entries": [{
+        "id": "HK-TASK-ONE", "title": "Why the trailer repair was needed",
+        "summary": "Git reads the final trailer block",
+        "sourceFreshness": "current", "validityClass": "IMMEDIATE_REUSE",
+        "identifierMatch": "exact", "score": 75, "reports": ["docs/fixture.md"],
+        "commits": ["a" * 40], "revalidateWhen": "Git parser changes",
+    }]}
+    monkeypatch.setattr(experience.inspect_git, "commit_experience",
+                        lambda *a, **k: pytest.fail("catalog answer must not scan Git"))
+    result = experience.recall(tmp_path, ask="HK-TASK-ONE", catalog_result=catalog)
+    assert result["entries"][0]["ref"] == "HK-TASK-ONE"
+    assert result["entries"][0]["commit"] == "a" * 40
+    assert result["entries"][0]["followUp"] == "Git parser changes"
+
+
+def test_bound_commit_lookup_does_not_search_subject_for_sha(tmp_path, monkeypatch):
+    row = git_row("a")
+    calls = []
+
+    def lookup(root, **kwargs):
+        calls.append(kwargs)
+        return [row]
+
+    monkeypatch.setattr(experience.inspect_git, "commit_experience", lookup)
+    result = experience.recall(tmp_path, ask=f"커밋 {'a' * 40} 내용")
+    assert result["entries"][0]["ref"] == "a" * 40
+    assert calls == [{"revision": "a" * 40, "limit": 1}]
+
+
+@pytest.mark.parametrize("status", (
+    "legacy-candidate", "projection-unconfirmed", "conflicting-trailers",
+    "snapshot-source-head", "direct-journal-unconfirmed",
+))
+def test_unconfirmed_link_does_not_verify_a_trailer_claim(status):
+    commit = dict(git_row("a"), taskLinkStatus=status, taskId="TASK-1",
+                  trailers={"Acceptance": ["PASS"]}, journal={"result": "verified"})
+    row, _, _ = experience._git_row(commit)
+    assert row.get("verified") is not True
+    assert row.get("taskId") is None
+    assert row.get("verificationScope") == "unconfirmed-claim"
+
+
+@pytest.mark.parametrize("ask", (
+    "저번에 왜 고쳤고 어디까지 검증했지?", "저번에 바꾼 parser 수정 지금도 살아 있어?",
+    "지난 변경에서 어떤 검사만 남았지?", "이전 패치의 남은 테스트를 알려줘",
+))
+def test_startup_recognizes_previous_edit_checks(ask):
+    assert experience.startup_recall_needed(ask, [])
+
+
+@pytest.mark.parametrize("ask", (
+    "이번 변경에서 어떤 검사만 남았지?", "지난 일정에서 어떤 검사만 남았지?",
+))
+def test_startup_leaves_current_or_unrelated_remaining_checks_alone(ask):
+    assert not experience.startup_recall_needed(ask, [])
+
+
+def test_scope_revalidation_selects_changed_dependencies_of_a_matched_anchor():
+    cat = {"status": "ok", "entries": [{
+        "score": 77, "sourceFreshness": "drifted",
+        "sourceBindings": [{"path": "src/parser.py"}],
+        "driftedPaths": ["src/parser_options.py"],
+    }]}
+    assert experience._drift_lookup_paths(cat, ["src/parser.py"]) == ["src/parser_options.py"]
+    assert experience._drift_lookup_paths(cat, ["other/parser.py"]) == []
+    cat["entries"].append({**cat["entries"][0], "driftedPaths": ["src/another_dependency.py"]})
+    assert experience._drift_lookup_paths(cat, ["src/parser.py"]) == []
+
+
+def test_scoped_catalog_decision_precedes_incidental_text_matches(tmp_path, git_rows):
+    git_rows.extend([
+        git_row("a", summary="Update parser presentation", path="docs/presentation.md"),
+        git_row("b", summary="Repair parser error", freshness="drifted"),
+    ])
+    cat = {"status": "ok", "entries": [{
+        "id": "TASK-1", "title": "Parser error quarantine", "sourceFreshness": "drifted",
+        "sourceBindings": [{"path": "src/retriever.py"}], "score": 67,
+        "reports": ["docs/parser_proof.md"], "reuseGuidance": "Recheck options before reuse",
+    }]}
+    result = experience.recall(tmp_path, ask="parser error quarantine", targets=["src/retriever.py"],
+                               catalog_result=cat, force_git=True)
+    assert result["entries"][0]["ref"] == "TASK-1"
+    assert result["entries"][0]["sourceFreshness"] == "drifted"
+    assert not result["entries"][0].get("verified")
+
+
+def test_git_preserves_decision_rejected_attempt_and_next_check(tmp_path, git_rows):
+    row = git_row("a")
+    row["trailers"] = {
+        "Decision": ["Keep the final trailer block together"],
+        "Failed-Approach": ["Separate block loses Task-Id"],
+        "Report-Ref": ["docs/proof.md"],
+        "Follow-Up": ["Recheck source and projection blobs"],
+        "Acceptance": ["Fixture passed"], "Metric-Delta": ["4/4 Git 2.53 fixture"],
+    }
+    git_rows.append(row)
+    result = experience.recall(tmp_path, targets="src/retriever.py")["entries"][0]
+    assert result["decision"] == row["trailers"]["Decision"][0]
+    assert result["reports"] == ["docs/proof.md"]
+    assert result["followUp"] == row["trailers"]["Follow-Up"][0]
+    assert result["pitfall"] == row["trailers"]["Failed-Approach"][0]
+    assert result["verificationScope"] == "historical-report"
+    assert "Metric-Delta: 4/4 Git 2.53 fixture" in result["details"]
+
+
+@pytest.mark.parametrize("budget", [900, 650])
+def test_bounded_git_recall_preserves_complete_reported_metric(tmp_path, git_rows, budget):
+    metric = "7/8 to 8/8 on the same Korean fixture, on Git 2.53 before cache warm-up"
+    commit = dict(git_row("a"), taskLinkStatus="projection-matched", sourceCommit="b" * 40)
+    commit["trailers"] = {
+        "Failed-Approach": ["x" * 280, "y" * 280],
+        "Decision": ["Keep the inspected parser scope"],
+        "Follow-Up": ["Recheck the cold cache fixture"],
+        "Metric-Delta": [metric],
+    }
+    git_rows.append(commit)
+    result = experience.recall(tmp_path, targets=["src/retriever.py"], max_bytes=budget)
+    [row] = result["entries"]
+    encoded = json.dumps(result, ensure_ascii=False)
+    assert len(encoded.encode("utf-8")) <= budget
+    assert row["ref"] == commit["sha"]
+    assert row["sourceCommit"] == commit["sourceCommit"]
+    assert row["decision"] == commit["trailers"]["Decision"][0]
+    assert row["followUp"] == commit["trailers"]["Follow-Up"][0]
+    compact = experience.format_compact_digest(result, 900)
+    if budget == 900:
+        assert row["metricDeltas"] == [metric]
+        assert metric in compact
+        smaller = experience.format_compact_digest(result, len(compact.encode("utf-8")) - 8)
+        assert "7/8 to 8/8" not in smaller
+    else:
+        assert "metricDeltas" not in row
+        assert "7/8 to 8/8" not in encoded
+
+
+def test_compact_prioritizes_decision_pitfall_and_follow_up_before_summary(tmp_path, git_rows):
+    decision = "Keep parser checks in the caller"
+    pitfall = "Moving the checks skipped empty input"
+    follow_up = "Re-run the empty-input fixture"
+    metric = "7/8 to 8/8 on the same Korean fixture"
+    summary = "Long explanation of the patch details " * 10
+    commit = git_row("a", summary=summary)
+    commit["trailers"] = {
+        "Decision": [decision], "Failed-Approach": [pitfall],
+        "Follow-Up": [follow_up], "Pattern": ["Repeat when callers change"], "Metric-Delta": [metric],
+    }
+    git_rows.append(commit)
+    result = experience.recall(tmp_path, targets=["src/retriever.py"], max_bytes=1500)
+    for budget in (180, 900):
+        line = experience.format_compact_digest(result, budget)
+        assert len(line.encode("utf-8")) <= budget
+        assert decision in line and pitfall in line
+        assert line.count(follow_up) == 1
+        assert line.index(follow_up) < line.index("Long explanation")
+        if budget == 900:
+            assert metric in line
+        else:
+            assert "7/8 to 8/8" not in line
+
+
+def test_git_recall_omits_unconfirmed_or_potentially_clipped_metrics(git_rows):
+    metric = "7/8 to 8/8 on the same fixture"
+    unconfirmed = dict(git_row("a"), taskLinkStatus="projection-unconfirmed",
+                       trailers={"Metric-Delta": [metric]})
+    clipped = dict(git_row("b"), taskLinkStatus="projection-matched",
+                   trailers={"Metric-Delta": [metric.ljust(320, "X")]})
+    for commit in (unconfirmed, clipped):
+        row, notes, _ = experience._git_row(commit)
+        assert "metricDeltas" not in row
+        assert not any(metric in note for note in notes)
+
+
+def test_target_freshness_is_scoped_separately_from_commit(tmp_path, git_rows):
+    row = git_row("a", freshness="drifted")
+    row["changedFiles"].append("src/other.py")
+    row["pathFreshness"] = {"src/retriever.py": "current", "src/other.py": "drifted"}
+    git_rows.append(row)
+    [evidence] = experience.recall(tmp_path, targets=["src/retriever.py"])["entries"]
+    assert evidence["sourceFreshness"] == "drifted"
+    assert evidence["targetFreshness"] == "current"
+    assert not evidence.get("verified")
 
 

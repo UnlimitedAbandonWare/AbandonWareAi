@@ -687,17 +687,46 @@ class TimeBudgetPivotAndGuardTest {
 
     @Test
     void populateVerifiedFallbackFactsRequiresEvidenceAndCitationGatesBeforeSufficiency() {
-        Map<String, Object> failedGate = new LinkedHashMap<>();
-        failedGate.put("rag.evidence.promotion.evidenceGatePassed", false);
-        TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(failedGate, 2, true, 300L);
-        assertEquals("direct_verified_answer", failedGate.get("timeBudget.policy.pivotReason"));
-        assertFalse(failedGate.containsKey("timeBudget.policy.userNoticeCode"));
-
-        Map<String, Object> passedGate = new LinkedHashMap<>();
+        Map<String, Object> verified = Map.of("finalAnswer.releaseAllowed", true,
+                "finalAnswer.releaseStatus", "APPROVE", "finalAnswer.verificationStatus", "pass");
+        Map<String, Object> passedGate = new LinkedHashMap<>(verified);
         passedGate.put("rag.evidence.promotion.evidenceGatePassed", true);
         passedGate.put("rag.evidence.promotion.citationGateMinPassed", true);
         TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(passedGate, 2, true, 300L);
         assertEquals("sufficient_verified_evidence", passedGate.get("timeBudget.policy.pivotReason"));
         assertEquals("EVIDENCE_READY", passedGate.get("timeBudget.policy.userNoticeCode"));
+
+        for (String gate : List.of("rag.evidence.promotion.evidenceGatePassed",
+                "rag.evidence.promotion.citationGateMinPassed")) {
+            Map<String, Object> failedGate = new LinkedHashMap<>(verified);
+            failedGate.put("rag.evidence.promotion.evidenceGatePassed", true);
+            failedGate.put("rag.evidence.promotion.citationGateMinPassed", true);
+            failedGate.put(gate, false);
+            TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(failedGate, 2, true, 300L);
+            assertFalse(failedGate.containsKey("timeBudget.policy.pivotReason"), gate);
+            assertFalse(failedGate.containsKey("timeBudget.policy.userNoticeCode"), gate);
+        }
+
+        Map<String, Object> direct = new LinkedHashMap<>(verified);
+        TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(direct, 0, false, 300L);
+        assertEquals("direct_verified_answer", direct.get("timeBudget.policy.pivotReason"));
+    }
+
+    @Test
+    void fallbackPreservesObservedBudgetExhaustionWithoutInventingOtherMetrics() {
+        TimeBudgetContext.set(TimeBudget.exhausted());
+        try {
+            Map<String, Object> facts = new LinkedHashMap<>(Map.of("finalAnswer.releaseAllowed", true));
+            TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(facts, 2, true, 63_301L);
+            assertEquals("RETURN_PARTIAL", facts.get("timeBudget.policy.decision"));
+            assertEquals("PARENT_BUDGET_EXHAUSTED", facts.get("timeBudget.policy.causeClass"));
+            assertEquals(0L, facts.get("timeBudget.policy.remainingMs"));
+            assertEquals(63_301L, facts.get("timeBudget.policy.elapsedMs"));
+            for (String key : List.of("budgetMs", "reserveMs", "cumulativeWorkMs")) {
+                assertFalse(facts.containsKey("timeBudget.policy." + key), key);
+            }
+        } finally {
+            TimeBudgetContext.clear();
+        }
     }
 }

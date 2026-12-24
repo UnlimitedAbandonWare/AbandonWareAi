@@ -118,11 +118,30 @@ def normalize_task_dependencies(task: dict[str, Any]) -> list[str]:
     return merged
 
 
+def acceptance_flags(counts, total):
+    """Direct acceptance and readiness after repairs/skips are distinct."""
+    accepted = counts["accepted"]
+    satisfied = (accepted > 0 and counts.get("satisfied", accepted) == total
+                 and counts.get("unrepairedFailures", counts.get("failedVerdict", 0)) == 0)
+    return {"allAccepted": total > 0 and accepted == total, "allSatisfied": satisfied}
+
+
+def directly_accepted(job):
+    stage = str(job.get("stage") or "").upper()
+    verdict = str(job.get("verdict") or "").upper()
+    return ((stage == "PASS" or (not stage and verdict == "PASS"))
+            and job.get("accepted", True) is True and job.get("returned", True) is True
+            and job.get("acceptanceStatus", "PASS") == "PASS"
+            and job.get("terminal", True) is True and verdict in {"", "PASS", "DONE"}
+            and job.get("state") in (None, "", "DONE") and not job.get("bindHold")
+            and (job.get("access") != "edit" or job.get("released") is True))
+
+
 def _is_repaired_failure(job: dict[str, Any], jobs: dict[str, Any]) -> bool:
     repairs = job.get("repairs")
     if not isinstance(repairs, list) or not repairs:
         return False
-    return any(isinstance(jobs.get(r), dict) and str(jobs[r].get("stage") or "").upper() == "PASS" for r in repairs)
+    return any(isinstance(jobs.get(r), dict) and directly_accepted(jobs[r]) for r in repairs)
 
 
 def summarize_progress_jobs(jobs: dict[str, Any]) -> dict[str, Any]:
@@ -186,7 +205,7 @@ def summarize_progress_jobs(jobs: dict[str, Any]) -> dict[str, Any]:
             counts["done"] += 1
         elif state in {"FAILED", "BLOCKED"}:
             counts["failed"] += 1
-        if stage == "PASS" or (not stage and verdict == "PASS"):
+        if directly_accepted(job):
             counts["accepted"] += 1
             counts["satisfied"] += 1
         elif stage == "SKIPPED":
@@ -203,6 +222,7 @@ def summarize_progress_jobs(jobs: dict[str, Any]) -> dict[str, Any]:
             counts["released"] += 1
         if any(tok in reason for tok in NON_RETRYABLE_REASONS):
             counts["blocked4xx"] += 1
+    counts["held"] = counts["total"] - counts["satisfied"]
     return counts
 
 
@@ -455,9 +475,7 @@ def project_progress_manifest_digest(manifest_path: Path, supervisor_path: Path 
     sup_file = supervisor_path or find_supervisor_state_file(manifest_path)
     sup = read_supervisor_state(sup_file)
     stages = {str(j.get("stage") or "").upper() for j in jobs.values() if isinstance(j, dict) and j.get("stage")}
-    ready_done = (counts["total"] > 0 and counts["accepted"] > 0
-                  and counts.get("satisfied", counts["accepted"]) == counts["total"]
-                  and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
+    ready_done = acceptance_flags(counts, counts["total"])["allSatisfied"]
     status = resolve_progress_status(doc, ready_done, stages)
     if decision_since is not None:
         if doc.get("schema") != "devin-fleet-progress/v1" or doc.get("executionOwner") not in ("codex", "agy"):
@@ -685,6 +703,152 @@ def _verify_chat_ok(verify: Any, ticket_ids=()) -> bool:
         not ticket_ids or isinstance(applied, list) and all(tid in applied for tid in ticket_ids))
 
 
+def _bound_results_current(jobs, root):
+    """Only locally managed, already named return files have a known digest contract."""
+    from devin_fleet_progress import result_digest
+
+    base = Path(root).resolve() / "data/agent-handoff/devin-sub"
+    for job in jobs.values():
+        if not isinstance(job, dict) or not job.get("resultSha256") or not job.get("resultDir"):
+            continue
+        rid = job.get("run_id")
+        if not isinstance(rid, str) or rid in ("", ".", "..") or Path(rid).name != rid:
+            return False
+        if Path(job["resultDir"]) != base / rid:
+            continue
+        target = base / rid / "result.json"
+        try:
+            if target.resolve(strict=True) != target or target.stat().st_size > 4 * 1024 * 1024:
+                return False
+            if result_digest(json.loads(target.read_text(encoding="utf-8-sig"))) != job["resultSha256"]:
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return True
+
+
+def _progress_digest(doc, jobs, roll, counts, ok, request_hash):
+    from devin_fleet_legacy_finalize import final_digest, worker_decision
+
+    projected, decisions = [], []
+    for name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        stage = str(job.get("stage") or "").upper()
+        accepted = directly_accepted(job)
+        if accepted:
+            status = "ACCEPTED"
+        elif stage == "SKIPPED":
+            status = "SKIPPED"
+        elif stage == "FAIL" and _is_repaired_failure(job, jobs):
+            status = "REPAIRED"
+        else:
+            status = "HELD"
+        worker = dict(job, worker=name, accepted=accepted,
+                      state=job.get("state") or ("DONE" if accepted else stage),
+                      acceptanceStatus="PASS" if accepted else job.get("acceptanceStatus"))
+        projected.append(worker)
+        decisions.append(worker_decision(worker, status))
+    worker_doc = {"fleetId": doc.get("fleetId", ""), "workers": projected}
+    return dict(final_digest(worker_doc, roll, decisions, counts, ok), requestSha256=request_hash)
+
+
+def _progress_finalization_inputs(doc, jobs, verify_chat, verify_target, dry_run, orch_mod):
+    counts = summarize_progress_jobs(jobs)
+    rec_active = doc.get("recoveryStatus", "active") == "active"
+    all_terminal = counts["total"] > 0 and counts["terminal"] == counts["total"]
+    flags = acceptance_flags(counts, counts["total"])
+    gaps = doc.get("reviewReceiptGaps") if isinstance(doc.get("reviewReceiptGaps"), list) else []
+    receipts_ok = len(gaps) == 0
+    sol_ver = doc.get("solVerification") if isinstance(doc.get("solVerification"), dict) else None
+    sol_review = doc.get("solReview") if isinstance(doc.get("solReview"), dict) else None
+    sol_ok = bool(sol_review and sol_review.get("stage") == "PASS")
+    if sol_ver is not None and not bool(sol_ver.get("ok")):
+        sol_ok = False
+    edit_workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("access") == "edit"]
+    still_open = [w["worker"] for w in edit_workers if not w.get("released")]
+    verify = {"status": "skipped", "reason": "not_requested" if not verify_chat else ("open_edits" if still_open else "incomplete")}
+    verify_tickets = False
+    ticket_ids = [w["verifyTicketId"] for w in edit_workers if w.get("verifyTicketId")]
+    if verify_chat and rec_active and all_terminal and flags["allSatisfied"] and receipts_ok and sol_ok and not still_open and not dry_run and orch_mod is not None:
+        from vibe_chat_autorefresh import packaged_path
+        missing = [w["worker"] for w in edit_workers if not w.get("verifyTicketId")
+                   and w.get("verifyEnqueueStatus") not in {"no_runtime_changes", "ignored"}
+                   and any(packaged_path(p) for p in w.get("allowed_paths", ()))]
+        if missing:
+            verify.update(reason="runtime-ticket-evidence-unavailable", workers=missing)
+        elif ticket_ids:
+            verify_tickets = True
+        elif any(w.get("verifyEnqueueStatus") in {"no_runtime_changes", "ignored"} for w in edit_workers):
+            verify.update(reason="no_runtime_changes")
+        else:
+            verify = {"status": "skipped", "reason": "no_completed_edit_tickets"}
+    return dict(recoveryActive=rec_active, allTerminal=all_terminal, **flags,
+                receiptsOk=receipts_ok, reviewReceiptGaps=gaps, solOk=sol_ok,
+                stillOpen=still_open, counts=counts, verifyChat=verify), ticket_ids, verify_tickets
+
+
+def _finalize_progress_snapshot(path, snapshot, doc, jobs, result, tickets, *, orch, verify_chat,
+                                verify_target, dry_run, rollup, paths, root, packet_out, devin_sub):
+    from devin_fleet_legacy_finalize import publish_final_digest
+
+    ticket_ids, verify_tickets = tickets
+    report, request_hash = None, None
+    if paths:
+        inputs = {key: value for key, value in doc.items() if key != "finalization"}
+        bound = [str(path), [str(part) for part in paths], verify_chat, verify_target, str(packet_out),
+                 str(Path(root).resolve()), str(devin_sub), inputs]
+        if not dry_run and not _bound_results_current(jobs, root):
+            result.update(ok=False, reason="result-changed", solDigest=None)
+            return True
+        request_hash = hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
+        finalization = doc.get("finalization")
+        saved = finalization.get("solDigest") if isinstance(finalization, dict) else None
+        if not dry_run and isinstance(saved, dict) and saved.get("requestSha256") == request_hash:
+            report = publish_final_digest(paths, saved, checkpointed=True)
+            # A completed publication leaves incomplete runtime verification eligible for a fresh attempt.
+            if finalization["ok"] or not verify_tickets or report["status"] != "unchanged":
+                result.update(ok=finalization["ok"], verifyChat=finalization["verifyChat"],
+                              rollup=None, solDigest=report)
+                return True
+    roll = None
+    if not dry_run and (rollup or paths) and orch is not None:
+        from devin_fleet_parallel_ext import evidence_rollup
+
+        workers = [dict(job, worker=name) for name, job in jobs.items()
+                   if isinstance(job, dict) and job.get("run_id")]
+        roll = evidence_rollup(workers, devin_sub=devin_sub, repo_root=str(root), out_dir=packet_out or None)
+    verify = result["verifyChat"]
+    if verify_tickets:
+        verify = orch.run_verify_cycle(target=verify_target, store=doc.get("store"), ticket_ids=ticket_ids)
+    verify_ok = not verify_chat or verify.get("reason") == "no_runtime_changes" or _verify_chat_ok(verify, ticket_ids)
+    ok = bool(verify_ok and all(result[key] for key in (
+        "recoveryActive", "allTerminal", "allSatisfied", "receiptsOk", "solOk")) and not result["stillOpen"])
+    if dry_run:
+        if paths:
+            report = {"status": "dry-run", "md": str(paths[0]), "json": str(paths[1])}
+    else:
+        finalization = {"status": "FINALIZED" if ok else "INCOMPLETE", "verifiedAtUtc": utc_now_iso(),
+                        "ok": ok, "verifyChat": verify}
+        if paths:
+            finalization["solDigest"] = _progress_digest(doc, jobs, roll, result["counts"], ok, request_hash)
+        if paths and not _bound_results_current(jobs, root):
+            result.update(ok=False, reason="result-changed", solDigest=None)
+            return True
+        if not path.is_file() or path.read_bytes() != snapshot:
+            result.update(ok=False, reason="manifest-changed", solDigest=None)
+            return True
+        doc["finalization"] = finalization
+        _atomic_write_json(path, doc)
+        if paths:
+            if _json_object_file(path) != doc:
+                result.update(ok=False, reason="manifest-changed", solDigest=None)
+                return True
+            report = publish_final_digest(paths, finalization["solDigest"])
+    result.update(ok=ok, verifyChat=verify, rollup=roll, solDigest=report)
+    return False
+
+
 def finalize_progress_manifest(
     manifest_path: Path,
     *,
@@ -698,7 +862,9 @@ def finalize_progress_manifest(
     repo_root: Path | None = None,
     orch_mod: Any = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Finalize a devin-fleet-progress/v1 manifest cleanly with rollup, SOL, and acceptance gating."""
+    """Finalize a rolling manifest and publish its report under the same snapshot lock."""
+    from devin_fleet_legacy_finalize import digest_paths
+
     m_path = Path(manifest_path).resolve()
     if not m_path.is_file():
         return 1, {"ok": False, "reason": "manifest_not_found"}
@@ -706,45 +872,22 @@ def finalize_progress_manifest(
         snapshot = m_path.read_bytes()
     except (FileNotFoundError, IsADirectoryError):
         return 1, {"ok": False, "reason": "manifest_not_found"}
+    try:
+        doc = json.loads(snapshot.decode("utf-8-sig"))
+        paths = digest_paths(sol_digest, m_path) if sol_digest else None
+    except ValueError as exc:
+        reason = "digest-path-conflict" if str(exc) == "digest-path-conflict" else "manifest_unreadable"
+        return 1, {"ok": False, "reason": reason}
+    if not isinstance(doc, dict):
+        return 1, {"ok": False, "reason": "manifest_unreadable"}
     root = repo_root or Path(__file__).resolve().parents[1]
-    doc = json.loads(snapshot.decode("utf-8-sig"))
     jobs = doc.get("jobs") if isinstance(doc.get("jobs"), dict) else {}
-    counts = summarize_progress_jobs(jobs)
-    rec_active = doc.get("recoveryStatus", "active") == "active"
-    all_terminal = counts["total"] > 0 and counts["terminal"] == counts["total"]
-    all_accepted = (counts["total"] > 0 and counts["accepted"] > 0
-                    and counts.get("satisfied", counts["accepted"]) == counts["total"]
-                    and counts.get("unrepairedFailures", counts["failedVerdict"]) == 0)
-    gaps = doc.get("reviewReceiptGaps") if isinstance(doc.get("reviewReceiptGaps"), list) else []
-    receipts_ok = len(gaps) == 0
-    sol_ver = doc.get("solVerification") if isinstance(doc.get("solVerification"), dict) else None
-    sol_review = doc.get("solReview") if isinstance(doc.get("solReview"), dict) else None
-    sol_ok = bool(sol_review and sol_review.get("stage") == "PASS")
-    if sol_ver is not None and not bool(sol_ver.get("ok")):
-        sol_ok = False
-    edit_workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("access") == "edit"]
-    still_open = [w["worker"] for w in edit_workers if not w.get("released")]
-    verify = {"status": "skipped", "reason": "not_requested" if not verify_chat else ("open_edits" if still_open else "incomplete")}
-    verify_tickets = False
-    ticket_ids = [w["verifyTicketId"] for w in edit_workers if w.get("verifyTicketId")]
-    if verify_chat and rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and not dry_run and orch_mod is not None:
-        from vibe_chat_autorefresh import packaged_path
-        missing = [w["worker"] for w in edit_workers if not w.get("verifyTicketId")
-                   and w.get("verifyEnqueueStatus") not in {"no_runtime_changes", "ignored"}
-                   and any(packaged_path(p) for p in w.get("allowed_paths", ()))]
-        if missing:
-            verify.update(reason="runtime-ticket-evidence-unavailable", workers=missing)
-        elif ticket_ids:
-            verify_tickets = True
-        elif any(w.get("verifyEnqueueStatus") in {"no_runtime_changes", "ignored"} for w in edit_workers):
-            verify.update(reason="no_runtime_changes")
-        else:
-            verify = {"status": "skipped", "reason": "no_completed_edit_tickets"}
-    roll = None
-    if (rollup or sol_digest) and orch_mod is not None:
-        import devin_fleet_parallel_ext as pext
-        workers = [{"worker": k, **v} for k, v in jobs.items() if isinstance(v, dict) and v.get("run_id")]
-        roll = pext.evidence_rollup(workers, devin_sub=devin_sub, repo_root=str(root), out_dir=packet_out or None)
+    run_ids = [job["run_id"] for job in jobs.values() if isinstance(job, dict) and job.get("run_id")]
+    if any(not isinstance(run_id, str) for run_id in run_ids) or len(set(run_ids)) != len(run_ids):
+        return 1, {"ok": False, "reason": "duplicate_run_binding", "manifest": str(m_path)}
+    result, ticket_ids, verify_tickets = _progress_finalization_inputs(
+        doc, jobs, verify_chat, verify_target, dry_run, orch_mod)
+    verify = result["verifyChat"]
     with ExitStack() as locked:
         if not dry_run:
             store = coord.Store(m_path.with_name(m_path.name + ".lock"))
@@ -758,40 +901,23 @@ def finalize_progress_manifest(
                 if str(exc) != "state-lock-busy":
                     raise
                 return 1, {"ok": False, "reason": "manifest-finalize-busy", "verifyChat": verify}
-        if verify_tickets:
-            verify = orch_mod.run_verify_cycle(target=verify_target, store=doc.get("store"), ticket_ids=ticket_ids)
-        verify_ok = not verify_chat or verify.get("reason") == "no_runtime_changes" or _verify_chat_ok(verify, ticket_ids)
-        ok = bool(rec_active and all_terminal and all_accepted and receipts_ok and sol_ok and not still_open and verify_ok)
-        if not dry_run:
-            doc["finalization"] = {"status": "FINALIZED" if ok else "INCOMPLETE", "verifiedAtUtc": utc_now_iso(),
-                                   "ok": ok, "verifyChat": verify}
-            _atomic_write_json(m_path, doc)
-    if not dry_run and all_terminal:
+        reused = _finalize_progress_snapshot(
+            m_path, snapshot, doc, jobs, result, (ticket_ids, verify_tickets), orch=orch_mod, verify_chat=verify_chat,
+            verify_target=verify_target, dry_run=dry_run, rollup=rollup, paths=paths, root=root,
+            packet_out=packet_out, devin_sub=devin_sub)
+    if not dry_run and not reused and result["allTerminal"]:
         try:
             from scripts.orch.dyn import bridges as _dyn_bridges
-            # Record raw capability telemetry on terminal runs, but only refresh live allocation_strategy.json
-            # when finalization is receipt-verified (all_accepted and receipts_ok).
-            _dyn_bridges.record_progress_outcomes_to_store(
-                doc, repo_root=root, refresh_strategy=bool(ok)
-            )
+
+            _dyn_bridges.record_progress_outcomes_to_store(doc, repo_root=root, refresh_strategy=result["ok"])
         except Exception:
             pass
-    out = {
-        "ok": ok,
-        "schema": doc.get("schema"),
-        "recoveryActive": rec_active,
-        "allTerminal": all_terminal,
-        "allAccepted": all_accepted,
-        "receiptsOk": receipts_ok,
-        "reviewReceiptGaps": gaps,
-        "solOk": sol_ok,
-        "stillOpen": still_open,
-        "counts": counts,
-        "verifyChat": verify,
-        "rollup": roll,
-        "manifest": str(m_path),
-    }
-    return (0 if ok else 1), out
+    report = result["solDigest"]
+    result["finalizationOk"] = result["ok"]
+    if report and report["status"] in {"write-failed", "write-busy"}:
+        result.update(ok=False, reason=report["reason"])
+    result.update(schema=doc.get("schema"), manifest=str(m_path))
+    return (0 if result["ok"] else 1), result
 
 
 def sample_host_resources(sensors_ps1: Path | None = None, *, cpu_samples: int = 3) -> dict[str, Any]:

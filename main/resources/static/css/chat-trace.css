@@ -839,4 +839,77 @@
   .chat-app .trace-dock {
     margin-inline: 8px;
   }
+
+  .chat-app.chat-workspace [data-chat-mechanism] > summary {
+    padding-block: 7px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] > summary > span {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] > summary > .chat-mechanism-summary-flow[data-chat-mechanism-flow] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    align-items: stretch;
+    gap: 4px;
+    margin: 5px 0 0;
+    padding: 3px;
+    border-radius: 10px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-flow-pill {
+    padding: 3px 5px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-flow-pill[data-search-summary] {
+    grid-column: span 2;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-flow-pill:only-child {
+    grid-column: 1 / -1;
+  }
+
+  /* The expanded map repeats the preview's facts and exposes selectable nodes. */
+  .chat-app.chat-workspace [data-chat-mechanism][open] > summary > [data-chat-mechanism-flow] {
+    display: none;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map {
+    margin-block-start: 4px;
+    padding-block-start: 8px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map__head {
+    gap: 2px 8px;
+    margin-block-end: 6px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map__stage {
+    padding: 8px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-nodes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-cube-svg {
+    order: 1;
+  }
+}
+
+@media (max-width: 359px) {
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map__head {
+    display: contents;
+  }
+
+  .chat-app.chat-workspace [data-chat-mechanism] .chat-mechanism-map__note {
+    order: 1;
+  }
 }

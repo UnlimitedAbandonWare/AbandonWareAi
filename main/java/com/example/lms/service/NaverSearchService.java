@@ -298,12 +298,14 @@ public class NaverSearchService implements WebSearchProvider {
 
     /** One subscribed HTTP attempt owns these counters; shared scalar trace fields are not read back. */
     private static final class NaverObservation extends java.util.concurrent.ConcurrentHashMap<String, Object> {
+        private static final String ROWS = "web.naver.filter.runs";
         private final Map<String, Object> context;
         private final java.util.concurrent.atomic.AtomicBoolean published = new java.util.concurrent.atomic.AtomicBoolean();
         private final com.example.lms.debug.ApiFailureRecorder recorder;
+        private volatile boolean subscribed;
         private String errorBody;
 
-        private NaverObservation(String query, Map<String, Object> context, boolean clientAttempt,
+        private NaverObservation(String query, Map<String, Object> context,
                                  com.example.lms.debug.ApiFailureRecorder recorder) {
             this.context = context;
             this.recorder = recorder;
@@ -311,10 +313,8 @@ public class NaverSearchService implements WebSearchProvider {
             put("provider", "naver");
             put("queryHash", SafeRedactor.hashValue(query));
             put("countScope", "single_response_items_array");
-            put("clientAttemptObserved", clientAttempt);
             put("clientAttemptBoundary", "webclient_subscription");
             put("providerReceiptObserved", false);
-            put("startedAtEpochMs", System.currentTimeMillis());
             for (String key : List.of("rawSize", "parsedCount", "rawCount", "afterBlockedCount",
                     "afterStrictCount", "formattedBeforeDedupCount", "afterDedupCount", "afterFilterCount", "httpStatus")) {
                 put(key, "unknown");
@@ -322,9 +322,19 @@ public class NaverSearchService implements WebSearchProvider {
             put("failureClass", "unknown");
         }
 
+        private <T> Mono<T> observeSubscription(Mono<T> wire) {
+            return wire.doOnSubscribe(ignored -> {
+                put("clientAttemptObserved", true);
+                put("startedAtEpochMs", System.currentTimeMillis());
+                publishSnapshot(false);
+                subscribed = true;
+            });
+        }
+
         private void finish() {
-            if (!published.compareAndSet(false, true)) return;
+            if (!subscribed || !published.compareAndSet(false, true)) return;
             put("finishedAtEpochMs", System.currentTimeMillis());
+            publishSnapshot(true);
             try {
                 if (recorder != null) {
                     var terminal = recorder.recordSearchTerminal("naver", "unconfirmed",
@@ -333,7 +343,10 @@ public class NaverSearchService implements WebSearchProvider {
                             Objects.toString(get("failureClass"), null), errorBody,
                             Boolean.TRUE.equals(get("clientAttemptObserved")),
                             Boolean.TRUE.equals(get("providerReceiptObserved")));
-                    if (terminal.recoveredAt() != null) put("recoveredAt", terminal.recoveredAt());
+                    if (terminal.recoveredAt() != null) {
+                        put("recoveredAt", terminal.recoveredAt());
+                        publishSnapshot(true);
+                    }
                 }
             } catch (RuntimeException unavailableIncidentSink) {
                 log.warn("[Naver API] terminal incident recording unavailable errorType={}",
@@ -341,15 +354,38 @@ public class NaverSearchService implements WebSearchProvider {
             } finally {
                 errorBody = null;
             }
-            Map<String, Object> immutable = Map.copyOf(this);
+        }
+
+        private void publishSnapshot(boolean terminal) {
+            Map<String, Object> snapshot = Map.copyOf(this);
             try {
-                withTraceContext(context, () -> {
-                    TraceStore.append("web.naver.filter.runs", immutable);
-                    return null;
-                });
+                if (terminal) {
+                    // The captured context enforces the same cutoff for start and response writes.
+                    // A late result cannot add a new row or mutate the snapshot the caller received.
+                    context.compute(ROWS, (key, current) -> replaceAttempt(current, snapshot));
+                } else {
+                    withTraceContext(context, () -> {
+                        TraceStore.append(ROWS, snapshot);
+                        return null;
+                    });
+                }
             } catch (RuntimeException unavailableTraceSink) {
-                // An immutable/closed observation sink must never replace the provider outcome.
-            System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,"naver filter-runs trace append failed; provider outcome unchanged",unavailableTraceSink);}
+                System.getLogger(NaverSearchService.class.getName()).log(System.Logger.Level.DEBUG,
+                        "naver wire trace update failed; provider outcome unchanged", unavailableTraceSink);
+            }
+        }
+
+        private static Object replaceAttempt(Object current, Map<String, Object> snapshot) {
+            Object attemptId = snapshot.get("providerAttemptId");
+            if (attemptId == null || !(current instanceof List<?> rows)) return current;
+            for (int index = 0; index < rows.size(); index++) {
+                if (rows.get(index) instanceof Map<?, ?> row && attemptId.equals(row.get("providerAttemptId"))) {
+                    var updated = new ArrayList<Object>(rows);
+                    updated.set(index, snapshot);
+                    return List.copyOf(updated);
+                }
+            }
+            return current;
         }
     }
 
@@ -2716,11 +2752,11 @@ public class NaverSearchService implements WebSearchProvider {
                         return expiredNaverSubscription(query, fetch, permit, capturedTraceContext);
                     }
                     var attemptContext = TraceStore.searchContext(capturedTraceContext, "providerAttemptId");
-                    var observation = new NaverObservation(query, attemptContext, true, apiFailureRecorder);
+                    var observation = new NaverObservation(query, attemptContext, apiFailureRecorder);
                     latestObservation.set(observation);
                     // Once started this transport may serve several detached cache waiters.
                     // Their deadlines remain on awaitCacheFuture; one loader cannot expire B's socket.
-                    return wire.timeout(Duration.ofMillis(Math.max(1L, apiTimeoutMs)))
+                    return observation.observeSubscription(wire).timeout(Duration.ofMillis(Math.max(1L, apiTimeoutMs)))
                             .map(entity -> new ObservedNaverResponse(entity, observation))
                             .doOnCancel(() -> observation.put("clientCancellationDelivered", true))
                             .doOnError(error -> {
@@ -2916,7 +2952,7 @@ public class NaverSearchService implements WebSearchProvider {
                 })
                 .doFinally(signalType -> {
                     NaverObservation observation = latestObservation.get();
-                    if (observation != null && !observation.published.get()) {
+                    if (observation != null && observation.subscribed && !observation.published.get()) {
                         observation.put("failureClass", signalType == reactor.core.publisher.SignalType.CANCEL
                                 ? "CLIENT_CANCELLED" : "TIMEOUT_OR_BUDGET");
                         observation.finish();
@@ -3296,7 +3332,7 @@ public class NaverSearchService implements WebSearchProvider {
 
     // ─── 신규: 정책 파라미터 버전 ───
     private List<String> parseNaverResponse(String query, String json, SearchPolicy policy) {
-        return parseNaverResponse(query, json, policy, new NaverObservation(query, TraceStore.context(), false, apiFailureRecorder));
+        return parseNaverResponse(query, json, policy, new NaverObservation(query, TraceStore.context(), apiFailureRecorder));
     }
 
     private List<String> parseNaverResponse(String query, String json, SearchPolicy policy,
@@ -3486,16 +3522,17 @@ public class NaverSearchService implements WebSearchProvider {
             }
             try {
                 observation = new NaverObservation(query,
-                        TraceStore.searchContext(TraceStore.context(), "providerAttemptId"), true, apiFailureRecorder);
+                        TraceStore.searchContext(TraceStore.context(), "providerAttemptId"), apiFailureRecorder);
                 String randomAgent = USER_AGENTS[new java.util.Random().nextInt(USER_AGENTS.length)];
-                ResponseEntity<String> entity = web.get()
+                Mono<ResponseEntity<String>> wire = web.get()
                         .uri(uri)
                         .attribute(com.example.lms.debug.ApiFailureWebClientConfiguration.SEARCH_TERMINAL_OWNER,
                                 apiFailureRecorder != null)
                         .headers(h -> applySearchHeaders(h, key))
                         .header("User-Agent", randomAgent)
                         .retrieve()
-                        .toEntity(String.class)
+                        .toEntity(String.class);
+                ResponseEntity<String> entity = observation.observeSubscription(wire)
                         .block(Duration.ofMillis(Math.max(1000L, apiTimeoutMs)));
                 if (entity != null) {
                     observation.put("httpStatus", entity.getStatusCode().value());

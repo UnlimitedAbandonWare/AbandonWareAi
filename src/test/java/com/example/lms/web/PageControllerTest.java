@@ -14,6 +14,8 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletContext;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.ui.ExtendedModelMap;
 import org.springframework.ui.Model;
@@ -167,6 +169,31 @@ class PageControllerTest {
         assertEquals("redirect:/chat", controller.home());
         assertEquals("index", controller.dashboard(new ExtendedModelMap(), null));
         assertEquals("dashboard", controller.showAdminDashboard());
+    }
+
+    @Test
+    void indexRendersLearningDiagnosticsOnlyForAdministrators() throws Exception {
+        var controller = new PageController(mock(ModelEntityRepository.class), mock(CurrentModelRepository.class),
+                mock(ModelSettingsService.class));
+        var resolver = new ChatUiViewConfig().chatUiResourceViewResolver();
+        for (String role : List.of("", "ROLE_USER", "ROLE_ADMIN")) {
+            var auth = role.isEmpty() ? null : UsernamePasswordAuthenticationToken.authenticated(
+                    "fixture-user", null, List.of(new SimpleGrantedAuthority(role)));
+            var model = new ExtendedModelMap();
+            View view = resolver.resolveViewName(controller.dashboard(model, auth), Locale.ROOT);
+            assertNotNull(view);
+            var response = new MockHttpServletResponse();
+            view.render(model.asMap(), new MockHttpServletRequest("GET", "/index"), response);
+            String body = response.getContentAsString();
+            var document = Jsoup.parse(body);
+            boolean allowed = "ROLE_ADMIN".equals(role);
+
+            assertEquals(allowed, body.contains("/api/diagnostics/rag/learning-ops/overview"), role);
+            assertEquals(allowed, document.selectFirst("#refreshBtn") != null, role);
+            assertEquals(allowed, document.selectFirst("#sampleRows") != null, role);
+            assertEquals(allowed, document.selectFirst("a[href^='/admin/']") != null, role);
+            assertNotNull(document.selectFirst("a[href='/chat']"));
+        }
     }
 
     @Test

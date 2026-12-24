@@ -247,7 +247,7 @@ test('automatic web search leaves the RAG default available', () => {
   assert.match(template, /id="useRagToggle"[^>]*\bchecked\b/);
 });
 
-test('observed search failure opens only the live trace and preserves manual disclosure', () => {
+test('observed search failure opens only the live trace and preserves manual disclosure', async t => {
   const source = fs.readFileSync('main/resources/static/js/chat-progress-view.js', 'utf8');
   const context = vm.createContext({ document: { createElement: element } });
   const budgetNotices = source.match(/^  const SERVER_BUDGET_NOTICES = Object\.freeze\(\{[\s\S]*?^  \}\);/m);
@@ -264,10 +264,10 @@ test('observed search failure opens only the live trace and preserves manual dis
     },
     panel: { open: false, classList: { toggle() {} } }
   });
-  const display = (view, outcome, facts = {}) => context.updateSummaryBadges(view, {
-    executionTrace: { facts, searches: [{ provider: 'brave', outcome }] }
+  const display = (view, outcome, facts = {}, receipt = {}) => context.updateSummaryBadges(view, {
+    executionTrace: { facts, searches: [{ provider: 'brave', outcome, ...receipt }] }
   });
-  for (const outcome of ['ZERO', 'NOT_RUN', 'DISABLED', 'HTTP_200', 'HTTP_503_extra']) {
+  for (const outcome of ['ZERO', 'NOT_RUN', 'DISABLED', 'HTTP_200', 'HTTP_429', 'HTTP_503_extra', 'HTTP_ERROR_extra', 'EXCEPTION_extra']) {
     const view = newView(false);
     display(view, outcome);
     assert.equal(view.panel.open, false);
@@ -281,6 +281,20 @@ test('observed search failure opens only the live trace and preserves manual dis
   live.panel.open = false;
   display(live, 'HTTP_503');
   assert.equal(live.panel.open, false);
+  for (const outcome of ['HTTP_ERROR', 'EXCEPTION']) {
+    await t.test(outcome + ' shows the provider failure badge only in provider and unknown scopes', () => {
+      const wireReceipt = { clientAttemptObserved: true, providerReceiptObserved: outcome === 'HTTP_ERROR' };
+      for (const receipt of [{}, wireReceipt]) {
+        const view = newView(false);
+        display(view, outcome, {}, receipt);
+        assert.deepEqual(view.badges.children.map(badge => badge.textContent),
+          ['검색 호출 실패']);
+      }
+      const method = newView(false);
+      display(method, outcome, {}, { receiptKind: 'provider_search_method' });
+      assert.equal(method.badges.children.length, 0);
+    });
+  }
   const restored = newView(true);
   display(restored, 'TIMEOUT', { 'finalAnswer.presentationHeld': true });
   assert.equal(restored.panel.open, false);

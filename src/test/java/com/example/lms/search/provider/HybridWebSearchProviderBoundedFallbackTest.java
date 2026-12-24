@@ -1668,6 +1668,69 @@ class HybridWebSearchProviderBoundedFallbackTest {
     }
 
     @Test
+    void boundedBraveFirstOverlapsStalledPrimaryWithOneAlternateAttempt() {
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var alternateStarted = new java.util.concurrent.CountDownLatch(1);
+        var alternateOverlapped = new java.util.concurrent.atomic.AtomicBoolean();
+        org.mockito.Mockito.doAnswer(call -> {
+            alternateOverlapped.set(alternateStarted.await(1_400, java.util.concurrent.TimeUnit.MILLISECONDS));
+            return new com.example.lms.service.web.BraveSearchResult(List.of(),
+                    com.example.lms.service.web.BraveSearchResult.Status.EXCEPTION,
+                    null, 0L, "timeout", 0);
+        }).when(brave).searchWithMeta(anyString(), eq(3));
+        var failure = new NaverSearchService.SearchTrace();
+        ReflectionTestUtils.setField(failure, "outcomeClass", "TIMEOUT_OR_BUDGET");
+        org.mockito.Mockito.doAnswer(call -> {
+            alternateStarted.countDown();
+            return new NaverSearchService.SearchResult(List.of(), failure);
+        }).when(naver).searchWithTraceSync(anyString(), eq(3), any(Duration.class));
+
+        var result = boundedProvider(naver, brave, null).searchWithTrace("synthetic stalled lookup", 3);
+
+        assertTrue(alternateOverlapped.get());
+        assertEquals(List.of(), result.snippets());
+        assertEquals("TIMEOUT_OR_BUDGET", result.trace().outcomeClass);
+        assertEquals(3, result.trace().steps.size());
+        assertProviderStep(result.trace().steps.get(1), "BRAVE", "TIMEOUT_OR_BUDGET", 1);
+        assertProviderStep(result.trace().steps.get(2), "NAVER", "TIMEOUT_OR_BUDGET", 1);
+        verify(brave, times(1)).searchWithMeta(anyString(), eq(3));
+        verify(naver, times(1)).searchWithTraceSync(anyString(), eq(3), any(Duration.class));
+    }
+
+    @Test
+    void boundedBraveFirstInterruptedWaitDoesNotStartTheAlternate() throws Exception {
+        var brave = usableBrave();
+        var naver = usableNaver();
+        var primaryStarted = new java.util.concurrent.CountDownLatch(1);
+        var releasePrimary = new java.util.concurrent.CountDownLatch(1);
+        org.mockito.Mockito.doAnswer(call -> {
+            primaryStarted.countDown();
+            releasePrimary.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return com.example.lms.service.web.BraveSearchResult.ok(List.of(), 0);
+        }).when(brave).searchWithMeta(anyString(), eq(3));
+        var provider = boundedProvider(naver, brave, null);
+        var observed = new java.util.concurrent.FutureTask<>(() -> {
+            var result = provider.searchWithTrace("synthetic interrupted lookup", 3);
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(List.of(), result.snippets());
+            assertEquals("CLIENT_CANCELLED", result.trace().outcomeClass);
+            return result;
+        });
+        var caller = new Thread(observed, "bounded-search-test-caller");
+        try {
+            caller.start();
+            assertTrue(primaryStarted.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            caller.interrupt();
+            assertProviderStep(observed.get(2, java.util.concurrent.TimeUnit.SECONDS).trace().steps.get(1),
+                    "BRAVE", "CLIENT_CANCELLED", 1);
+            verify(naver, never()).searchWithTraceSync(anyString(), eq(3), any(Duration.class));
+        } finally {
+            releasePrimary.countDown();
+        }
+    }
+
+    @Test
     void returnedBothFailureTraceIsRedactedAndDoesNotExpand() {
         var naver = usableNaver();
         var brave = usableBrave();

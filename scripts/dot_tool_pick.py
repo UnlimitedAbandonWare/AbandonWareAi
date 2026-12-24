@@ -27,6 +27,11 @@ import re
 import stat
 import sys
 
+if __package__:
+    from .dot_scoped_route import action_text, requested_actions, scoped_route
+else:
+    from dot_scoped_route import action_text, requested_actions, scoped_route
+
 
 def _force_utf8_stdio() -> None:
     """Windows cp949 콘솔/임베디드 캡처에서도 출력이 깨지지 않게 한다.
@@ -377,6 +382,10 @@ TRIGGERS = [
         "id": "git-experience-recall",
         "keywords": ["git_experience_recall", "experience recall", "prior commit lookup", "pitfall check",
                      r"re:\bcommit\s+(?:history|log)\b|커밋(?:의)?\s*(?:이력|로그|교훈|경험|실패\s*원인)|(?:지난|과거|이전)\s*변경\s*이력",
+                     r"re:커밋한\s*(?:내용|변경)|(?:그때|지난번에|저번에|전에)\s*(?:왜[^\n]{0,50}(?:뺐|고쳤|바꿨|수정)|패치했던|어디까지\s*(?:검증)?했)",
+                     r"re:지금도[^\n]{0,50}(?:수정|패치)[^\n]{0,24}살아\s*있|(?:수정|패치)\s*지금도\s*살아\s*있",
+                     r"re:(?:지난|이전|과거)\s*(?:변경|수정|패치)(?:에서|의|\s+)[^\n?.!]{0,24}"
+                     r"(?:(?:검사|검증|테스트)[^\n?.!]{0,16}(?:남았|남아)|남은\s*(?:검사|검증|테스트))",
                      r"re:\b(?:inspect|show|read)\s+(?:git\s+)?commit\s+metadata\b"],
         "intent": "git-experience-recall",
         "skill": "demo1-git-readonly-safe",
@@ -1399,6 +1408,7 @@ def _resolve_ask_cmd(template: str, ask: str) -> str:
     safe = " ".join(str(ask or "").split()).replace('"', "'").strip()
     if not safe:
         return template
+    safe = re.sub(r"[$\x60%&|<>;^!]", " ", safe)
     return template.replace("<ask>", safe[:160])
 
 
@@ -3087,6 +3097,10 @@ RECIPES = {
 # 캐시에 조회하던 비용을 모듈 로드 1회 컴파일로 고정한다.
 _WS_RE = re.compile(r"\s+")
 _GIT_WRITE_ROUTES = {"conditional-commit", "conditional-auto-commit", "git-experience-trailers"}
+_GIT_MESSAGE_DRAFT = re.compile(
+    r"(?:깃\s*)?커밋\s*(?:메시지|문구)\s*(?:문안)?(?:만|을|를)?\s*(?:써|작성|초안|제안)"
+    r"|\b(?:draft|write|suggest)\s+(?:a\s+)?(?:git\s+)?commit\s+message\b"
+)
 _GIT_COMMIT_DENIED = re.compile(
     r"\b(?:do not|don't|must not|never|no)\s+(?:(?:run|perform|make)\s+(?:a\s+)?)?"
     r"(?:git\s+)?(?:auto[- ]?)?commit\b"
@@ -3215,7 +3229,10 @@ def _prepare_keywords(keywords):
             except re.error:
                 continue
         else:
-            prepared.append((False, kw.lower()))
+            if kw.isascii() and kw.isalpha() and len(kw) <= 4:
+                prepared.append((True, re.compile(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", re.I)))
+            else:
+                prepared.append((False, kw.lower()))
     return tuple(prepared)
 
 
@@ -3596,13 +3613,81 @@ def _analysis_candidates(root, ask, text, scored):
     return scored, None
 
 
+def _skydive_pick(root: Path, ask: str) -> Optional[dict]:
+    # Drafts and quoted data can mention any static trigger. Never run their body.
+    tagged = bool(re.search(r"\[SD[가-힣]+\]", ask))
+    if not tagged and not re.search(r"""[:：]|^\s*[>"'“‘\x60]""", ask):
+        return None
+    decision = {}
+    try:
+        try:
+            import demo1_vibe_skill_router as router
+        except ImportError:
+            from scripts import demo1_vibe_skill_router as router
+        if not tagged and not router.is_reference_only(ask):
+            return None
+        index = router.load_index(root, router.DEFAULT_INDEX) if tagged else {}
+        decision = router.skydive_recommendation(index, ask, root) or {}
+    except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        decision = {"reason": "skydive-index-unavailable"}
+    name = decision.get("primary")
+    skill = _skill_info(root, name) if name else None
+    ready = bool(skill and skill["frontmatterOk"])
+    return {
+        "schemaVersion": SCHEMA, "ask": "", "intent": decision.get("intent"),
+        "skill": skill if ready else None, "verifiedExisting": ready,
+        "primaryCommand": "", "fallbacks": [], "missingPaths": [],
+        "readOnly": decision.get("readOnly", True), "executionStatus": "NOT_RUN",
+        "preflight": {"status": "no-tool-needed" if ready else "held",
+                      "nextCommand": None, "nextAction": "read-skill" if ready else "no-action",
+                      "reason": decision.get("reason") or "skydive-entry"},
+    }
+
+
 def pick(root: Path, ask: str, for_agent: Optional[str] = None,
          uaw_cached_only: bool = True) -> dict:
     # [WHY 2026-11-10] fail-soft: 비문자열 ask는 빈 ask로 강등해 no-match
     # 폴백 경로를 그대로 탄다 (이전에는 .lower()/ask[:200]에서 크래시).
     if not isinstance(ask, str):
         ask = ""
-    text = _norm(ask)
+    entry = _skydive_pick(root, ask)
+    if entry is not None:
+        return entry
+    text = _norm(action_text(ask))
+    commit_denied = bool(_GIT_COMMIT_DENIED.search(text))
+    explicit_commit = bool(_GIT_COMMIT_REQUESTED.search(text))
+    scoped = scoped_route(root, ask, text, explicit_commit=explicit_commit, denied_commit=commit_denied)
+    if scoped:
+        command = scoped.get("command", "")
+        checks = scoped.get("checks", [])
+        scripts = [item.split()[2] for item in [command, *(check["command"] for check in checks)] if item]
+        missing = [path for path in scripts if not (root / path).is_file()]
+        if missing:
+            preflight = {"status": "unavailable", "reason": "primary-missing", "nextCommand": None,
+                         "nextAction": "inspect-missing-primary", "missingPaths": missing}
+        elif not command or scoped.get("status") == "held":
+            preflight = {"status": scoped["status"], "reason": scoped["reason"], "nextCommand": None,
+                         "nextAction": scoped["action"]}
+        else:
+            preflight = {}
+        return {
+            "schemaVersion": SCHEMA, "ask": ask[:200], "intent": scoped["intent"],
+            "triggerId": scoped["intent"], "primaryCommand": command, "fallbacks": [],
+            "routeMode": scoped.get("routeMode", "web-mcp" if scoped["intent"] == "github-commit-read" else "local-cli"),
+            "holds": scoped.get("holds", []), "target": scoped.get("target"),
+            "checks": checks, "heldIds": scoped.get("heldIds", 0), "syntaxHint": scoped.get("reason") or command,
+            "missingPaths": missing, "skill": None, "verifiedExisting": bool(command) and not missing,
+            "executionStatus": "NOT_RUN", **({"preflight": preflight} if preflight else {}),
+        }
+    text = requested_actions(text)
+    if _GIT_MESSAGE_DRAFT.search(text) and not explicit_commit:
+        return {
+            "schemaVersion": SCHEMA, "ask": ask[:200], "intent": "commit-message-draft",
+            "primaryCommand": "", "fallbacks": [], "missingPaths": [],
+            "skill": None, "verifiedExisting": False, "executionStatus": "NOT_RUN",
+            "preflight": {"status": "no-tool-needed", "nextAction": "draft-message",
+                          "reason": "user asked for message text"},
+        }
     scored = []
     for order, entry in enumerate(TRIGGERS):
         if entry.get("retired"):
@@ -3615,7 +3700,6 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
             score = 0
         if score:
             scored.append((-score, order, entry))
-    commit_denied = bool(_GIT_COMMIT_DENIED.search(text))
     scored = _git_candidates(scored, text, commit_denied)
     scored, audit_route = _analysis_candidates(root, ask, text, scored)
     scored.sort(key=lambda item: (item[0], item[1]))
@@ -3625,7 +3709,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
         atf_error = None
         try:
             import agent_tool_find as atf
-            found = None if commit_denied else atf.find(root, ask, agent=for_agent)
+            found = None if commit_denied else atf.find(root, text, agent=for_agent)
             if found and found.get("toolId") and found.get("verifiedExisting"):
                 tool_id = found["toolId"]
                 cmd = _resolve_ask_cmd(found["command"], ask)
@@ -3703,22 +3787,8 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
     # Exact Spring-cycle actions outrank generic build/port routes and preserve their safety flags.
     spring_entry = min((item for item in scored if item[2].get("springAction")),
                        key=lambda item: item[1], default=None)
-    handoff = next((item[2] for item in scored if item[2]["id"] == "handoff-report"), None)
-    scoped_entry = None
-    if handoff is not None:
-        run_id = re.search(r"(?:--run-id|\brun[-_ ]?id|실행\s*id)[\s:=]+['\"]?([a-z0-9][a-z0-9_.-]{0,119})\b",
-                           ask, re.I)
-        report = re.search(r"(?<![\w./])(data/agent-handoff/(?:codex-autonomy/)?devin-[a-z0-9_.-]+/report\.md)\b",
-                           ask.replace("\\", "/"), re.I)
-        if run_id:
-            managed = next(item for item in TRIGGERS if item["id"] == "devin-result")
-            scoped_entry = {**managed, "primary": managed["primary"].replace("<sub-run-id>", run_id.group(1))}
-        elif report:
-            scoped_entry = {**handoff, "primary": f'python -B scripts/devin_report_gate.py --report "{report.group(1)}"',
-                            "fallbacks": [], "check": ["scripts/devin_report_gate.py"],
-                            "syntax": "devin_report_gate.py --report <repo-relative-report.md> (report format check)"}
     scored, uaw_dyn = _uaw_reweight(root, scored, cached_only=uaw_cached_only)
-    entry = scoped_entry or (spring_entry or scored[0])[2]
+    entry = (spring_entry or scored[0])[2]
     skill_name = entry.get("skill")
     skill_info = None
     skill_ok = True
@@ -3752,7 +3822,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
 
     primary_cmd = entry["primary"]
     # Keep exact Devin commands and the trailer route's message-file dry run.
-    if for_agent and not spring_entry and not scoped_entry and entry_id not in {"devin-dispatch", "devin-result", "git-experience-trailers"}:
+    if for_agent and not spring_entry and entry_id not in {"devin-dispatch", "devin-result", "git-experience-trailers"}:
         try:
             import agent_tool_find as atf
             for t in atf.TOOLS:
@@ -3930,6 +4000,9 @@ def main(argv=None) -> int:
         print("intent=%s | skill=%s | %s | hint: %s%s" % (
             out.get("intent"), sk, guidance,
             hint, detail))
+        if command:
+            for check in out.get("checks", []):
+                print("check=%s | run: %s" % (check["intent"], check["command"]))
     else:
         print(json.dumps(out, ensure_ascii=True, indent=1))
     return 0

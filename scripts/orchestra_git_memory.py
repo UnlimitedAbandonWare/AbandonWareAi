@@ -21,7 +21,9 @@ HEX = {12: re.compile(r"[0-9a-f]{12}"), 40: re.compile(r"[0-9a-f]{40}"),
 TEXT_LISTS = ("requirements", "decisions", "changes", "checks", "openItems", "owners")
 REQUIRED = {"phase", "sender", "recipient", "baseCommit", "sourceCommit", "files", "next"}
 PRIVATE = re.compile(r"(?i)(?:\b[a-z]:[\\/]|\\\\|\b(?:session|thread|run)[_-]?id\s*[:=]|"
-                     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?://[^\s/@]+:[^\s/@]+@)")
+                     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?://[^\s/@]+:[^\s/@]+@|"
+                     r"https?://(?:www\.)?(?:chatgpt\.com|chat\.openai\.com)/(?:share|c)/|"
+                     r"(?<![\w:/])/(?:home|Users|private|tmp|var/tmp)/)")
 
 
 @dataclass(frozen=True)
@@ -98,7 +100,9 @@ def assert_commit(root, sha, reason):
 
 
 def ancestor(root, older, newer):
-    return git(root, "merge-base", "--is-ancestor", older, newer).returncode == 0
+    code = git(root, "merge-base", "--is-ancestor", older, newer).returncode
+    require(code in (0, 1), "source-ancestry-unavailable")
+    return code == 0
 
 
 def source_blobs(root, commit, paths):
@@ -279,6 +283,7 @@ def check_parent(root, scope, document, parent_id, publication=None, snapshot=No
         require(previous["phase"] in ("handoff", "legacy-source_verified")
                 and previous["sender"] == document["recipient"]
                 and previous["recipient"] == document["sender"]
+                and previous["baseCommit"] == document["baseCommit"]
                 and previous["sourceCommit"] == document["sourceCommit"]
                 and previous["files"] == document["files"], "receipt-parent-mismatch")
         return "receipt-matches-publication"

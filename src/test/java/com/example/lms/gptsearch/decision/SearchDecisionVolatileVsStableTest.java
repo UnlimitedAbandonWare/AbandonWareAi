@@ -44,6 +44,38 @@ class SearchDecisionVolatileVsStableTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+            "물은 왜 100도에서 끓나요?", "물은 왜 끓나요?", "왜 물은 100°C에서 끓어요?",
+            "물은 왜 0도에서 어나요?", "얼음은 왜 0도에서 녹나요?"
+    })
+    void publicAutoExplainsStablePhaseChangesWithoutDependingOnSearchHits(String query) {
+        var decision = decisions.decideForPublicChatSurface(query, com.example.lms.gptsearch.dto.SearchMode.AUTO, 5);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, decision.route(), query);
+        assertFalse(decision.shouldSearch(), query);
+        assertEquals("stable_general_knowledge", decision.reason(), query);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "물은 왜 100도에서 끓나요? 공식 출처로 검증해 줘",
+            "오늘 한라산 정상에서 물은 몇 도에서 끓나요?", "첨부 자료만 보고 물은 왜 끓는지 알려줘",
+            "100도 물에 화상을 입었는데 약을 발라도 되나요?", "계약 위약금 100만원을 내야 하나요?",
+            "지금 100만원으로 어떤 주식에 투자할까요?", "AbandonWareAI의 현재 버전은 100인가요?"
+    })
+    void numbersDoNotMakeScopedCurrentOrHighRiskQuestionsStable(String query) {
+        var decision = decisions.decideForPublicChatSurface(query, com.example.lms.gptsearch.dto.SearchMode.AUTO, 5);
+        assertNotEquals("stable_general_knowledge", decision.reason(), query);
+    }
+
+    @org.junit.jupiter.api.Test
+    void forcedResearchOfBoilingStillUsesRetrieval() {
+        var decision = decisions.decideForPublicChatSurface("물은 왜 100도에서 끓나요?",
+                com.example.lms.gptsearch.dto.SearchMode.FORCE_DEEP, 5);
+        assertTrue(decision.shouldSearch());
+        assertNotEquals(DynamicRagRoute.DIRECT_ANSWER, decision.route());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
             "What time does the central library open today?",
             "서울 중앙도서관 영업 시간이 어떻게 돼?",
             "중앙도서관 휴무일이 언제야?",

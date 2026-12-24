@@ -231,13 +231,39 @@
     const naverBrave = controls.alwaysSearchNaverBrave;
     // Display intent belongs to the verified owner, never a conversation or generation payload.
     const trace = doc.getElementById('chatTraceToggle');
-    function applyTrace(value) {
+    let traceOwner = null, traceRevision = -1, traceChoice = null, traceSaving = false;
+    function applyTrace(state, value = false, traceOwnerReset = false, reason = '') {
       if (!trace) return;
+      const changed = trace.dataset.tracePreference !== state || trace.checked !== value || traceOwnerReset;
+      trace.dataset.tracePreference = state;
+      trace.disabled = state !== 'verified' || traceSaving;
+      trace.title = reason;
       applying = true;
       try {
-        trace.checked = value !== false;
-        trace.dispatchEvent(new win.Event('change', {bubbles:true}));
+        trace.checked = value;
+        if (changed) trace.dispatchEvent(new win.CustomEvent('change', {bubbles:true, detail:{traceOwnerReset}}));
       } finally { applying = false; }
+    }
+    function verifyTraceOwner(value) {
+      if (!trace) return;
+      if (!value.ownerScopeId) {
+        applyTrace('unavailable', false, false, '답변 추적 표시 권한을 확인하지 못했습니다.');
+        return;
+      }
+      const traceOwnerReset = Boolean(traceOwner && traceOwner !== value.ownerScopeId);
+      if (traceOwnerReset) {
+        traceChoice = null;
+        traceRevision = -1;
+      }
+      traceOwner = value.ownerScopeId;
+      if (value.revision < traceRevision) {
+        if (trace.dataset.tracePreference !== 'verified')
+          applyTrace('unavailable', false, false, '최신 답변 추적 표시 설정을 확인하지 못했습니다.');
+        return;
+      }
+      traceRevision = value.revision;
+      applyTrace('verified', traceChoice?.owner === traceOwner ? traceChoice.value : value.overrides.chatTraceEnabled !== false,
+        traceOwnerReset);
     }
     const sessionIdentity = () => {
       try { return win.sessionStorage.getItem('chat.currentSessionId') || null; } catch { return null; }
@@ -456,10 +482,11 @@
       })();
       return intentFlushPromise;
     }
-    async function begin() {
+    async function begin(keepVerifiedTrace = false) {
       const ticket = ++generation; pending = {}; edited.clear(); intentQueue.clear();
       baseline = null;
-      if (trace) { trace.disabled = true; applyTrace(false); }
+      if (!keepVerifiedTrace || trace?.dataset.tracePreference !== 'verified')
+        applyTrace('checking', false, false, '답변 추적 표시 권한 확인 중');
       const session = sessionIdentity();
       let draft = null, rawDraft = null;
       const priorScope = ownerScope?.dataset.rescueOwnerScopeId;
@@ -472,8 +499,9 @@
       if (fresh) { gate('loading'); message('server-loading','서버 개인 설정 확인 중'); }
       else { gate('ready'); pinnedOrMessage('session-preserved','현재 대화 설정 유지'); }
       try {
-        const value = await readPreferences(win);
+        const value = await requestPreferences(win);
         if (ticket !== generation || sessionIdentity() !== session) return;
+        cacheSnapshot(win, value);
         baseline = value;
         if (value.ownerScopeId) controls.model.dataset.awxControlSettingsOwnerScopeId = value.ownerScopeId;
         else delete controls.model.dataset.awxControlSettingsOwnerScopeId;
@@ -503,8 +531,7 @@
           const detail = draftExecution ? draft : { ...draft, executionMode: undefined };
           doc.dispatchEvent(new win.CustomEvent('awx:control-settings-owner-verified', { detail }));
         }
-        applyTrace(value.overrides.chatTraceEnabled);
-        if (trace) trace.disabled = !value.ownerScopeId;
+        verifyTraceOwner(value);
         // A new chat resets the toggle to defaultChecked (chat.js), so the
         // verified value is synced before any scope fallback reads it below.
         syncDefaultChecked(value);
@@ -550,7 +577,7 @@
         delete controls.model.dataset.awxControlSettingsOwnerScopeId;
         if (rescue && !edited.has('googleSearchRescueEnabled')) delete rescue.dataset.rescueExplicit;
         baseline = null;
-        if (trace) trace.disabled = true;
+        applyTrace('unavailable', false, false, '개인 설정을 확인하지 못했습니다.');
         gate(freshSession() ? 'error' : 'ready');
         if (save) save.disabled = true;
         doc.dispatchEvent(new win.CustomEvent('awx:rescue-owner-verified', { detail:{ignoreControlDraft:true} }));
@@ -574,23 +601,29 @@
       }
     }); }
     if (trace) trace.addEventListener('change', async () => {
-      if (applying || trace.disabled || !baseline?.ownerScopeId) return;
-      const ticket = generation, ownerScopeId = baseline.ownerScopeId, value = trace.checked;
+      if (applying || trace.disabled || trace.dataset.tracePreference !== 'verified' || !traceOwner) return;
+      const choice = { owner: traceOwner, value: trace.checked };
+      traceChoice = choice;
+      traceSaving = true;
       trace.disabled = true;
       try {
-        const current = await readPreferences(win);
-        if (ticket !== generation) return;
-        if (current.ownerScopeId !== ownerScopeId) { void begin(); return; }
-        const saved = await savePreferences(win,current,{chatTraceEnabled:value});
-        if (ticket !== generation) return;
-        if (saved.ownerScopeId !== ownerScopeId) { void begin(); return; }
+        const current = await requestPreferences(win);
+        if (traceChoice !== choice || trace.dataset.tracePreference !== 'verified') return;
+        if (current.ownerScopeId !== choice.owner) { verifyTraceOwner(current); return; }
+        const saved = await savePreferences(win,current,{chatTraceEnabled:choice.value});
+        if (traceChoice !== choice || trace.dataset.tracePreference !== 'verified') return;
+        traceChoice = null;
         baseline = saved;
-        applyTrace(saved.overrides.chatTraceEnabled);
+        verifyTraceOwner(saved);
         message('trace-saved','답변별 트레이스 표시 설정 저장됨');
       } catch {
-        if (ticket === generation) message('trace-save-failed','트레이스 표시 설정 저장 실패 · 서버 설정을 다시 확인해 주세요.');
+        if (traceChoice === choice) {
+          applyTrace('unavailable', false, false, '답변 추적 표시 설정을 확인하지 못했습니다.');
+          message('trace-save-failed','트레이스 표시 설정 저장 실패 · 서버 설정을 다시 확인해 주세요.');
+        }
       } finally {
-        if (ticket === generation) trace.disabled = !baseline?.ownerScopeId;
+        traceSaving = false;
+        trace.disabled = trace.dataset.tracePreference !== 'verified';
       }
     });
     doc.addEventListener('chat:model-catalog', event => {
@@ -662,9 +695,9 @@
     doc.addEventListener('brain-state:session', event => {
       if (event.detail?.sessionId) {
         generation++; pending = {}; intentQueue.clear(); gate('ready'); pinnedOrMessage('session-preserved','현재 대화 설정 유지');
-        if (trace || !ownerScope?.dataset.rescueOwnerScopeId) void begin();
+        if (trace || !ownerScope?.dataset.rescueOwnerScopeId) void begin(true);
       }
-      else void begin();
+      else void begin(true);
     });
     doc.addEventListener('awx:settings-retry', () => { void begin(); });
     doc.addEventListener('click', event => {
@@ -680,7 +713,10 @@
         void begin();
       }
     });
-    win.addEventListener('pagehide', () => { generation++; });
+    win.addEventListener('pagehide', () => {
+      generation++;
+      applyTrace('checking', false, false, '답변 추적 표시 권한 확인 중');
+    });
     // A bfcache restore skips page load: re-verify the server snapshot so the
     // composer, baseline and defaultChecked values reflect the current owner.
     win.addEventListener('pageshow', event => { if (event?.persisted) void begin(); });

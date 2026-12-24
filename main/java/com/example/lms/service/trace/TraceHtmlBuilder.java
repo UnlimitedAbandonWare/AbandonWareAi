@@ -10,9 +10,11 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /**
  * Search Trace UI panel HTML builder.
@@ -30,6 +32,10 @@ import java.util.Objects;
 @Component
 public class TraceHtmlBuilder {
     private static final System.Logger LOG = System.getLogger(TraceHtmlBuilder.class.getName());
+    private static final List<String> OBSERVED_SEARCH_BREAKER_PROVIDERS = List.of("Brave", "Naver");
+    private static final Pattern OPEN_SEARCH_BREAKER = Pattern.compile("open\\(remMs=[0-9]{1,19}\\)");
+
+    private record SearchBreakerObservation(long atNs, boolean openOrHalfOpen) { }
 
     private final TraceAblationAttributionService traceAblationAttributionService;
 
@@ -117,6 +123,7 @@ public class TraceHtmlBuilder {
         sb.append("<div class='trace-body'>");
 
         sb.append(renderRawSearchPanel(rawTrace, rawSnippets, safeExtraMeta, webTraceUnavailable));
+        sb.append(renderObservedSearchBreakers(snapshotMeta.get("web.provider.events")));
         sb.append(renderTopKPanel("B) Final Context (LLM Input)",
                 webEnabled ? webTopK : null,
                 vectorEnabled ? vectorTopK : null));
@@ -209,6 +216,7 @@ public class TraceHtmlBuilder {
 
         // Reuse the existing orchestration panel to show grouped breadcrumbs.
         // Snapshots preserve diagnostics, not the live context-list OFF signal.
+        sb.append(renderObservedSearchBreakers(trace == null ? null : trace.get("web.provider.events")));
         sb.append(renderOrchestrationPanel(extraMeta, null, null, risk, false, null));
 
         // Raw dump for completeness.
@@ -232,6 +240,39 @@ public class TraceHtmlBuilder {
         sb.append("</details>");
         sb.append("</body></html>");
         return sb.toString();
+    }
+
+    private static String renderObservedSearchBreakers(Object rawEvents) {
+        if (!(rawEvents instanceof List<?> events)) return "";
+        Map<String, SearchBreakerObservation> latest = new LinkedHashMap<>();
+        for (Object event : events) {
+            if (!(event instanceof Map<?, ?> row)
+                    || !(row.get("engine") instanceof String provider)
+                    || !OBSERVED_SEARCH_BREAKER_PROVIDERS.contains(provider)
+                    || !(row.get("tNs") instanceof Number time)
+                    || !(row.get("breaker") instanceof String state)) {
+                continue;
+            }
+            Object phase = row.get("phase");
+            if (!"start".equals(phase) && !"end".equals(phase)) continue;
+            boolean openOrHalfOpen = OPEN_SEARCH_BREAKER.matcher(state).matches();
+            if (!openOrHalfOpen && !"closed".equals(state)) continue;
+            long atNs = time.longValue();
+            SearchBreakerObservation previous = latest.get(provider);
+            if (previous == null || atNs >= previous.atNs()) {
+                latest.put(provider, new SearchBreakerObservation(atNs, openOrHalfOpen));
+            }
+        }
+        if (latest.isEmpty()) return "";
+        StringBuilder html = new StringBuilder("<div class='trace-kv'><strong>NIGHTMARE breaker</strong>");
+        for (String provider : OBSERVED_SEARCH_BREAKER_PROVIDERS) {
+            SearchBreakerObservation observation = latest.get(provider);
+            if (observation != null) {
+                html.append("<div>").append(provider).append(observation.openOrHalfOpen()
+                        ? " ON (OPEN/HALF_OPEN)" : " OFF (CLOSED)").append("</div>");
+            }
+        }
+        return html.append("</div>").toString();
     }
 
     private String renderRawSearchPanel(NaverSearchService.SearchTrace rawTrace, List<String> rawSnippets,
@@ -261,7 +302,7 @@ public class TraceHtmlBuilder {
             sb.append("</summary>");
 
             sb.append("<div class='trace-kv'>");
-            sb.append("<div><code>query</code>: <span class='trace-mono'>").append(escape(safeDiagnostic("query", rawTrace.query)))
+            sb.append("<div><code>query</code>: <span class='trace-mono'>").append(escape(renderQueryIdentity(rawTrace)))
                     .append("</span></div>");
             sb.append("<div><code>domainFilterEnabled</code>: <b>").append(rawTrace.domainFilterEnabled).append("</b>");
             if (!rawTrace.domainFilterEnabled && rawTrace.reasonDomainFilterDisabled != null
@@ -308,18 +349,11 @@ public class TraceHtmlBuilder {
                         extraMeta.get("dbg.search.trace.steps.boost.detailProviderContains"), "");
                 boolean boostDetail = boostActive && matchesAnyCsvSubstring(rawTrace.provider, detailProviderCsv);
 
-                int maxRowsDefault = toInt(extraMeta.get("dbg.search.trace.steps.maxRows"));
-                int maxRowsBoost = toInt(extraMeta.get("dbg.search.trace.steps.maxRows.boost"));
-                int maxRowsBoostDetail = toInt(extraMeta.get("dbg.search.trace.steps.maxRows.boost.detail"));
-                if (maxRowsDefault <= 0)
-                    maxRowsDefault = 20;
-                if (maxRowsBoost <= 0)
-                    maxRowsBoost = 40;
-                if (maxRowsBoostDetail <= 0)
-                    maxRowsBoostDetail = 80;
+                int maxRowsDefault = positiveIntOrDefault(extraMeta.get("dbg.search.trace.steps.maxRows"), 20);
+                int maxRowsBoost = positiveIntOrDefault(extraMeta.get("dbg.search.trace.steps.maxRows.boost"), 40);
+                int maxRowsBoostDetail = positiveIntOrDefault(extraMeta.get("dbg.search.trace.steps.maxRows.boost.detail"), 80);
 
                 int maxRows = boostActive ? (boostDetail ? maxRowsBoostDetail : maxRowsBoost) : maxRowsDefault;
-                int maxQuery = boostActive ? (boostDetail ? 220 : 160) : 80;
                 boolean showQlen = boostDetail;
                 int cols = showQlen ? 6 : 5;
 
@@ -355,34 +389,25 @@ public class TraceHtmlBuilder {
                     idx2++;
                     if (idx2 > maxRows) {
                         sb.append("<tr><td colspan='").append(cols)
-                                .append("' class='text-muted'>??truncated)??/td></tr>");
+                                .append("' class='text-muted'>일부 단계 생략</td></tr>");
                         break;
                     }
                     if (st == null)
                         continue;
-                    String qfull = safeValueOrDefault(st.query, "");
-                    int qlen = qfull.length();
-
-                    String qtxt = safeDiagnostic("query", qfull);
-                    if (qtxt.length() > maxQuery)
-                        qtxt = qtxt.substring(0, maxQuery) + "...";
-                    String qData = String.valueOf(SafeRedactor.hash12(qfull));
-                    if (qData.length() > 400)
-                        qData = qData.substring(0, 400) + "...";
+                    String queryHash = validatedQueryHash(st.query);
 
                     sb.append("<tr")
                             .append(" data-idx='").append(idx2).append("'")
-                            .append(" data-query='").append(escapeAttr(qData)).append("'")
-                            .append(" data-qlen='").append(qlen).append("'")
+                            .append(" data-query='").append(queryHash).append("'")
                             .append(" data-returned='").append(st.returned).append("'")
                             .append(" data-kept='").append(st.afterFilter).append("'")
                             .append(" data-took='").append(st.tookMs).append("'")
                             .append(">");
 
                     sb.append("<td>").append(idx2).append("</td>");
-                    sb.append("<td class='trace-mono'>").append(escape(qtxt)).append("</td>");
+                    sb.append("<td class='trace-mono'>").append(queryHash.isEmpty() ? "질의 비공개" : queryHash).append("</td>");
                     if (showQlen)
-                        sb.append("<td>").append(qlen).append("</td>");
+                        sb.append("<td>—</td>");
                     sb.append("<td>").append(st.returned).append("</td>");
                     sb.append("<td>").append(st.afterFilter).append("</td>");
                     sb.append("<td>").append(escape(fmtMs(st.tookMs))).append("</td>");
@@ -687,19 +712,11 @@ public class TraceHtmlBuilder {
                     + (vecEnabled ? vecSz : "disabled") + ") - "
                     + riskBadgeHtml(risk) + renderPills(extraMeta);
         }
-        String query = (rawTrace.query() == null) ? "" : rawTrace.query().replace("\n", " ").trim();
-        if (query.isBlank()) {
-            // Fallback: some pipelines store "effective query" in extraMeta
-            query = getString(extraMeta, "web.effectiveQuery").replace("\n", " ").trim();
-        }
-        if (query.isBlank())
-            query = "<unset>";
-
         String provider = (rawTrace.provider() == null) ? "" : rawTrace.provider().replace("\n", " ").trim();
         if (provider.isBlank())
             provider = "<unset>";
         StringBuilder sb = new StringBuilder();
-        sb.append("Search Trace - query: ").append(escape(safeDiagnostic("query", query)))
+        sb.append("Search Trace - query: ").append(escape(renderQueryIdentity(rawTrace)))
                 .append(" - provider: ").append(escape(provider))
                 .append(" - raw ").append(rawCount)
                 .append(" - final context (web ").append(webEnabled ? webSz : "disabled")
@@ -708,6 +725,21 @@ public class TraceHtmlBuilder {
                 .append(" ").append(riskBadgeHtml(risk))
                 .append(renderPills(extraMeta));
         return sb.toString();
+    }
+
+    private static final java.util.regex.Pattern QUERY_HASH = java.util.regex.Pattern.compile("hash:[0-9a-f]{12}");
+
+    private static String validatedQueryHash(String value) {
+        return value != null && QUERY_HASH.matcher(value).matches() ? value : "";
+    }
+
+    private static String renderQueryIdentity(NaverSearchService.SearchTrace trace) {
+        String hash = validatedQueryHash(trace.queryHash);
+        if (!hash.isEmpty()) {
+            return trace.queryLength > 0 ? hash + " (len=" + trace.queryLength + ")" : hash;
+        }
+        String legacyHash = validatedQueryHash(trace.query());
+        return legacyHash.isEmpty() ? "질의 비공개" : legacyHash;
     }
 
     private String renderOrchestrationPanel(Map<String, Object> extraMeta, List<Content> webTopK,
@@ -907,7 +939,7 @@ public class TraceHtmlBuilder {
 
         // Bubble up STRIKE/BYPASS/... to the collapsed summary so it's visible without
         // scrolling.
-        String orchMode = firstNonBlank(getString(extraMeta, "orch.mode"), getString(extraMeta, "orch.modeLabel"));
+        String orchMode = TraceHtmlOrchestrationModeCalloutRenderer.observedMode(extraMeta);
         if (isNonBlank(orchMode) && !"NORMAL".equalsIgnoreCase(orchMode)) {
             parts.add("mode " + orchMode);
         }
@@ -1217,10 +1249,19 @@ public class TraceHtmlBuilder {
             return java.util.Map.of();
         }
         Map<String, Object> out = new java.util.LinkedHashMap<>();
-        int count = 0;
+        for (String key : TraceHtmlOrchestrationModeCalloutRenderer.MODE_KEYS) {
+            Object value = meta.get(key);
+            if (TraceHtmlOrchestrationModeCalloutRenderer.isObservedMode(value)) out.put(key, value);
+        }
+        int count = out.size();
         for (Map.Entry<String, Object> e : meta.entrySet()) {
             if (e == null || e.getKey() == null) continue;
             String key = e.getKey();
+            if (TraceHtmlOrchestrationModeCalloutRenderer.MODE_KEYS.contains(key)) continue;
+            if (count++ >= 800) {
+                out.put("_truncated", true);
+                break;
+            }
             String displayKey = SafeRedactor.isTypedDiagnostic(key, e.getValue())
                     ? key : safeMetaKey(key);
             if (AGENT_WEB_PROMPT_STATE_KEYS.contains(key)) {
@@ -1231,10 +1272,6 @@ public class TraceHtmlBuilder {
                 out.put(displayKey, sanitizePublicEvidence(e.getValue()));
             } else {
                 out.put(displayKey, SafeRedactor.diagnosticValue(key.toLowerCase(java.util.Locale.ROOT).contains("soakkpijson") ? "query" : key, e.getValue(), 800));
-            }
-            if (++count >= 800) {
-                out.put("_truncated", true);
-                break;
             }
         }
         return out;
@@ -1339,6 +1376,11 @@ public class TraceHtmlBuilder {
                     "int", v == null ? 0 : String.valueOf(v).length(), e.getClass().getSimpleName());
             return null;
         }
+    }
+
+    private static int positiveIntOrDefault(Object value, int fallback) {
+        Integer observed = toInt(value);
+        return observed != null && observed > 0 ? observed : fallback;
     }
 
     private static void appendMinCitationsExplainRow(StringBuilder sb, Map<String, Object> meta,

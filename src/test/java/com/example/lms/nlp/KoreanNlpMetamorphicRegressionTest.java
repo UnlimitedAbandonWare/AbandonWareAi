@@ -36,6 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class KoreanNlpMetamorphicRegressionTest {
@@ -51,6 +52,53 @@ class KoreanNlpMetamorphicRegressionTest {
     private final SearchDecisionService search = new SearchDecisionService();
     private final SearchPolicyEngine policy = new SearchPolicyEngine();
     private final EvidenceAnswerComposer composer = new EvidenceAnswerComposer();
+
+    @Test
+    void standaloneCompanyQuestionsPreserveTheNamedSubject() {
+        Map.ofEntries(
+                Map.entry("그런데 누리 베노트가 어떤 회사야?", "누리 베노트"),
+                Map.entry("누리 베노트가 어떤 회사야?", "누리 베노트"),
+                Map.entry("누리베노트가 어떤 회사야?", "누리베노트"),
+                Map.entry("그런데 누리베노트는 어떤 회사인가요?", "누리베노트"),
+                Map.entry("누리베노트가 뭐야?", "누리베노트"),
+                Map.entry("그런데 누리베노트가 뭐야?", "누리베노트"),
+                Map.entry("예시 홀딩스는 어떤 회사야?", "예시 홀딩스"),
+                Map.entry("다온솔루션은 어떤 회사야?", "다온솔루션"),
+                Map.entry("그런데, 7Q Labs는 무슨 회사인가요?", "7Q Labs"),
+                Map.entry("늘 봄이는 어떤 회사입니까?", "늘 봄이"),
+                Map.entry("푸른하는가는 무슨 회사인가요?", "푸른하는가"),
+                Map.entry("주식회사 루노테는 어떤 회사야?", "주식회사 루노테"),
+                Map.entry("노하고솔루션은 어떤 회사야?", "노하고솔루션"),
+                Map.entry("인사내컴퍼니는 어떤 회사야?", "인사내컴퍼니"),
+                Map.entry("블루 은은 어떤 회사야?", "블루 은"),
+                Map.entry("헬리오 느는는 어떤 회사야?", "헬리오 느는"))
+                .forEach((query, name) -> assertEquals(name, QueryTypeHeuristics.currentDefinitionSubject(query), query));
+    }
+
+    @Test
+    void contextualOrCompoundCompanyQuestionsDoNotResolveToAnExternalName() {
+        for (String query : List.of("우리 회사는 어떤 회사야?", "첨부 문서에서 본 회사는 어떤 회사야?",
+                "누리베노트와 예시솔루션 비교해 줘", "그 회사는 어떤 회사야?", "위 예시에서 어떤 회사가 더 좋아?",
+                "누리베노트 채용 공고를 검색해 줘", "비공개 프로젝트 회사는 무슨 회사인가요?",
+                "그런데 해당 업체는 무슨 회사예요?", "기사에서 읽은 아틀라스는 무슨 회사야?",
+                "A와 B는 어떤 회사야?", "최근 아틀라스는 어떤 회사야?", "예시 사내 TF는 어떤 회사야?")) {
+            assertEquals(null, QueryTypeHeuristics.unqualifiedDefinitionName(query), query);
+            assertEquals(null, QueryTypeHeuristics.currentDefinitionSubject(query), query);
+        }
+    }
+
+    @Test
+    void companyIdentityExcludesCoordinatedNamesDocumentAttributionAndBareLabels() {
+        for (String query : List.of("가온하고 누리는 어떤 회사야?", "가온 하고 누리는 어떤 회사야?",
+                "사내 문서에 따르면 누리는 어떤 회사야?", "다만 내부 자료에 따르면 누리는 어떤 회사야?",
+                "문서에 따르면 누리는 어떤 회사야?", "자료에 따르면 누리는 어떤 회사야?",
+                "보고서에 따르면 누리는 어떤 회사야?", "주식회사는 어떤 회사야?", "대표는 어떤 회사야?",
+                "CEO는 어떤 회사야?", "협력사는 어떤 회사야?")) {
+            assertNull(QueryTypeHeuristics.companyDefinitionSubject(query), query);
+            assertNull(QueryTypeHeuristics.unqualifiedDefinitionName(query), query);
+            assertNull(QueryTypeHeuristics.currentDefinitionSubject(query), query);
+        }
+    }
 
     @Test
     void everyCorpusAndHoldoutCaseSatisfiesItsOfflineContract() throws IOException {

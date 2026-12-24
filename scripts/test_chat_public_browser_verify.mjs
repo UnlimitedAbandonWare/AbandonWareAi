@@ -13,7 +13,7 @@ import { test as nodeTest } from 'node:test';
 import {
   ROOT, validateTarget, validateOutPath, parseArgs, sha256,
   readZipEntries, zipEntryBytes, expectedAssetsFromJar, verifyChatPage,
-  compareServedAssetSha, finalTraceSignals, traceDefaultOpenExpected,
+  compareServedAssetSha, finalTraceSignals, traceAttentionExpected, traceDefaultOpenExpected, traceExecutionFactsMatch,
 } from './chat_public_browser_verify.mjs';
 
 const SELF_TEST_DIR = path.join('var', 'chat-browser-verify', 'self-test');
@@ -132,13 +132,69 @@ await test('reused contexts classify login redirects and 401/403 without exposin
   }
 });
 
-await test('live trace opens for observed search failures and still opens for holds', async () => {
-  assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ outcome: 'HTTP_503' }] }), true);
-  assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ status: 'TIMEOUT' }] }), true);
+await test('fresh and restored disclosure is independent of search attention', async () => {
+  assert.equal(traceAttentionExpected({ facts: { ragUsed: false } }), false);
+  assert.equal(traceAttentionExpected({ facts: {}, searches: [{ outcome: 'HTTP_503' }] }), true);
+  assert.equal(traceAttentionExpected({ facts: {}, searches: [{ status: 'TIMEOUT' }] }), true);
   for (const outcome of ['ZERO', 'NOT_RUN', 'DISABLED', 'HTTP_200', 'HTTP_503_DETAIL']) {
-    assert.equal(traceDefaultOpenExpected({ facts: {}, searches: [{ outcome }] }), false, outcome);
+    assert.equal(traceAttentionExpected({ facts: {}, searches: [{ outcome }] }), false, outcome);
   }
-  assert.equal(traceDefaultOpenExpected({ facts: { 'finalAnswer.presentationHeld': true } }), true);
+  assert.equal(traceAttentionExpected({ facts: { 'finalAnswer.presentationHeld': true } }), true);
+  assert.equal(traceDefaultOpenExpected(), true);
+  assert.equal(traceDefaultOpenExpected({ restored: true }), false);
+});
+
+await test('live attention distinguishes provider, method and internal wait failures', async () => {
+  const opens = row => traceAttentionExpected({ facts: {}, searches: [row] });
+  assert.equal(opens({ receiptKind: 'provider_wire', outcome: 'TIMEOUT' }), true);
+  assert.equal(opens({ receiptKind: 'provider_search_method', failureReason: 'PARSE_ERROR' }), true);
+  assert.equal(opens({ receiptKind: 'adapter_method', failureReason: 'TIMEOUT_OR_BUDGET' }), true);
+  for (const receiptKind of ['codex_native', 'await', 'cache', 'filter', 'adapter_method']) {
+    assert.equal(opens({ receiptKind, outcome: 'TIMEOUT' }), false, receiptKind);
+  }
+  assert.equal(opens({ engine: 'naver', waitedMs: 100, outcome: 'FAILED' }), false);
+  assert.equal(opens({ receiptKind: 'provider_wire', failureReason: 'PARSE_ERROR' }), false);
+});
+
+await test('live attention uses exact provider HTTP_ERROR and EXCEPTION outcomes', async () => {
+  for (const outcome of ['HTTP_ERROR', 'EXCEPTION']) {
+    assert.equal(traceAttentionExpected({ searches: [{ receiptKind: 'provider_wire', outcome }] }), true, outcome);
+    assert.equal(traceAttentionExpected({ searches: [{ status: outcome }] }), true, outcome);
+    assert.equal(traceAttentionExpected({ searches: [{ outcome: outcome + '_DETAIL' }] }), false, outcome);
+    for (const receiptKind of ['await', 'cache', 'filter', 'adapter_method', 'codex_native']) {
+      assert.equal(traceAttentionExpected({ searches: [{ receiptKind, outcome }] }), false, receiptKind);
+    }
+  }
+});
+
+await test('live trace distinguishes a missing citation from absent or partial evidence', async () => {
+  const opens = (facts, searches = []) => traceAttentionExpected({ facts, searches });
+  for (const facts of [{ 'finalAnswer.releaseAllowed': false }, { 'finalAnswer.releaseStatus': 'WITHHELD' },
+    { 'rag.lineage.silentDrop': true }]) assert.equal(opens(facts), true);
+  const hit = [{ receiptKind: 'provider_wire', afterFilterCount: 4, httpStatus: 200 }];
+  const empty = { 'finalAnswer.publicEvidenceCount': 0, 'finalAnswer.releaseStatus': 'UNVERIFIED',
+    'finalAnswer.verificationStatus': 'not_run' };
+  assert.equal(opens(empty, hit), true);
+  assert.equal(opens(empty), false);
+  assert.equal(opens(empty, [{ receiptKind: 'codex_native', rawSize: 5 }]), false);
+  assert.equal(opens({ ...empty, 'finalAnswer.verificationStatus': 'partial' }, hit), false);
+  const pass = { 'finalAnswer.verificationStatus': 'pass', 'prompt.webCount': '2' };
+  assert.equal(opens(pass), false);
+  assert.equal(opens({ ...pass, 'finalAnswer.publicEvidenceCount': 0 }), true);
+  assert.equal(opens({ ...pass, 'finalAnswer.publicEvidenceCount': 1 }), false);
+  assert.equal(opens({ ...pass, 'finalAnswer.publicEvidenceCount': '00' }), false);
+});
+
+await test('wire facts require the exact current visible receipt values', async () => {
+  const facts = { observedModel: 'mock-1', observedProvider: 'chatgpt_oauth', serverElapsedMs: 424242, ragUsed: false };
+  const lines = ['실제 모델 mock-1', '응답 제공자 chatgpt_oauth', '서버에서 답변 준비까지 (ms) 424,242',
+    '웹·내부 검색 근거 사용 집계 아니요'];
+  assert.equal(traceExecutionFactsMatch(facts, lines), true);
+  assert.equal(traceExecutionFactsMatch({ ...facts, serverElapsedMs: 42424 }, lines), false);
+  assert.equal(traceExecutionFactsMatch({ ...facts, ragUsed: true }, lines), false);
+  assert.equal(traceExecutionFactsMatch({ ...facts, observedModel: 'mock' }, lines), false);
+  assert.equal(traceExecutionFactsMatch(facts, lines.slice(0, 1)), false);
+  assert.equal(traceExecutionFactsMatch({}, []), false);
 });
 
 await test('live trace checks only complete final frames and records no answer fields', async () => {

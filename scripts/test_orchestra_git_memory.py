@@ -7,10 +7,11 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import orchestra_git_memory as memory
-from orchestra_signal import SignalError, signal_id
+from orchestra_signal import SignalError, blank_signal, signal_id
 
 
 class GitMemoryTest(unittest.TestCase):
@@ -69,11 +70,43 @@ class GitMemoryTest(unittest.TestCase):
         self.assertEqual("receipt-matches-publication", answer["parentStatus"])
         self.assertEqual("reported", answer["restoreEvidence"])
         self.assertEqual(first["signalId"], answer["memory"]["parent"]["id"])
+        repeat = self.prepare(reverse)
+        self.assertFalse(repeat["created"])
+        self.assertEqual(reply["signalId"], repeat["signalId"])
         next_draft = dict(self.draft, parent=answer["reference"],
                           next="Check linked follow-up")
         follow_up, follow_commit = self.publish(next_draft)
         self.assertEqual("Check linked follow-up",
                          self.restore(follow_up, follow_commit)["memory"]["next"])
+
+    def test_legacy_self_ack_is_historical_and_never_current_receipt(self):
+        def publish(event, parent):
+            files = self.draft["files"]
+            notes = dict(
+                repository=self.scope.repository, branch=self.scope.branch, origin="gptpro",
+                event=event, verification="static_only", source_commit=self.head,
+                files=[{"path": path, "blob_sha": oid} for path, oid in files.items()],
+            )
+            if parent:
+                notes["in_reply_to"] = parent
+            sig = blank_signal(SimpleNamespace(
+                from_task=self.scope.task, from_chat=None, parent=parent, sender="gptpro",
+                kind="verify-finding", lane=None, priority="P2", evidence_tier="보고됨",
+                summary=f"event={event}; commit={self.head};", notes=json.dumps(notes),
+                files=list(files), budget_live=0, budget_restarts=0,
+            ))
+            relpath = memory.record_path("gptpro", sig["id"])
+            path = self.root / relpath
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(sig), encoding="utf-8")
+            return sig["id"], self.commit(relpath)
+
+        first, _ = publish("source_verified", None)
+        sid, commit = publish("ack", first)
+        receipt = memory.restore(self.root, self.scope, commit, "gptpro", sid, "codex")
+        self.assertEqual("historical-self-ack", receipt["restoreEvidence"])
+        self.assertEqual("legacy-self-ack", receipt["parentStatus"])
+        self.assertFalse(receipt["resumeAllowed"])
 
     def test_concurrent_prepare_and_missing_publication_recovery(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -132,6 +165,15 @@ class GitMemoryTest(unittest.TestCase):
             self.prepare(dict(self.draft, rawSession="unapproved field"))
         with self.assertRaisesRegex(SignalError, "unsafe-memory-text"):
             self.prepare(dict(self.draft, next="Send to someone@example.invalid"))
+
+    def test_private_conversation_locations_stay_out_of_memory(self):
+        for next_check in ("Read https://chatgpt.com/share/fixture-example",
+                           "Read https://chatgpt.com/c/fixture-example",
+                           "Read /home/example/private/journal.json",
+                           "Use raw-session-id: synthetic-fixture"):
+            with self.subTest(next_check=next_check):
+                with self.assertRaisesRegex(SignalError, "unsafe-memory-text"):
+                    self.prepare(dict(self.draft, next=next_check))
 
     def test_connector_snapshot_detects_changed_bytes_and_labels_proof(self):
         packet, publication = self.publish()

@@ -9,6 +9,7 @@ the Gradle failure spine: `FAILURE:`/`What went wrong`/`error:`/`> Task`
 
 Usage:
   python -B scripts/log_redact.py --in <raw.log> --out <sanitized.log>
+  python -B scripts/log_redact.py --safe-summary --stage provider --status 401 --error-class auth_error --next-check check_reauth_message
   # or as the --sanitized-log-out hook inside gradle_truth_gate.ps1
 
 NOTE: only feed the OUTPUT to downstream miners; if the primary AWX MCP lane
@@ -19,12 +20,40 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
+from http import HTTPStatus
 from pathlib import Path
 
 SCHEMA = "awx.log-redact.v1"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+SUMMARY_STAGES = frozenset({
+    "arguments", "preflight", "lease", "backup", "build", "test", "runtime",
+    "browser", "provider", "verify", "handoff", "worker", "read_log",
+    "redact_log", "write_log", "write_report",
+})
+SUMMARY_STATUSES = frozenset({"pass", "fail", "blocked", "not_run"})
+HTTP_STATUS_NUMBERS = {str(item.value): item.value for item in HTTPStatus}
+SUMMARY_ERROR_CLASSES = frozenset({
+    "none", "auth_error", "access_denied", "rate_limited", "compile_error",
+    "build_failure", "test_failure", "timeout", "io_error", "invalid_arguments",
+    "runtime_error",
+})
+SUMMARY_NEXT_CHECKS = frozenset({
+    "none", "check_arguments", "check_preflight", "check_input", "check_output",
+    "check_report", "inspect_compile_error", "rerun_focused_test", "check_runtime",
+    "check_reauth_message", "inspect_source", "review_evidence",
+})
+SOURCE_EXTENSIONS = {
+    "scripts/": {".py", ".ps1", ".cmd", ".bat"},
+    "tools/": {".py", ".ps1", ".js", ".cjs", ".mjs", ".ts"},
+    "main/java/": {".java"},
+    "main/resources/": {".js", ".css", ".html", ".ts"},
+    "src/test/java/": {".java"},
+}
+RELATIVE_SOURCE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)+[A-Za-z0-9_][A-Za-z0-9_.-]*")
+LINE_NUMBER = re.compile(r"[1-9][0-9]{0,8}")
 
 REDACTIONS = [
     ("header_secret", re.compile(
@@ -51,7 +80,7 @@ REDACTIONS = [
 ]
 
 HOME_PATTERN = re.compile(
-    r"(?i)\b([A-Z]:[\\/]Users[\\/])([^\\/\s]+)([\\/])")
+    r'(?i)\b([A-Z]:[\\/]Users[\\/])([^\\/:*?"<>|\x00-\x1f]+)([\\/])')
 
 
 def redact_text(text: str) -> tuple[str, dict]:
@@ -106,31 +135,140 @@ def keep_gradle_spine(text: str, context: int = 2, max_stack: int = 40) -> str:
     return "\n".join(compact)
 
 
+def _allowed(value: object, choices: frozenset[str], default: str = "unknown") -> str:
+    return value if type(value) is str and value in choices else default
+
+
+def _safe_status(value: object) -> str | int:
+    if type(value) is int and value in HTTP_STATUS_NUMBERS.values():
+        return value
+    if type(value) is str and value in HTTP_STATUS_NUMBERS:
+        return HTTP_STATUS_NUMBERS[value]
+    return _allowed(value, SUMMARY_STATUSES)
+
+
+def _has_source_line(path: Path, line: int) -> bool:
+    remaining = 1024 * 1024
+    with path.open("rb") as source:
+        for _ in range(line):
+            current = source.readline(remaining)
+            if not current:
+                return False
+            remaining -= len(current)
+    return True
+
+
+def _source_location(path: object, line: object) -> dict[str, str | int] | None:
+    if type(line) is str and LINE_NUMBER.fullmatch(line):
+        line = int(line)
+    if type(line) is not int or not 1 <= line <= 999_999_999:
+        return None
+    if type(path) is not str or len(path) > 320:
+        return None
+    relative = path.replace("\\", "/")
+    if not RELATIVE_SOURCE.fullmatch(relative):
+        return None
+    candidate = PROJECT_ROOT / relative
+    if not any(relative.startswith(root) and candidate.suffix in exts
+               for root, exts in SOURCE_EXTENSIONS.items()):
+        return None
+    try:
+        actual = candidate.resolve(strict=True)
+        if (actual.relative_to(PROJECT_ROOT).as_posix() == relative and actual.is_file()
+                and _has_source_line(actual, line)):
+            return {"path": relative, "line": line}
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
+def safe_summary(
+    *, stage: object, status: object, error_class: object = None,
+    next_check: object = None, source_path: object = None, line: object = None,
+) -> dict[str, object]:
+    """Build a handoff record from independent metadata fields.
+
+    Pass the observed codes directly, even when the associated log is nested,
+    incomplete, or unavailable. This function never needs the log or exception text.
+    """
+    summary: dict[str, object] = {
+        "stage": _allowed(stage, SUMMARY_STAGES),
+        "status": _safe_status(status),
+        "errorClass": _allowed(error_class, SUMMARY_ERROR_CLASSES),
+        "nextCheck": _allowed(next_check, SUMMARY_NEXT_CHECKS, "review_evidence"),
+    }
+    source = _source_location(source_path, line)
+    if source is not None:
+        summary["source"] = source
+    return summary
+
+
+def _diagnostic(stage: str, error_class: str, next_check: str) -> None:
+    print(json.dumps(safe_summary(stage=stage, status="fail", error_class=error_class,
+                                  next_check=next_check)), file=sys.stderr)
+
+
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        _diagnostic("arguments", "invalid_arguments", "check_arguments")
+        self.exit(2)
+
+
+def _redact_log(args: argparse.Namespace) -> int:
+    stage, next_check = "read_log", "check_input"
+    try:
+        raw = Path(args.src).read_text(encoding="utf-8", errors="replace")
+        stage = "redact_log"
+        redacted, counts = redact_text(raw)
+        if args.spine_only:
+            redacted = keep_gradle_spine(redacted)
+        stage, next_check = "write_log", "check_output"
+        Path(args.dst).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.dst).write_text(redacted, encoding="utf-8")
+        if args.report is not None:
+            stage, next_check = "write_report", "check_report"
+            report = {"schemaVersion": SCHEMA, "bytesIn": len(raw), "bytesOut": len(redacted),
+                      "redactions": counts, "spineOnly": args.spine_only}
+            Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except (OSError, ValueError):
+        _diagnostic(stage, "io_error", next_check)
+        return 1
+    except Exception:
+        _diagnostic(stage, "runtime_error", next_check)
+        return 1
+
+    print(f"LOG_REDACT: redactions={sum(counts.values())} "
+          f"({json.dumps(counts)}) spineOnly={args.spine_only}")
+    return 0
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(prog="log_redact")
-    ap.add_argument("--in", dest="src", required=True)
-    ap.add_argument("--out", dest="dst", required=True)
+    ap = _SafeArgumentParser(prog="log_redact", allow_abbrev=False)
+    ap.add_argument("--in", dest="src")
+    ap.add_argument("--out", dest="dst")
     ap.add_argument("--spine-only", action="store_true",
                     help="also elide non-error lines")
-    ap.add_argument("--report", default=None, help="write counts JSON")
+    ap.add_argument("--report", help="write counts JSON")
+    summary = ap.add_argument_group("structured summary")
+    summary.add_argument("--safe-summary", action="store_true", help="emit one allowlisted JSON record")
+    summary.add_argument("--stage", help="observed stage identifier")
+    summary.add_argument("--status", help="observed outcome identifier or HTTP status code")
+    summary.add_argument("--error-class", help="observed error class identifier")
+    summary.add_argument("--next-check", help="next check identifier")
+    summary.add_argument("--source", dest="source_path", help="project-relative source path")
+    summary.add_argument("--line", help="source line number")
     args = ap.parse_args(argv)
-
-    raw = Path(args.src).read_text(encoding="utf-8", errors="replace")
-    redacted, counts = redact_text(raw)
-    if args.spine_only:
-        redacted = keep_gradle_spine(redacted)
-    Path(args.dst).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.dst).write_text(redacted, encoding="utf-8")
-    report = {"schemaVersion": SCHEMA, "src": args.src, "dst": args.dst,
-              "bytesIn": len(raw), "bytesOut": len(redacted),
-              "redactions": counts, "spineOnly": bool(args.spine_only)}
-    if args.report:
-        Path(args.report).write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    total = sum(counts.values())
-    print(f"LOG_REDACT: {args.src} -> {args.dst} redactions={total} "
-          f"({json.dumps(counts)}) spineOnly={bool(args.spine_only)}")
-    return 0
+    fields = {name: getattr(args, name) for name in
+              ("stage", "status", "error_class", "next_check", "source_path", "line")}
+    if args.safe_summary:
+        if (args.stage is None or args.status is None or args.spine_only
+                or any(value is not None for value in (args.src, args.dst, args.report))):
+            ap.error("invalid summary arguments")
+        print(json.dumps(safe_summary(**fields)))
+        return 0
+    if args.src is None or args.dst is None or any(value is not None for value in fields.values()):
+        ap.error("invalid redaction arguments")
+    return _redact_log(args)
 
 
 if __name__ == "__main__":

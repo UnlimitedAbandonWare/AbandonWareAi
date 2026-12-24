@@ -2,6 +2,7 @@ package com.example.lms.api;
 
 import java.util.Optional;
 
+import ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy;
 import com.abandonware.ai.addons.budget.TimeBudget;
 import com.abandonware.ai.addons.budget.TimeBudgetContext;
 import com.example.lms.assist.JevDecisionAdvisor;
@@ -3599,8 +3600,10 @@ public class ChatApiController {
                     runScope = ChatRunExecutionContext.bind(runContext);
                     runContext.observeExecutionEvents(signal ->
                             emitStampedSse(sink, runContext, ChatStreamEvent.executionEvent(signal), false));
-                    if (observeRag) {
-                        runContext.observeRagStages(signal -> emitObservedRagStage(sink, runContext, signal));
+                    if (!preview) {
+                        Map<String, Long> searchOperations = new HashMap<>();
+                        runContext.observeRagStages(signal ->
+                                emitObservedRagStage(sink, runContext, signal, observeRag, searchOperations));
                     }
                     interactiveClient.bind(runContext);
                     if (runContext.isCancellationRequested()) {
@@ -3832,7 +3835,6 @@ public class ChatApiController {
                 NaverSearchService.SearchResult sr;
                 NaverSearchService.SearchTrace rawTrace = null;
                 List<String> rawSnips = java.util.Collections.emptyList();
-                String traceHtml = null;
                 final var controllerPrefetchParent = TraceStore.context();
                 final var controllerPrefetchContext = TraceStore.searchContext(controllerPrefetchParent, "retrievalExecutionId");
                 final String controllerPrefetchExecutionId = (String) controllerPrefetchContext.get("retrievalExecutionId");
@@ -3906,16 +3908,14 @@ public class ChatApiController {
                         // (A) Raw web snippets are shown immediately.
                         // (B) Final TopK context is added later after the chat workflow finishes.
                         try {
-                            traceHtml = traceHtmlBuilder.buildSplitPanel(rawTrace, rawSnips, null, null);
-                        } catch (Exception e) {
-                            traceHtml = "";
-                            logSuppressed("stream.traceHtml.prefetch");
-                        }
-                        if ((debug || exposeTrace) && traceHtml != null && !traceHtml.isBlank()) {
-                            if (debug || exposeTrace) {
-                                sink.tryEmitNext(sse(ChatStreamEvent.trace(traceHtml,
-                                        ChatStreamSignalBuilder.buildTraceSignal(TraceStore.getAll(), __capturedTrace, __capturedRequestId, currentSessionKeyHolder[0]))));
+                            String previewHtml = traceHtmlBuilder.buildSplitPanel(rawTrace, rawSnips, null, null);
+                            if (!previewHtml.isBlank()) {
+                                publishTraceFrame(sink, runContextRef.get(), previewHtml,
+                                        ChatStreamSignalBuilder.buildTraceSignal(TraceStore.getAll(), __capturedTrace,
+                                                __capturedRequestId, currentSessionKeyHolder[0]), null, true);
                             }
+                        } catch (Exception e) {
+                            logSuppressed("stream.traceHtml.prefetch");
                         }
                     }
                 } else {
@@ -4310,7 +4310,9 @@ public class ChatApiController {
                 // without re-running retrieval.
                 LearningContextMetadata learningContextMeta = LearningContextMetadata.empty();
                 ChatStreamEvent.PipelineSnapshot finalPipelineSnapshot = null;
+                ChatStreamEvent.TraceSignal finalTraceSignal = null;
                 String traceHtmlForSnapshot = null;
+                boolean traceDetailRenderFailed = false;
                 java.util.Map<String, Object> traceMetaForSnapshot = java.util.Map.of();
                 java.util.Map<String, Object> finalTransformerMeta = java.util.Map.of();
                 try {
@@ -4360,7 +4362,7 @@ public class ChatApiController {
                     }
                     normalizeTerminalPromptCitableCount(extraMeta);
                     promoteDebugEvents("final", extraMeta, "ChatApiController.stream.final");
-                    ChatStreamEvent.TraceSignal finalTraceSignal =
+                    finalTraceSignal =
                             ChatStreamSignalBuilder.buildTraceSignal(extraMeta, __capturedTrace, __capturedRequestId, currentSessionKeyHolder[0]);
                     finalPipelineSnapshot = ChatStreamSignalBuilder.buildPipelineSnapshot(extraMeta, answerModeFinal, null, finalTraceSignal);
                     ChatStreamEvent finalDebugFxEvent =
@@ -4383,7 +4385,6 @@ public class ChatApiController {
                                     finalTraceSignal,
                                     finalScoreDeltaSignal,
                                     mayReadTraceHtml && finalDebugFxEvent != null ? finalDebugFxEvent.debugFxSignal() : null))));
-                    boolean finalTraceSignalEmitted = false;
                     java.util.List<Content> finalWebTopK = ChatTraceContentLists.nullableContentList(extraMeta.get("finalWebTopK"));
                     java.util.List<Content> finalVectorTopK = ChatTraceContentLists.nullableContentList(extraMeta.get("finalVectorTopK"));
 
@@ -4400,30 +4401,21 @@ public class ChatApiController {
 
                     if ((debug || exposeTrace) && (rawTrace != null || finalWebTopK != null || finalVectorTopK != null
                             || (extraMeta != null && !extraMeta.isEmpty()))) {
-                        var renderedTrace = traceHtmlBuilder.buildSplitPanelWithMetadata(rawTrace, rawSnips,
-                                finalWebTopK,
-                                finalVectorTopK,
-                                extraMeta,
-                                allowWeb);
-                        String finalTraceHtml = renderedTrace.html();
-                        if (finalTraceHtml != null && !finalTraceHtml.isBlank()) {
-                            traceHtml = finalTraceHtml;
-                            // Emit again: streaming UI will replace the existing panel.
-                            if (debug || exposeTrace) {
-                                sink.tryEmitNext(sse(ChatStreamEvent.trace(finalTraceHtml, finalTraceSignal, finalPipelineSnapshot)));
-                                finalTraceSignalEmitted = true;
+                        try {
+                            var renderedTrace = traceHtmlBuilder.buildSplitPanelWithMetadata(rawTrace, rawSnips,
+                                    finalWebTopK, finalVectorTopK, extraMeta, allowWeb);
+                            String finalTraceHtml = renderedTrace.html();
+                            if (finalTraceHtml != null && !finalTraceHtml.isBlank()) {
+                                java.util.Map<String, Object> snapMeta = new java.util.LinkedHashMap<>(renderedTrace.metadata());
+                                snapMeta.put("ui.traceHtml.kind", "splitPanel");
+                                snapMeta.put("ui.traceHtml.length", finalTraceHtml.length());
+                                traceMetaForSnapshot = snapMeta;
+                                traceHtmlForSnapshot = finalTraceHtml;
                             }
-
-                            java.util.Map<String, Object> snapMeta = new java.util.LinkedHashMap<>(
-                                    renderedTrace.metadata());
-                            snapMeta.put("ui.traceHtml.kind", "splitPanel");
-                            snapMeta.put("ui.traceHtml.length", finalTraceHtml.length());
-                            traceMetaForSnapshot = snapMeta;
-                            traceHtmlForSnapshot = finalTraceHtml;
+                        } catch (RuntimeException failure) {
+                            traceDetailRenderFailed = true;
+                            logSuppressed("stream.traceHtml.final");
                         }
-                    }
-                    if (!finalTraceSignalEmitted && finalTraceSignal != null) {
-                        sink.tryEmitNext(sse(ChatStreamEvent.trace(null, finalTraceSignal, finalPipelineSnapshot)));
                     }
                 } catch (Exception ignore) {
                     logSuppressed("stream.finalTraceMeta");
@@ -4483,7 +4475,7 @@ public class ChatApiController {
                 String persistenceAnswerMode = answerModeFinal;
                 var persistenceGraphScope = dtoForCall.getGeneralGraphScope();
                 java.util.Map<String, Object> persistenceTraceMeta = new java.util.LinkedHashMap<>(traceMetaForSnapshot);
-                long prePersistElapsedMs = Math.max(0L, (System.nanoTime() - __streamStartedNs) / 1_000_000L);
+                long prePersistElapsedMs = Math.max(0L, (System.nanoTime() - controllerStartedNs) / 1_000_000L);
                 String taskVerdict = ephemeralAnswer ? "EPHEMERAL" : "PERSISTED";
                 ChatStreamEvent.ExecutionEventSignal completionExecSignal = new ChatStreamEvent.ExecutionEventSignal(
                         "TASK_COMPLETED", "COMPLETED", "chat:turn", null,
@@ -4493,6 +4485,7 @@ public class ChatApiController {
                 var observedTrace = new java.util.LinkedHashMap<String, Object>();
                 if (!preview) {
                     observedTrace.putAll(finalTransformerMeta);
+                    recordRequestedRetrieval(observedTrace, req);
                     observedTrace.putAll(runContextRef.get().chatOAuthTrace());
                     var ledgerSnap = runContextRef.get().executionLedgerSnapshot();
                     var traceEventsSnapshot = new java.util.ArrayList<>(ledgerSnap.events());
@@ -4610,6 +4603,15 @@ public class ChatApiController {
                 if (!ephemeralAnswer && persistedAssistantMessageIdRef.get() == null) {
                     throw new AnswerPersistenceException();
                 }
+                if (finalTraceSignal == null) {
+                    finalTraceSignal = ChatStreamSignalBuilder.buildTraceSignal(observedTrace,
+                            __capturedTrace, __capturedRequestId, currentSessionKeyHolder[0]);
+                }
+                var finalDetailSignal = traceDetailSignal(finalTraceSignal,
+                        rawTrace != null && traceHtmlForSnapshot != null, allowWeb,
+                        traceDetailRenderFailed, executionTrace);
+                publishTraceFrame(sink, committingRun, traceHtmlForSnapshot, finalDetailSignal,
+                        finalPipelineSnapshot, false);
 
                 try {
                     Long remainingMs = __capturedBudget == null ? null : __capturedBudget.remainingMillis();
@@ -4637,7 +4639,7 @@ public class ChatApiController {
                 writeSelectionEntropyProjection(
                         selectionEntropy, selectionDecisionLedger, true);
                 emitSelectionEntropy(sink);
-                long finalElapsedMs = Math.max(0L, (System.nanoTime() - __streamStartedNs) / 1_000_000L);
+                long finalElapsedMs = Math.max(0L, (System.nanoTime() - controllerStartedNs) / 1_000_000L);
                 ChatStreamEvent completedRequestEvent = ChatStreamEvent.doneWithAnswer(
                                 visibleFinalText,
                                 modelUsedFinal,
@@ -5198,6 +5200,67 @@ public class ChatApiController {
                 && principal.getAuthorities() != null
                 && principal.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()))
                 && !isAmbientAdminName(principal.getUsername());
+    }
+
+    // Keep within chat.js's per-event data limit, including JSON escaping.
+    private static final int MAX_TRACE_SSE_UTF8_BYTES = 131_072;
+
+    static ChatStreamEvent.TraceSignal traceDetailSignal(ChatStreamEvent.TraceSignal signal,
+            boolean rawDetailAvailable, boolean webAllowed, boolean renderFailed, AnswerExecutionTrace trace) {
+        if (rawDetailAvailable) return signal.withDetail("observed", null);
+        if (renderFailed) return signal.withDetail("not_observed", "detail_render_failed");
+        boolean providerAttemptObserved = trace != null && trace.searches().stream().anyMatch(row ->
+                row.get("receiptBinding") instanceof String binding
+                        && Set.of("request", "retrieval_execution", "search_execution").contains(binding)
+                        && !Boolean.TRUE.equals(row.get("cacheHit"))
+                        && (Boolean.TRUE.equals(row.get("clientAttemptObserved"))
+                                || Boolean.TRUE.equals(row.get("providerReceiptObserved"))
+                                || Boolean.TRUE.equals(row.get("nativeSearchCompleted"))));
+        if (providerAttemptObserved) return signal.withDetail("not_observed", "raw_search_detail_unavailable");
+        return webAllowed ? signal.withDetail("not_observed", "raw_detail_unavailable")
+                : signal.withDetail("not_requested", "web_search_not_requested");
+    }
+
+    record PreparedTraceFrame(ChatStreamEvent event, int originalUtf8Bytes, int frameUtf8Bytes) { }
+
+    static PreparedTraceFrame prepareTraceFrame(ObjectMapper mapper, String html, ChatStreamEvent.TraceSignal signal,
+            ChatStreamEvent.PipelineSnapshot pipeline, boolean provisional)
+            throws com.fasterxml.jackson.core.JsonProcessingException {
+        ChatStreamEvent event = ChatStreamEvent.trace(html, signal, pipeline);
+        int originalBytes = mapper.writeValueAsBytes(event).length;
+        if (originalBytes <= MAX_TRACE_SSE_UTF8_BYTES) return new PreparedTraceFrame(event, originalBytes, originalBytes);
+        if (provisional) return new PreparedTraceFrame(null, originalBytes, 0);
+
+        var summary = signal.withDetail("summary_only", "sse_utf8_limit");
+        event = ChatStreamEvent.trace(null, summary, pipeline);
+        int bytes = mapper.writeValueAsBytes(event).length;
+        if (bytes > MAX_TRACE_SSE_UTF8_BYTES) {
+            var compact = new ChatStreamEvent.TraceSignal(summary.traceIdHash(), summary.requestIdHash(),
+                    summary.sessionIdHash(), summary.eventCount(), summary.failureClass(), summary.reasonCode(),
+                    Map.of(), summary.detailStatus(), summary.detailReason());
+            event = ChatStreamEvent.trace(null, compact);
+            bytes = mapper.writeValueAsBytes(event).length;
+        }
+        return bytes <= MAX_TRACE_SSE_UTF8_BYTES ? new PreparedTraceFrame(event, originalBytes, bytes)
+                : new PreparedTraceFrame(null, originalBytes, 0);
+    }
+
+    private void publishTraceFrame(Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
+            ChatRunExecutionContext run, String html, ChatStreamEvent.TraceSignal signal,
+            ChatStreamEvent.PipelineSnapshot pipeline, boolean provisional) {
+        try {
+            PreparedTraceFrame frame = prepareTraceFrame(objectMapper, html, signal, pipeline, provisional);
+            Sinks.EmitResult result = frame.event() == null ? null
+                    : emitStampedSse(sink, run, frame.event(), !provisional);
+            if (result == null || !result.isSuccess() || frame.originalUtf8Bytes() != frame.frameUtf8Bytes()) {
+                log.info("Trace SSE provisional={} originalUtf8Bytes={} frameUtf8Bytes={} sinkResult={}",
+                        provisional, frame.originalUtf8Bytes(), frame.frameUtf8Bytes(), result == null ? "omitted" : result);
+            } else {
+                log.debug("Trace SSE provisional={} frameUtf8Bytes={} sinkResult={}", provisional, frame.frameUtf8Bytes(), result);
+            }
+        } catch (com.fasterxml.jackson.core.JsonProcessingException | RuntimeException failure) {
+            logSuppressed("stream.traceFrame");
+        }
     }
 
     private static ServerSentEvent<ChatStreamEvent> sse(ChatStreamEvent e) {
@@ -5935,18 +5998,22 @@ public class ChatApiController {
 
     private static void emitObservedRagStage(Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
                                              ChatRunExecutionContext runContext,
-                                             ChatStreamEvent.StatusSignal signal) {
+                                             ChatStreamEvent.StatusSignal signal,
+                                             boolean inspector,
+                                             Map<String, Long> searchOperations) {
+        String lifecycle = switch (signal.code()) {
+            case "source_search_started", "search_expansion_started" -> "STARTED";
+            case "source_search_completed", "search_expansion_completed" -> "COMPLETED";
+            case "source_search_partial", "search_expansion_partial" -> "PARTIAL";
+            case "source_search_failed", "search_expansion_failed" -> "FAILED";
+            default -> null;
+        };
+        if (lifecycle != null) {
+            emitSearchLifecycle(sink, runContext, signal, lifecycle, searchOperations);
+            return;
+        }
+        if (!inspector) return;
         switch (signal.code()) {
-            case "source_search_started", "search_expansion_started" -> {
-                String narration = "search_expansion_started".equals(signal.code())
-                        ? "근거 보강을 위해 추가 자료 탐색을 시작했습니다."
-                        : "질문과 관련된 참고 자료를 탐색하고 있습니다.";
-                emitPublicProgressWithExecution(sink, runContext, signal, signal.code(),
-                        new ChatStreamEvent.ExecutionEventSignal(
-                                "SEARCH_STARTED", "STARTED", "retrieval:rag", null, null, null,
-                                System.currentTimeMillis(), null, signal.tookMs(), signal.code(),
-                                null, null, narration));
-            }
             case "question_analysis_started", "search_strategy_started",
                     "search_verification_started", "answer_generation_started" ->
                     emitPublicProgressWithExecution(sink, runContext, signal, signal.code(), null);
@@ -5958,7 +6025,33 @@ public class ChatApiController {
         }
     }
 
-    private static void emitPublicProgressWithExecution(
+    private static void emitSearchLifecycle(Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
+            ChatRunExecutionContext runContext, ChatStreamEvent.StatusSignal signal,
+            String lifecycle, Map<String, Long> searchOperations) {
+        String task = runContext.taskIdHash();
+        if (task == null) return;
+        boolean expansion = signal.code().startsWith("search_expansion_");
+        String operationKey = expansion ? "search_expansion:" + signal.message() : "source_search";
+        String operation = SafeRedactor.hashValue(task + ":" + operationKey);
+        boolean started = "STARTED".equals(lifecycle);
+        synchronized (searchOperations) {
+            Long startedAt = searchOperations.get(operation);
+            // A null value records an already closed operation. Never close an unobserved start.
+            if (started ? searchOperations.containsKey(operation) : startedAt == null) return;
+            long observedAt = System.nanoTime();
+            Long duration = started ? null : Math.max(0L, (observedAt - startedAt) / 1_000_000L);
+            String narration = started ? (expansion ? "근거 보강을 위해 추가 자료 탐색을 시작했습니다."
+                    : "질문과 관련된 참고 자료를 탐색하고 있습니다.") : null;
+            var execution = new ChatStreamEvent.ExecutionEventSignal(
+                    started ? "SEARCH_STARTED" : "SEARCH_COMPLETED", lifecycle, "retrieval:rag", operation,
+                    task, null, System.currentTimeMillis(), null, duration, signal.code(), null, null, narration);
+            if (emitPublicProgressWithExecution(sink, runContext, signal, signal.code(), execution).isSuccess()) {
+                searchOperations.put(operation, started ? observedAt : null);
+            }
+        }
+    }
+
+    private static Sinks.EmitResult emitPublicProgressWithExecution(
             Sinks.Many<ServerSentEvent<ChatStreamEvent>> sink,
             ChatRunExecutionContext runContext,
             ChatStreamEvent.StatusSignal source,
@@ -5969,7 +6062,7 @@ public class ChatApiController {
         if (executionSignal != null) {
             event = event.withExecutionEvent(executionSignal);
         }
-        emitStampedSse(sink, runContext, event, false);
+        return emitStampedSse(sink, runContext, event, false);
     }
 
     private static void emitDefaultModelWaitStatus(
@@ -6445,6 +6538,7 @@ public class ChatApiController {
             String codexWebSearchControl,
             boolean codexRouteAdmitted,
             boolean automaticPublicSearch) {
+        long controllerStartedNs = System.nanoTime();
         com.example.lms.debug.DebugEventTracePromotionService.seedRequestedExternalEvidenceLanes(
                 uiReq == null ? null : uiReq.getMessage());
         // 위치 의도에 해당하면 동의와 위치 상태를 확인한다.
@@ -7120,10 +7214,11 @@ public class ChatApiController {
         }
 
         var persistenceTraceMeta = new java.util.LinkedHashMap<>(extraMeta);
+        recordRequestedRetrieval(persistenceTraceMeta, uiReq);
         var syncExecutionTrace = captureTerminalPublicAnswerTrace(persistenceTraceMeta, finalPublicEvidence,
                 publicAnswer.evidenceWithdrawn(),
                 traceRequestedModel(dto.getModel(), dtoForCall.getVerifiedRequestOwnerHash()), result.ragUsed(),
-                Math.max(0L, System.currentTimeMillis() - controllerPrefetchStartedAtEpochMs), null);
+                Math.max(0L, (System.nanoTime() - controllerStartedNs) / 1_000_000L), null);
         persistenceTraceMeta.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
         persistenceTraceMeta.put(AnswerExecutionTrace.KEY, syncExecutionTrace);
         extraMeta = persistenceTraceMeta;
@@ -7377,6 +7472,11 @@ public class ChatApiController {
                 ragUsed, elapsedMs, controllerFirstBodyMs);
     }
 
+    private static void recordRequestedRetrieval(Map<String, Object> trace, ChatRequestDto request) {
+        if (request.getUseRag() != null) trace.put("chat.request.useRag", request.getUseRag());
+        if (request.getUseWebSearch() != null) trace.put("chat.request.useWebSearch", request.getUseWebSearch());
+    }
+
     static void normalizeTerminalPromptCitableCount(Map<String, Object> terminalFacts) {
         // Promotion also writes the legacy prompt key before a builder has rendered any citations.
         Integer rendered = observedEvidenceCount(terminalFacts.get("prompt.citableEvidenceRenderedCount"));
@@ -7414,7 +7514,6 @@ public class ChatApiController {
                 observedTrace.put(key, n.intValue());
             }
         }
-        populateServerOwnedTimeBudgetPolicyFacts(observedTrace, finalPublicEvidence.size(), ragUsed, elapsedMs);
         observedTrace.put("finalAnswer.publicEvidenceCount", finalPublicEvidence.size());
         int retrievedCount = intMetric(observedTrace.get("rag.lineage.retrievedCount"),
                 intMetric(observedTrace.get("prompt.webCount"), 0) + intMetric(observedTrace.get("prompt.ragCount"), 0));
@@ -7549,6 +7648,7 @@ public class ChatApiController {
             if (observedTrace.get("orch.events.v1") instanceof List<?> events) stages.addAll(events);
             observedTrace.put("orch.events.v1", stages);
         }
+        populateServerOwnedTimeBudgetPolicyFacts(observedTrace, finalCount, ragUsed, elapsedMs);
         return AnswerExecutionTrace.capture(observedTrace, requestedModel, ragUsed, elapsedMs);
     }
 
@@ -7571,77 +7671,7 @@ public class ChatApiController {
                 }
             }
         }
-        if (observedTrace.containsKey("timeBudget.policy.decision")) {
-            return;
-        }
-        long safeElapsed = Math.max(0L, elapsedMs);
-        var activeBudget = com.abandonware.ai.addons.budget.TimeBudgetContext.get();
-        long remMs = activeBudget != null ? Math.max(0L, activeBudget.remainingMillis()) : 0L;
-        long budMs = activeBudget != null ? Math.max(safeElapsed + remMs, 1L) : Math.max(safeElapsed, 5_000L);
-        String overallState = Objects.toString(observedTrace.get("chat.subsystem.overallState"), "");
-        String terminalCause = Objects.toString(observedTrace.get("chat.run.terminalCause"), "");
-        int fbCount = intMetric(observedTrace.get("fallbackCount"), 0);
-        String primaryFailureClass = Objects.toString(observedTrace.get("llm.gateway.primaryFailureClass"), "");
-        boolean budgetExhausted = "BUDGET_EXHAUSTED".equals(overallState)
-                || "LOCAL_WAIT_EXPIRED".equals(terminalCause)
-                || (activeBudget != null && activeBudget.expired());
-        boolean explicitRateLimit429 = "PROVIDER_RATE_LIMIT_429".equals(terminalCause)
-                || "RATE_LIMIT_COOLDOWN".equals(primaryFailureClass);
-        boolean authOrForbidden = "AUTH_OR_FORBIDDEN".equals(terminalCause)
-                || ("AUTH_OR_QUOTA_LIMITED".equals(overallState) && !explicitRateLimit429);
-        boolean fallbackRecovered = "RECOVERED_BY_FALLBACK".equals(overallState) || fbCount > 0;
-
-        observedTrace.put("timeBudget.policy.elapsedMs", safeElapsed);
-        observedTrace.put("timeBudget.policy.budgetMs", budMs);
-        observedTrace.put("timeBudget.policy.remainingMs", remMs);
-        observedTrace.put("timeBudget.policy.reserveMs",
-                ai.abandonware.nova.orch.timebudget.TimeBudgetPivotPolicy.DEFAULT_RESERVE_MS);
-        observedTrace.put("timeBudget.policy.cumulativeWorkMs", safeElapsed);
-        observedTrace.put("timeBudget.policy.duplicateRewardSuppressed", false);
-
-        if (budgetExhausted) {
-            observedTrace.put("timeBudget.policy.decision", finalPublicCount > 0 ? "RETURN_PARTIAL" : "STOP");
-            observedTrace.put("timeBudget.policy.causeClass",
-                    "LOCAL_WAIT_EXPIRED".equals(terminalCause) ? "LOCAL_WAIT_EXPIRED" : "PARENT_BUDGET_EXHAUSTED");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    "LOCAL_WAIT_EXPIRED".equals(terminalCause)
-                            ? "local_wait_expired_remote_unconfirmed" : "parent_budget_exhausted");
-            observedTrace.put("timeBudget.policy.userNoticeCode", "BUDGET_REACHED_PARTIAL");
-            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
-        } else if (explicitRateLimit429) {
-            observedTrace.put("timeBudget.policy.decision", fallbackRecovered ? "PIVOT" : (finalPublicCount > 0 ? "RETURN_PARTIAL" : "STOP"));
-            observedTrace.put("timeBudget.policy.causeClass", "PROVIDER_RATE_LIMIT_429");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    fallbackRecovered ? "provider_429_pivot_alternate" : "provider_429_no_replay");
-            if (fallbackRecovered) {
-                observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
-            }
-            observedTrace.put("timeBudget.policy.routePath", fallbackRecovered ? "primary:fallback" : (ragUsed ? "rag" : "direct"));
-        } else if (authOrForbidden) {
-            observedTrace.put("timeBudget.policy.decision", fallbackRecovered ? "PIVOT" : "STOP");
-            observedTrace.put("timeBudget.policy.causeClass", "AUTH_OR_FORBIDDEN");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    fallbackRecovered ? "auth_or_quota_pivot_alternate" : "auth_or_forbidden_stop");
-            if (fallbackRecovered) {
-                observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
-            }
-            observedTrace.put("timeBudget.policy.routePath", fallbackRecovered ? "primary:fallback" : (ragUsed ? "rag" : "direct"));
-        } else if (fallbackRecovered) {
-            observedTrace.put("timeBudget.policy.decision", "PIVOT");
-            observedTrace.put("timeBudget.policy.causeClass", "NONE");
-            observedTrace.put("timeBudget.policy.pivotReason", "fallback_route_recovered");
-            observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
-            observedTrace.put("timeBudget.policy.routePath", "primary:fallback");
-        } else {
-            observedTrace.put("timeBudget.policy.decision", "STOP");
-            observedTrace.put("timeBudget.policy.causeClass", "NONE");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    finalPublicCount > 0 ? "sufficient_verified_evidence" : "direct_verified_answer");
-            if (finalPublicCount > 0) {
-                observedTrace.put("timeBudget.policy.userNoticeCode", "EVIDENCE_READY");
-            }
-            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
-        }
+        TimeBudgetPivotPolicy.populateVerifiedFallbackFacts(observedTrace, finalPublicCount, ragUsed, elapsedMs);
     }
 
     private static Map<String, Set<PublicEvidenceOrigin>> promotedSourcesByMarker(Object rawPromotedPublic) {

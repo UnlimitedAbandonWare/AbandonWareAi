@@ -143,13 +143,22 @@ def validate_task(task):
             issues.append("difficulty must be low|medium|high")
         else:
             norm["difficulty"] = d
+    _copy_session_metadata(t, norm, issues)
+    return norm, issues
+
+
+def _copy_session_metadata(t, norm, issues):
     session_key = t.get("orchestration_session")
     if session_key is not None:
         if not isinstance(session_key, str) or not re.fullmatch(r"[a-f0-9]{24}", session_key):
             issues.append("invalid orchestration session key")
         else:
             norm["orchestration_session"] = session_key
-    return norm, issues
+    if __package__:
+        from .devin_plan_tools import copy_metadata
+    else:
+        from devin_plan_tools import copy_metadata
+    copy_metadata(t, norm, issues)
 
 
 def _paths_overlap(a, b):
@@ -328,8 +337,12 @@ def _delegate_argv(task, dry_run=False, force=False):
         argv += ["--accept", a]
     for p in task["allowed_paths"]:
         argv += ["--allow", p]
-    if task.get("context"):
-        argv += ["--context", task["context"]]
+    if __package__:
+        from .devin_plan_tools import handoff_context
+    else:
+        from devin_plan_tools import handoff_context
+    if context := handoff_context(task, MAX_CONTEXT_BYTES):
+        argv += ["--context", context]
     if task.get("model"):
         argv += ["--model", str(task["model"])]
     if task.get("priority") is not None:

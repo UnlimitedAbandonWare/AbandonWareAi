@@ -68,7 +68,18 @@ $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $userId = $identity.Name
 
 $actionArg = '-B "{0}" tick' -f $worker
-$existing = Get-ScheduledTask -TaskPath $TaskDir -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($Target -eq 'dev') {
+    try {
+        $existing = Get-ScheduledTask -TaskPath $TaskDir -TaskName $TaskName -ErrorAction Stop
+    } catch {
+        if ($_.FullyQualifiedErrorId -notmatch '^CmdletizationQuery_NotFound(?:_TaskName)?,Get-ScheduledTask$') {
+            throw 'LOOKUP_FAILED: chat refresh task identity unavailable'
+        }
+        $existing = $null
+    }
+} else {
+    $existing = Get-ScheduledTask -TaskPath $TaskDir -TaskName $TaskName -ErrorAction SilentlyContinue
+}
 
 function ConvertTo-CanonicalPath([string]$Value) {
     if ($null -eq $Value) { return '' }
@@ -78,12 +89,51 @@ function ConvertTo-CanonicalText([string]$Value) {
     if ($null -eq $Value) { return '' }
     return ($Value -replace '\s+', ' ').Trim().Replace('/', '\').ToLowerInvariant()
 }
-function Test-ExpectedTask($Task) {
+function Test-WindowlessChatAction($Task, $Action) {
+    if ($Target -ne 'dev' -or $Task.TaskPath -ne '\' -or $Task.TaskName -ne $TaskName) { return $false }
+    $venv = Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\venv'
+    $child = Join-Path $venv 'Scripts\pythonw.exe'
+    $entry = Join-Path $rootPath 'scripts\windowless_task.py'
+    $expected = '-I -S -B "{0}" "{1}" {2}' -f $entry, $child, $actionArg
+    if ($Action.Arguments -cne $expected) { return $false }
+    try {
+        $triggers = @($Task.Triggers)
+        if ($triggers.Count -ne 1 -or $triggers[0].Repetition.Interval -ne 'PT1M' -or
+            $Task.Settings.MultipleInstances -ne 'IgnoreNew' -or $Task.Settings.ExecutionTimeLimit -ne 'PT45M') {
+            return $false
+        }
+        $uv = Join-Path $env:APPDATA 'uv\python'
+        $homes = @(Get-Content -LiteralPath (Join-Path $venv 'pyvenv.cfg') -Encoding UTF8 |
+            ForEach-Object { if ($_ -match '^home\s*=\s*(.+?)\s*$') { $Matches[1] } })
+        if ($homes.Count -ne 1 -or [IO.Path]::GetDirectoryName($homes[0]) -ine $uv) { return $false }
+        $base = Get-Item -LiteralPath $homes[0]
+        if ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            if ($base.LinkType -ne 'Junction' -or @($base.Target).Count -ne 1) { return $false }
+            $dest = [string](@($base.Target)[0])
+            if ([IO.Path]::GetDirectoryName($dest) -ine $uv) { return $false }
+            $base = Get-Item -LiteralPath $dest
+        }
+        if ($base.Name -notlike 'cpython-*' -or ($base.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        $gui = Join-Path $base.FullName 'pythonw.exe'
+        if ($Action.Execute -ine $gui) { return $false }
+        foreach ($path in @($gui, $child, $entry, (Join-Path $rootPath 'scripts\owned_windows_process.py'))) {
+            $item = Get-Item -LiteralPath $path
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
+function Test-ExpectedTask($Task, [switch]$Windowless) {
     $actions = @($Task.Actions)
     if ($actions.Count -ne 1 -or $null -eq $actions[0]) { return $false }
     $a = $actions[0]
-    if ((ConvertTo-CanonicalPath $a.Execute) -ne (ConvertTo-CanonicalPath $pythonw)) { return $false }
-    if ((ConvertTo-CanonicalText $a.Arguments) -ne (ConvertTo-CanonicalText $actionArg)) { return $false }
+    if ($Windowless) {
+        if (-not (Test-WindowlessChatAction $Task $a)) { return $false }
+    } else {
+        if ((ConvertTo-CanonicalPath $a.Execute) -ne (ConvertTo-CanonicalPath $pythonw)) { return $false }
+        if ((ConvertTo-CanonicalText $a.Arguments) -ne (ConvertTo-CanonicalText $actionArg)) { return $false }
+    }
     if ((ConvertTo-CanonicalPath $a.WorkingDirectory) -ne (ConvertTo-CanonicalPath $rootPath)) { return $false }
     if ($Task.Principal.RunLevel -ine 'Limited') { return $false }
     if ($Task.Principal.LogonType -ine 'Interactive') { return $false }
@@ -98,6 +148,13 @@ function Test-ExpectedTask($Task) {
     } catch {
         return $false
     }
+}
+
+if ($Target -eq 'dev' -and $existing -and (Test-ExpectedTask $existing -Windowless)) {
+    if ($Uninstall) { exit 3 }
+    $result = if ($WhatIf) { 'WHATIF' } else { 'CONFIRMED' }
+    Write-Output "$result WINDOWLESS $TaskName identity only; task and baseline untouched"
+    exit 0
 }
 
 if ($Uninstall) {

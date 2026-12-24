@@ -11,7 +11,8 @@
   const CODEX_MODES = new Set(['live', 'cached', 'indexed', 'disabled', 'off']);
   const CODEX_CONTROLS = new Set(['auto', 'live', 'indexed', 'off', 'only']);
   const CODEX_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY', 'PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'POLICY_SKIPPED', 'NO_RELEVANT_EVIDENCE']);
-  const LEGACY_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_ERROR', 'AUTH_OR_QUOTA', 'POLICY_SKIPPED']);
+  const LEGACY_REASONS = new Set(['VERIFIED_OK', 'CLIENT_CANCELLED', 'BUDGET_EXHAUSTED', 'PROVIDER_ERROR',
+    'AUTH_OR_QUOTA', 'POLICY_SKIPPED', 'TIMEOUT_OR_BUDGET']);
   const SUBSYSTEM_STATES = new Set(['VERIFIED_OK', 'SKIPPED_BY_POLICY', 'EXECUTED_NO_EVIDENCE', 'EXECUTION_FAILED', 'AUTH_OR_QUOTA_LIMITED', 'RECOVERED_BY_FALLBACK', 'PARTIAL_WITH_RESIDUAL_FAILURE', 'BUDGET_EXHAUSTED', 'PROVIDER_BUSY']);
   const SUBSYSTEM_KEYS = ['overallState', 'legacyWebState', 'codexWebState', 'vectorRagState', 'graphRagState', 'agentOrchState'];
   const CONTRIBUTING_LANES = new Set(['CODEX_WEB', 'LEGACY_WEB', 'OPENAI_WEB', 'VECTOR_RAG', 'GRAPH_RAG', 'LOCAL_DOCS', 'DIRECT_MODEL']);
@@ -238,15 +239,23 @@
     const reason = row.receiptBinding === 'unknown' ? 'unverified'
       : http === 429 || ['RATE_LIMIT', 'RATE_LIMIT_LOCAL'].includes(failure ?? raw) ? 'rate_limit'
       : [401, 403].includes(http) || failure === 'AUTH_OR_CONFIG' ? 'authorization'
-      : ['TIMEOUT', 'TIMEOUT_OR_BUDGET'].includes(failure ?? raw) ? 'timeout'
+      : http >= 500 || failure === 'PROVIDER_ERROR' ? 'provider_error'
+      : failure === 'CLIENT_CANCELLED' ? 'cancelled'
+      : failure === 'BREAKER_OR_COOLDOWN' ? 'cooldown'
+      : failure === 'TIMEOUT_OR_BUDGET' ? 'time_budget'
+      : ['TIMEOUT', 'timeout'].includes(failure ?? raw) ? 'timeout'
       : attempted && row.providerReceiptObserved === false ? 'no_receipt' : null;
-    if (reason && !['SKIPPED', 'CACHE_HIT'].includes(outcome) && !SEARCH_COMPLETED.has(outcome) && reason !== 'no_receipt') {
+    if (reason && !['SKIPPED', 'CACHE_HIT'].includes(outcome) && reason !== 'no_receipt') {
       outcome = reason === 'unverified' ? 'UNKNOWN' : 'FAIL_SOFT';
     }
     const evidenceLevel = outcome === 'CACHE_HIT' ? 'cache_observed'
       : (received ? 'receipt_observed' : (attempted ? 'start_observed' : 'not_observed'));
     return Object.freeze({
-      provider, outcome, reason, evidenceLevel, returnedCount: returned, keptCount: kept, httpStatus: http !== null && http >= 100 ? http : null,
+      provider, outcome, reason, evidenceLevel, returnedCount: returned, keptCount: kept,
+      httpStatus: reason !== 'unverified' && http >= 100 ? http : null,
+      queryHash: reason === 'unverified' || row.queryHash === 'hash:017ad73325fc'
+        ? null : safeToken(row.queryHash, /^hash:[a-f0-9]{12}$/),
+      latencyMs: reason === 'unverified' ? null : observedCount(row.latencyMs),
       cachedCount: outcome === 'CACHE_HIT' ? (observedCount(row.resultCount) ?? returned ?? kept) : null,
       attemptId: safeToken(row.providerAttemptId, /^hash:[a-f0-9]{12}$/),
       countScope: safeToken(row.countScope, /^[A-Za-z0-9_.:-]{1,64}$/)
@@ -268,14 +277,19 @@
       const previous = rows[index];
       if (previous.outcome === row.outcome && previous.evidenceLevel === row.evidenceLevel
           && previous.reason === row.reason
+          && (!previous.queryHash || !row.queryHash || previous.queryHash === row.queryHash)
+          && (previous.httpStatus === row.httpStatus || previous.httpStatus === null || row.httpStatus === null)
           && (previous.returnedCount === row.returnedCount || previous.returnedCount === null || row.returnedCount === null)
           && (previous.keptCount === row.keptCount || previous.keptCount === null || row.keptCount === null)
           && (previous.cachedCount === row.cachedCount || previous.cachedCount === null || row.cachedCount === null)) {
-        rows[index] = Object.freeze({ ...previous, returnedCount: previous.returnedCount ?? row.returnedCount,
+        rows[index] = Object.freeze({ ...previous, httpStatus: previous.httpStatus ?? row.httpStatus,
+          queryHash: previous.queryHash ?? row.queryHash, latencyMs: previous.latencyMs ?? row.latencyMs,
+          returnedCount: previous.returnedCount ?? row.returnedCount,
           keptCount: previous.keptCount ?? row.keptCount, cachedCount: previous.cachedCount ?? row.cachedCount });
       } else {
         rows[index] = Object.freeze({ ...previous, outcome: 'UNKNOWN', reason: 'conflict',
-          evidenceLevel: 'summary_only', returnedCount: null, keptCount: null, cachedCount: null });
+          evidenceLevel: 'summary_only', httpStatus: null, queryHash: null, latencyMs: null,
+          returnedCount: null, keptCount: null, cachedCount: null });
       }
     }
     return Object.freeze(rows);
@@ -283,6 +297,7 @@
 
   function describeSearchRow(row, provisional = false) {
     const failureLabels = { rate_limit: '요청 제한', authorization: '인증·설정 문제', timeout: '시간 초과',
+      provider_error: '제공자 오류', cancelled: '검색 취소', cooldown: '제공자 대기', time_budget: '시간·예산 초과',
       conflict: '검색 기록 충돌', unverified: '검색 기록 연결 확인 불가' };
     const labels = { OK: '검색 완료', TRUE_ZERO: '검색 결과 0건', FILTER_ZERO: '검색 필터 후 0건',
       CACHE_HIT: '검색 캐시 사용', SKIPPED: '검색 미실행', FAIL_SOFT: '검색 오류', UNKNOWN: '검색 결과 확인 불가' };
@@ -296,6 +311,8 @@
       if (row.returnedCount !== null) parts.push('반환 ' + formatObservedCount(row.returnedCount));
       if (row.keptCount !== null) parts.push('필터 후 ' + formatObservedCount(row.keptCount));
     }
+    if (row.queryHash) parts.push('질의 ' + row.queryHash);
+    if (row.latencyMs != null) parts.push(row.latencyMs + ' ms');
     return { provider: SEARCH_PROVIDERS[row.provider], text: parts.join(' · ') };
   }
 
@@ -330,6 +347,26 @@
     return Object.freeze(base);
   }
 
+  function searchObservationNote(prior, fields, rows, requested) {
+    const trace = fields?.executionTrace;
+    const omitted = observedCount(trace?.facts?.['search.receipts.omittedCount']);
+    const compacted = trace?.facts?.['search.receipts.compacted'] === true;
+    if (omitted) return '저장 한도로 검색 기록 ' + omitted + '건 생략';
+    if (compacted) return '저장 한도로 검색 기록 축약';
+    if (!Array.isArray(trace?.searches)) {
+      if (prior?.authoritative) return prior.observationNote;
+      if (rows.length) return '잠정 관측 · 최종 검색 기록 미확인';
+    } else if (!rows.length) {
+      const count = prior?.rows?.length || (Array.isArray(fields.searchProviders)
+        ? projectSearchRows(fields.searchProviders).length : 0);
+      if (count) return '최종 제공자 기록 없음 · 앞선 ' + (prior?.authoritative ? '' : '잠정 ') + '관측 ' + count + '건';
+      if (prior?.authoritative && prior.observationNote) return prior.observationNote;
+    }
+    if (rows.length || !trace || requested === false) return null;
+    if (trace.facts?.['chat.subsystem.legacyWebState'] === 'SKIPPED_BY_POLICY') return '기존 웹 검색은 정책에 따라 생략';
+    return requested === true ? '제공자 응답 기록 미관측' : null;
+  }
+
   function projectWebLane(prev, fields, requested) {
     const facts = fields?.executionTrace?.facts;
     const codex = projectCodexWeb(prev?.lanes?.web?.codex, facts);
@@ -360,6 +397,7 @@
     }
     return Object.freeze({
       requested, outcome, evidenceLevel, isMultipleAttempts, authoritative,
+      observationNote: searchObservationNote(prior, fields, rows, requested),
       rows: Object.freeze(rows), codex
     });
   }
@@ -379,7 +417,10 @@
     if (att === null || res === null || (completed && (raw === null || kept === null))) {
       return { issue: 'INVALID_RECEIPT' };
     }
-    if (outcome === 'UNKNOWN') return { issue: 'UNKNOWN_OUTCOME' };
+    if (outcome === 'UNKNOWN') {
+      if (res > att || row.rawMatchCount != null || row.keptCount != null) return { issue: 'INVALID_RECEIPT' };
+      return { id: row.executionId, outcome, raw: null, kept: null, att, res, sig: `UNKNOWN:${att}:${res}` };
+    }
     if ((!completed && !['ERROR', 'NOT_RUN'].includes(outcome)) || res > att
         || (completed && (kept > raw || res === 0 || res !== att))
         || (outcome === 'OK' && kept <= 0) || (outcome === 'ZERO' && (raw !== 0 || kept !== 0))
@@ -390,8 +431,25 @@
     return { id: row.executionId, outcome, raw, kept, sig: `${outcome}:${att}:${res}:${raw}:${kept}` };
   }
 
-  function projectVectorLane(prev, fields, requested) {
+  function projectVectorLane(prev, fields, requested, restored) {
     if (!hasOwn(fields, 'vectorRetrievals')) {
+      if (restored && hasOwn(fields, 'executionTrace')) {
+        // History contains only request-bound numeric pairs. Never borrow a prior live lane.
+        const saved = fields?.executionTrace?.facts?.['vector.store.operations.v1'];
+        const usable = requested !== false && Array.isArray(saved) && saved.length > 0 && saved.length <= 32
+          && saved.every(row => observedCount(row?.attempts) !== null && observedCount(row?.responses) !== null
+            && row.responses > 0 && row.responses <= row.attempts && row.attempts <= 1000000);
+        const single = usable && saved.length === 1 ? saved[0] : null;
+        return Object.freeze({
+          requested, outcome: requested === false ? 'DISABLED_BY_REQUEST' : usable ? 'UNKNOWN' : 'NOT_OBSERVED',
+          evidenceLevel: usable ? 'summary_only' : 'not_observed', hasConflict: false,
+          receiptIssues: Object.freeze(usable ? ['UNKNOWN_OUTCOME'] : []), historyWithoutCounts: !usable,
+          storeAttempts: single?.attempts ?? null, storeResponses: single?.responses ?? null,
+          storeOperations: usable && !single ? Object.freeze(saved.map(({ attempts, responses }) =>
+            Object.freeze({ attempts, responses }))) : undefined,
+          returnedCount: null, keptCount: null
+        });
+      }
       const cur = prev?.lanes?.vector;
       return cur ? Object.freeze({ ...cur, requested }) : Object.freeze({
         requested, outcome: requested === false ? 'DISABLED_BY_REQUEST' : 'NOT_OBSERVED',
@@ -408,6 +466,7 @@
         issues.add(r.issue);
         continue;
       }
+      if (r.outcome === 'UNKNOWN') issues.add('UNKNOWN_OUTCOME');
       if (conflicts.has(r.id)) continue;
       if (seen.has(r.id) && seen.get(r.id).sig !== r.sig) {
         conflicts.add(r.id);
@@ -419,12 +478,18 @@
     const valid = [...seen.values()];
     const first = valid[0] || null;
     const hasConflict = conflicts.size > 0;
+    const verifiedIO = requested !== false && !hasConflict && issues.size === 1 && issues.has('UNKNOWN_OUTCOME')
+      && valid.length > 0 && valid.every(r => r.outcome === 'UNKNOWN' && r.res > 0);
+    const partial = verifiedIO && valid.length === 1;
     const outcome = requested === false ? 'DISABLED_BY_REQUEST'
       : (hasConflict ? 'UNKNOWN' : (first?.outcome || (issues.size ? 'UNKNOWN' : 'NOT_OBSERVED')));
     const evidenceLevel = ['OK', 'ZERO', 'FILTER_ZERO'].includes(outcome) ? 'receipt_observed'
       : (list.length ? 'summary_only' : 'not_observed');
     return Object.freeze({
       requested, outcome, evidenceLevel, hasConflict, receiptIssues: Object.freeze([...issues]),
+      storeOperations: verifiedIO && valid.length > 1 ? Object.freeze(valid.map(r =>
+        Object.freeze({ attempts: r.att, responses: r.res }))) : null,
+      storeAttempts: partial ? first.att : null, storeResponses: partial ? first.res : null,
       returnedCount: valid.length === 1 && !hasConflict ? first.raw : null,
       keptCount: valid.length === 1 && !hasConflict ? first.kept : null
     });
@@ -978,11 +1043,12 @@
     const route = projectRoute(base, fields);
     const planStages = projectPlanStages(base, fields);
     const subsystems = projectSubsystems(base, fields);
-    const webReq = hasOwn(fields, 'webRequested') ? (typeof fields.webRequested === 'boolean' ? fields.webRequested : null) : base?.lanes?.web?.requested ?? null;
-    const ragReq = hasOwn(fields, 'ragRequested') ? (typeof fields.ragRequested === 'boolean' ? fields.ragRequested : null) : base?.lanes?.vector?.requested ?? null;
+    const facts = fields?.executionTrace?.facts;
+    const webReq = requestedFlag(facts?.['chat.request.useWebSearch'], fields, 'webRequested', base?.lanes?.web?.requested);
+    const ragReq = requestedFlag(facts?.['chat.request.useRag'], fields, 'ragRequested', base?.lanes?.vector?.requested);
     const lanes = Object.freeze({
       web: projectWebLane(base, fields, webReq),
-      vector: projectVectorLane(base, fields, ragReq),
+      vector: projectVectorLane(base, fields, ragReq, options?.restored),
       graph: projectGraphLane(base, fields, subsystems, route)
     });
     const comp = projectCompression(base, summary, fields);
@@ -1009,6 +1075,12 @@
     });
     const liveSignal = options?.rebind ? mergedLiveSignal(null, {}, fields) : mergedLiveSignal(base?.blockAssembly, summary, fields);
     return Object.freeze({ ...projected, blockAssembly: projectBlockAssembly(projected, liveSignal) });
+  }
+
+  function requestedFlag(recorded, fields, key, previous) {
+    if (typeof recorded === 'boolean') return recorded;
+    if (hasOwn(fields, key)) return typeof fields[key] === 'boolean' ? fields[key] : null;
+    return previous ?? null;
   }
 
   return Object.freeze({

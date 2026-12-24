@@ -9,6 +9,142 @@ from unittest.mock import patch
 import git_shared_context as context
 
 
+class GitStageTests(unittest.TestCase):
+    def test_reconcile_refreshes_missing_guidance_once_without_bypassing_approval(self):
+        branch, sha, parent = context.WORK_BRANCH, "a" * 40, "b" * 40
+        paths = {path: "c" * 40 for path, _ in context.INDEX_LINKS}
+        with patch.object(context, "inventory", return_value=(paths, 0)), patch.object(context, "resolve", return_value=None):
+            files, meta = context.build(Path("."), branch, sha, "published", {}, {}, "PASS",
+                                        time.monotonic(), validator=sha)
+
+        def read(root, command, spec):
+            self.assertEqual(command, "show")
+            return files[spec.split(":", 1)[1]]
+
+        def reconcile():
+            return context.publish(Path("."), branch, "origin", time.monotonic(), reconcile=True)
+
+        with patch.multiple(context, git=read, resolve=lambda *_: "d" * 40,
+                            approved_remote=lambda *a, **kw: None, ensure_object=lambda *a, **kw: None,
+                            remote_head=lambda root, name, ref: parent if "ai-context/" in ref else sha,
+                            verify_metadata_history=lambda *_: None, metadata_tree=lambda *_: files), \
+                patch.object(context.os, "environ", {}):
+            self.assertEqual(reconcile()["result"], "unchanged")
+            files["INDEX.md"] = b"".join(line for line in files["INDEX.md"].splitlines(True)
+                                         if not line.startswith(b"5. Return corrections"))
+            files["CHECKPOINT.json"] = context.encoded(dict(meta, indexSha256=context.digest(files["INDEX.md"])))
+            with self.assertRaisesRegex(context.ContextError, "publication-approval-absent"):
+                reconcile()
+
+    def test_migration_validates_parent_links_using_its_own_scope(self):
+        extra = ("docs/kb/extra.md", "Future reference")
+        paths = {path: "c" * 40 for path, _ in (*context.INDEX_LINKS, extra)}
+        with patch.object(context, "inventory", return_value=(paths, 0)), patch.object(context, "resolve", return_value=None):
+            files, _ = context.build(Path("."), context.WORK_BRANCH, "a" * 40, "published",
+                                     {}, {}, "PASS", time.monotonic(), validator="b" * 40)
+        self.assertNotIn(extra[0].encode(), files["INDEX.md"])
+        with patch.object(context, "SCOPE_VERSION", 5), patch.object(context, "INDEX_LINKS", (*context.INDEX_LINKS, extra)):
+            _, previous = context.load_previous(*(files[k] for k in context.SNAPSHOT_FILES),
+                                                context.WORK_BRANCH, "published", files["INDEX.md"])
+        self.assertIn(extra[0], previous)
+        self.assertIn(b".ai-context/OPERATIONS.md", files["INDEX.md"].split(b"- [Reviewed")[0])
+
+    def test_publication_requires_all_seven_pinned_references(self):
+        sha = "a" * 40
+        refs = [f"- [link]({context.REPO}/blob/{sha}/{path})\n".encode() for path, _ in context.INDEX_LINKS]
+        self.assertEqual(len(refs), 7)
+        self.assertTrue(context.complete_references(b"".join(refs), sha))
+        for missing in refs:
+            with self.subTest(missing=missing):
+                self.assertFalse(context.complete_references(b"".join(refs).replace(missing, b""), sha))
+        self.assertFalse(context.complete_references(b"".join(refs), "b" * 40))
+
+    def test_checkpoint_rejects_rehashed_mixed_snapshots_and_missing_digests(self):
+        branch, sha, validator = context.WORK_BRANCH, "a" * 40, "b" * 40
+        with patch.object(context, "inventory", return_value=({".ai-context/MEMORY.md": "c" * 40}, 0)), \
+                patch.object(context, "resolve", return_value=None):
+            files, meta = context.build(Path("."), branch, sha, "published", {}, {}, "PASS",
+                                        time.monotonic(), validator=validator)
+        def load(checkpoint, latest=files["LATEST.md"], entry=files["INDEX.md"]):
+            return context.load_checkpoint(context.encoded(checkpoint), files["SOURCE_MAP.json"],
+                                           files["DELTA.json"], latest, branch, "published", entry)
+        self.assertEqual(load(meta), meta)
+        for key in ("latestSha256", "indexSha256"):
+            with self.subTest(missing=key), self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+                load({k: v for k, v in meta.items() if k != key})
+        for original in (branch, sha, validator):
+            latest = files["LATEST.md"].replace(original.encode(), b"d" * 40)
+            with self.subTest(mixed=original), self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+                load(dict(meta, latestSha256=context.digest(latest)), latest=latest)
+        entry = files["INDEX.md"].replace(sha.encode(), b"d" * 40)
+        with self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+            load(dict(meta, indexSha256=context.digest(entry)), entry=entry)
+        extra = b"- prepared source: [contradiction](unverified)\n" + files["LATEST.md"]
+        with self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+            load(dict(meta, latestSha256=context.digest(extra)), latest=extra)
+        for entry in (f"({context.REPO}/tree/{branch})".encode(), files["INDEX.md"].split(b"- [Reviewed")[0]):
+            with self.subTest(truncated=len(entry)), self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+                context.load_previous(context.encoded(dict(meta, indexSha256=context.digest(entry))),
+                                      files["SOURCE_MAP.json"], files["DELTA.json"], files["LATEST.md"],
+                                      branch, "published", entry)
+
+    def test_checkpoint_rejects_missing_memory_hub_or_feed_even_after_rehash(self):
+        paths = ("docs/kb/GITHUB_MEMORY_HUB.ko.md", "docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md")
+        inventory = {path: "c" * 40 for path in paths}
+        with patch.object(context, "inventory", return_value=(inventory, 0)), \
+                patch.object(context, "resolve", return_value=None):
+            files, meta = context.build(Path("."), context.WORK_BRANCH, "a" * 40, "prepared",
+                                        {}, {}, "NOT_RUN", time.monotonic())
+        for path in paths:
+            entry = b"".join(line for line in files["INDEX.md"].splitlines(True) if path.encode() not in line)
+            checkpoint = context.encoded(dict(meta, indexSha256=context.digest(entry)))
+            with self.subTest(missing=path), self.assertRaisesRegex(context.ContextError, "invalid-checkpoint"):
+                context.load_previous(checkpoint, files["SOURCE_MAP.json"], files["DELTA.json"],
+                                      files["LATEST.md"], context.WORK_BRANCH, "prepared", entry)
+
+    def test_same_source_scope_upgrade_cannot_be_reversed_by_older_validator(self):
+        branch, sha = context.WORK_BRANCH, "a" * 40
+        hub = "docs/kb/GITHUB_MEMORY_HUB.ko.md"
+        with tempfile.TemporaryDirectory() as temp, patch.object(context, "resolve", return_value=sha), \
+                patch.object(context, "git") as git, patch.object(context, "inventory") as inventory:
+            root = Path(temp)
+            output = root / "snapshot.json"
+            git.return_value.returncode = 0
+            inventory.return_value = ({".ai-context/MEMORY.md": "b" * 40}, 0)
+            with patch.object(context, "SCOPE_VERSION", 3):
+                context.local(root, branch, output, time.monotonic())
+            self.assertNotIn(hub, json.loads(output.read_bytes())["INDEX.md"])
+            inventory.return_value = ({".ai-context/MEMORY.md": "b" * 40, hub: "c" * 40}, 0)
+            result = context.local(root, branch, output, time.monotonic())
+            self.assertEqual(result["previousSourceSha"], sha)
+            self.assertEqual(result["scopeVersion"], context.SCOPE_VERSION)
+            good = output.read_bytes()
+            self.assertIn(f"/blob/{sha}/{hub}", json.loads(good)["INDEX.md"])
+            with patch.object(context, "SCOPE_VERSION", 3):
+                with self.assertRaisesRegex(context.ContextError, "newer-context-scope"):
+                    context.local(root, branch, output, time.monotonic())
+            self.assertEqual(output.read_bytes(), good)
+            self.assertEqual(context.local(root, branch, output, time.monotonic())["result"], "unchanged")
+
+    def test_option_prefixed_failures_are_distinct_and_redacted(self):
+        cases = [
+            (("-c", "fetch.negotiationAlgorithm=noop", "fetch", "--stdin", "origin"),
+             "missing-source-blobs"),
+            (("-c", "core.fileMode=false", "diff-index", "--quiet", "HEAD"),
+             "publication-guard"),
+            (("-c", "core.hooksPath=.githooks", "-c", "publish.allowRef=private",
+              "push", "origin", "private"), "context-push"),
+        ]
+        with patch.object(context.subprocess, "run") as run:
+            run.return_value.returncode = 128
+            run.return_value.stderr = b"private path and remote URL"
+            for args, stage in cases:
+                with self.subTest(stage=stage), self.assertRaises(context.ContextError) as exc:
+                    context.git(Path("."), *args)
+                self.assertEqual(str(exc.exception), f"git-{stage}-exit-128")
+                self.assertEqual(exc.exception.receipt, {})
+
+
 class SharedContextTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -63,6 +199,23 @@ class SharedContextTests(unittest.TestCase):
         with patch.object(context, "inventory", side_effect=AssertionError):
             self.assertEqual(self.refresh()["result"], "unchanged")
         self.assertEqual(first, self.output.read_bytes())
+
+    def test_ancestry_error_keeps_last_known_snapshot(self):
+        self.refresh()
+        previous = self.output.read_bytes()
+        self.write(self.file, "def newer():\n    pass\n")
+        self.commit("newer")
+        original = context.git
+
+        def fail_ancestry(root, *args, **kwargs):
+            if args[0] == "merge-base":
+                return context.subprocess.CompletedProcess(args, 128)
+            return original(root, *args, **kwargs)
+
+        with patch.object(context, "git", side_effect=fail_ancestry):
+            with self.assertRaisesRegex(context.ContextError, "source-ancestry-unavailable"):
+                self.refresh()
+        self.assertEqual(previous, self.output.read_bytes())
 
     def test_missing_event_rename_delete_and_rewrite(self):
         self.refresh()

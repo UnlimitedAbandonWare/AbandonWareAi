@@ -23,6 +23,22 @@ class StandardPromptBuilderIdentityFallbackTest {
     }
 
     @Test
+    void citableCompanyEvidencePromptsAnIdentityFirstAndKeepsHomonymsSeparate() {
+        String query = "그런데 아틀라스 랩은 어떤 회사야?";
+        String source = "https://example.org/about";
+        var web = Content.from(TextSegment.from("아틀라스랩은 산업용 센서를 만드는 회사입니다.",
+                Metadata.from(Map.of("url", source))));
+        var citation = new RagEvidenceMetadata("W1", "WEB", "About", source, null, null, null, null, null, null);
+        var context = PromptContext.builder().userQuery(query).ragEnabled(true).web(List.of(web))
+                .evidence(List.of(citation)).build();
+
+        assertThat(builder.buildInstructions(context))
+                .contains("first sentence", "main business", "homonymous companies", "directly supporting");
+        assertThat(builder.buildInstructions(context.toBuilder().evidence(List.of()).build()))
+                .doesNotContain("homonymous companies");
+    }
+
+    @Test
     void unresolvedEntityWithoutEvidenceOverridesGeneralBackgroundAllowance() {
         var ctx = PromptContext.builder()
                 .userQuery("Hebi가 뭐냐?")

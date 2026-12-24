@@ -32,6 +32,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!window.__omitSmokeTrace) {
       const det = document.createElement('details');
       det.setAttribute('data-chat-mechanism', '1');
+      det.open = !window.__closeSmokeTrace;
       det.innerHTML = '<summary>Execution Trace</summary><div data-chat-execution-trace>실제 모델 mock-1</div>';
       cw.appendChild(det);
     }
@@ -165,8 +166,8 @@ await nodeTest('4. a prior answer trace cannot verify a new answer with no trace
   const { server, base } = await startServer({
     '/chat': richHtml({ inline: `<script>
 window.__omitSmokeTrace = true;
-document.querySelector('#chatWindow').innerHTML = '<div data-stream-started-at="1"></div>' +
-  '<details data-chat-mechanism><summary>Earlier Trace</summary><div data-chat-execution-trace>earlier model</div></details>';
+document.querySelector('#chatWindow').innerHTML = '<div class="message assistant" data-stream-started-at="1"></div>' +
+  '<details data-chat-mechanism open><summary>Earlier Trace</summary><div data-chat-execution-trace>earlier model</div></details>';
 </script>` }),
     '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
     '/js/chat-trace-ui.js': TRACE_JS, '/js/chat-progress-view.js': PROG_JS,
@@ -177,6 +178,22 @@ document.querySelector('#chatWindow').innerHTML = '<div data-stream-started-at="
     assert.equal(r.chatSmoke.signal, 'answer-rendered');
     assert.equal(r.verdict, 'FAIL');
     assert.ok(r.errors.includes('chat_smoke_trace_missing'), JSON.stringify(r.errors));
+  } finally { server.close(); }
+});
+
+await nodeTest('a closed fresh trace fails smoke before any interaction', async () => {
+  const { server, base } = await startServer({
+    '/chat': richHtml({ inline: '<script>window.__closeSmokeTrace = true;</script>' }),
+    '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES,
+    '/js/chat-trace-ui.js': TRACE_JS, '/js/chat-progress-view.js': PROG_JS,
+    '/api/chat/ui-heartbeat': Buffer.from(JSON.stringify({ statusBand: 'OK' })),
+  });
+  try {
+    const result = await verifyChatPage(opts(base, { chatSmoke: true }));
+    assert.equal(result.chatSmoke.signal, 'answer-rendered');
+    assert.equal(result.chatSmoke.traceVerified, false);
+    assert.ok(result.errors.includes('chat_smoke_trace_not_default_open'), JSON.stringify(result.errors));
+    assert.equal(result.verdict, 'FAIL');
   } finally { server.close(); }
 });
 

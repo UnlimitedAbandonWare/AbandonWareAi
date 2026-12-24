@@ -125,22 +125,39 @@ def _normalize_candidate(item: dict | str) -> dict:
 
 
 def _infer_capability(task: dict) -> str:
+    if __package__:
+        from .devin_plan_tools import CAPABILITIES
+    else:
+        from devin_plan_tools import CAPABILITIES
+
     explicit = str(task.get("capability") or "").strip()
-    if explicit:
+    if explicit in CAPABILITIES:
         return explicit
     surface = str(task.get("surface") or "").strip().lower()
-    text = f"{task.get('goal') or ''} {surface}".lower()
-    if surface in ("browser", "ui", "chat-ui") or any(
-        w in text for w in ("playwright", "browser", "computer use", "ui verify", "screenshot", "dom")
-    ):
+    text = str(task.get("goal") or "").lower()
+    text = re.sub(r"(?<![\w.-])(?:https?://)?github\.com/[^\s]+", " github ", text)
+    text = re.sub(r"""[\x60"“'][^\x60"”']*[\x60"”']|(?<!\S)[\w.-]+(?:[/\\][\w.-]*)+""", " ", text)
+    text = re.sub(r"(?:\bbranch|브랜치|--ref|--branch)(?:\s+|\s*[:=]\s*)[a-z0-9_./-]+", " ", text)
+    if surface in ("browser", "ui", "chat-ui") or re.search(
+            r"\b(?:playwright|computer use|ui verify|screenshot|dom)\b|브라우저에서|browser로"
+            r"|\b(?:in|open|using|with) (?:a |the )?browser\b|\bbrowser (?:verify|test|check)\b", text):
         return "browser_verify"
-    if any(w in text for w in ("official doc", "openai doc", "deepwiki", "api doc", "공식 문서")):
+    if re.search(r"(?<![a-z0-9_-])github(?![a-z0-9_-])|깃허브|\bgh (?:pr|api|repo)\b", text):
+        return "github"
+    if re.search(r"report format|보고서\s*형식|--report\b", text):
+        return "report_format"
+    if re.search(r"(?:read|review|inspect).*report|보고서.*(?:읽|확인)", text):
+        return "report_read"
+    if re.search(r"(?:run[-_ ]?ids?|실행\s*id).*(?:status|result|결과|조회)", text):
+        return "run_result"
+    if re.search(r"\b(?:official docs?|openai docs?|deepwiki|api docs?)\b|공식 문서", text):
         return "search_docs"
-    if any(w in text for w in ("web search", "exa", "웹서치", "웹 검색")):
+    if re.search(r"\b(?:web search|search the web|exa)\b|웹서치|웹 검색", text):
         return "search_web"
-    if any(w in text for w in ("root cause", "architect", "cross-verify", "adversarial", "sol-2", "설계")):
+    if re.search(r"\b(?:root cause|architect|cross-verify|adversarial|sol-2)\b|설계", text):
         return "architecture_judge"
-    if any(w in text for w in ("script", "benchmark", "runner", "powershell", "python")):
+    if re.search(r"\b(?:run|execute|invoke)\b.*\b(?:scripts?|benchmark|runner|powershell|python)\b"
+                 r"|(?:스크립트|파이썬|벤치마크).*(?:실행|돌려)", text):
         return "script_exec"
     if str(task.get("access") or "").lower() == "edit":
         return "code_edit"
@@ -390,7 +407,10 @@ def resolve_tool_route(task: dict, registry=None, health_snapshot: dict | None =
     scope = str(task.get("access") or "read-only")
     candidates, registry_backed = _load_registry_candidates(cap, scope=scope, registry=registry)
     usage = {}
-    if history and ("toolUsage" in history or "toolEvents" in history):
+    if history and "preparedUsage" in history:
+        from tool_usage_history import usage_rank
+        usage = history["preparedUsage"]
+    elif history and ("toolUsage" in history or "toolEvents" in history):
         from tool_usage_history import usage_index, usage_rank
         usage = usage_index(history)
     eligible_rows: list[dict] = []

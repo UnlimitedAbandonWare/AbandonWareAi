@@ -126,6 +126,13 @@ public class ChatUiViewConfig {
                 html = renderModelSettingsHtml(html, model, request);
             } else if ("templates/index.html".equals(path) || "templates/dashboard.html".equals(path)) {
                 html = html.replace("        <!-- CSRF_INPUT -->", csrfHiddenInput(model, request));
+                if ("templates/index.html".equals(path)
+                        && !Boolean.TRUE.equals(model.get("learningOpsDiagnosticsReadAllowed"))) {
+                    var document = Jsoup.parse(html);
+                    document.outputSettings().prettyPrint(false);
+                    document.select("[data-learning-ops-admin]").remove();
+                    html = document.outerHtml();
+                }
             } else if ("templates/settings.html".equals(path)) {
                 var document = Jsoup.parse(html);
                 document.outputSettings().prettyPrint(false);

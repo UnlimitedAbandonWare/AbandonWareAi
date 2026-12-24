@@ -106,6 +106,9 @@ def check_git_experience(root, ask, targets):
         mod = _mod("git_experience_recall")
         if mod is None:
             return None
+        need_lookup = getattr(mod, "startup_recall_needed", None)
+        if need_lookup is not None and not need_lookup(ask, targets):
+            return None
         digest = mod.recall(root, ask=ask, targets=targets, limit=3,
                             max_bytes=GIT_EXPERIENCE_MAX_BYTES)
         if isinstance(digest, dict) and digest:
@@ -670,6 +673,13 @@ def collect_report(args):
     warns = [n for n, c in checks.items()
              if n != "env" and c.get("status") == "warn"]
     spring_cycle = check_spring_cycle(args.ask, targets)
+    prior = None
+    if args.for_agent == "codex" and os.environ.get("CODEX_THREAD_ID"):
+        try:
+            from awx_local_work_memory import lookup
+            prior = lookup(root, targets)
+        except Exception:
+            prior = "HOLD: local-memory-lookup"
     model_stamina = check_model_stamina(
         codex_home,
         active_model=getattr(args, "active_model", None),
@@ -679,6 +689,7 @@ def collect_report(args):
                 "%Y-%m-%d %H:%M:%S KST"),
             "root": str(root), "ask": _clip(args.ask, CAP) if args.ask else args.ask, "targets": targets,
             "checks": checks, "warnChecks": warns,
+            **({"localMemoryContext": prior} if prior else {}),
             **({"modelStamina": model_stamina} if model_stamina else {}),
             **({"gitExperience": experience} if experience else {}),
             **({"gitCycle": git_cycle} if git_cycle else {}),
@@ -697,6 +708,8 @@ def render_compact(rep):
              "preflight   verdict=%s status=%s warns=%s" % (
                  pre.get("verdict") or "?", pre.get("status"),
                  ",".join(pre.get("warnChecks") or []) or "-")]
+    if rep.get("localMemoryContext"):
+        lines[0] += " | " + rep["localMemoryContext"]
     tp = pre.get("toolPick") or {}
     lines.append("tool-pick   intent=%s skill=%s src=%s exec=%s | run: %s" % (
         _clip(tp.get("intent") or "-", 24),
@@ -981,7 +994,7 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
         mod_pick = _mod("dot_tool_pick")
         if mod_pick is not None:
             try:
-                pick = mod_pick.pick(Path(root), str(ask)[:512], for_agent=for_agent, uaw_cached_only=True)
+                pick = mod_pick.pick(Path(root), str(ask), for_agent=for_agent, uaw_cached_only=True)
                 vp_mod = _mod("vibe_preflight")
                 if vp_mod is not None:
                     digest = vp_mod.tool_pick_route(pick)
@@ -989,10 +1002,18 @@ def collect_hook_snapshot(root, codex_home, targets, hook_mode, ask=None, for_ag
                         "intent": digest.get("intent") or "-",
                         "skill": digest.get("skill") or "none",
                         "routeSource": digest.get("routeSource") or "none",
+                        "scopeStatus": (pick.get("preflight") or {}).get("status"),
+                        "checks": [item["intent"] for item in pick.get("checks", [])],
                     }
             except Exception:
                 route = None
     snap = {"policy": dm, "pack": pack_info, "scopeLease": sl, "memsync": ms, "route": route}
+    if for_agent == "codex" and isinstance(event, dict) and event.get("cwd") and not event.get("agent_id"):
+        try:
+            snap["progress"] = _mod("memsync").project_hint(
+                root, event["cwd"], (ask or "") if hook_mode == "user-prompt" else None)
+        except Exception:
+            snap["progress"] = "HOLD: verify local progress journal before resume"
     stamina = check_model_stamina(codex_home, active_model=active_model, hook_event=event)
     if stamina:
         snap["stamina"] = stamina
@@ -1053,6 +1074,12 @@ def render_hook_payload(hook_mode, snap):
     rt = snap.get("route")
     if isinstance(rt, dict) and hook_mode == "user-prompt":
         fluid.append("route: intent=%s skill=%s src=%s" % (_clip(rt.get("intent") or "-", 24), _clip(rt.get("skill") or "none", 36), rt.get("routeSource") or "none"))
+        if rt.get("scopeStatus") == "held":
+            fluid.append("scope=held")
+        if rt.get("checks"):
+            fluid.append("separate=" + ",".join(rt["checks"]))
+    if snap.get("progress"):
+        fluid.insert(0, snap["progress"])
     stamina = snap.get("stamina")
     if isinstance(stamina, dict) and stamina.get("line"):
         fluid.append(_clip(stamina["line"], 120))

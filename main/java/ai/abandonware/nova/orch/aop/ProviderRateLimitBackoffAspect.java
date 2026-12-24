@@ -189,9 +189,8 @@ public class ProviderRateLimitBackoffAspect {
                         backoff.recordLocalRateLimit(RateLimitBackoffCoordinator.PROVIDER_BRAVE, cooldownMs,
                                 "brave_local_" + st);
                     } else {
-                        // Real server-side signals (429/503): Retry-After preferred + exp backoff + jitter + cap.
-                        backoff.recordRateLimited(RateLimitBackoffCoordinator.PROVIDER_BRAVE, cooldownMs,
-                                "brave_meta_" + st, null);
+                        backoff.recordRateLimitedWithCooldownHint(RateLimitBackoffCoordinator.PROVIDER_BRAVE,
+                                cooldownMs, "brave_meta_" + st);
                     }
                     TraceStore.put("web.brave.cooldown.startedNow", true);
 
@@ -389,12 +388,10 @@ public class ProviderRateLimitBackoffAspect {
         }
     }
 
-    private static void markRateLimitedMeta(String provider, Long retryAfterMs, BraveSearchResult.Status st) {
+    private static void markRateLimitedMeta(String provider, Long cooldownMs, BraveSearchResult.Status st) {
         try {
             TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".rateLimited", true);
-            if (retryAfterMs != null && retryAfterMs > 0L) {
-                TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".retryAfterMs", retryAfterMs);
-            }
+            TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".retryAfterMs", null);
 
             // Canonical skip markers (ops KPI / downstream ladder compatibility)
             TraceStore.put("web." + provider + ".skipped", true);
@@ -402,9 +399,9 @@ public class ProviderRateLimitBackoffAspect {
             TraceStore.put("web.failsoft.rateLimitBackoff." + provider + ".reason", safeStr(reason));
             TraceStore.putIfAbsent("web." + provider + ".skipped.reason", "cooldown");
             TraceStore.putIfAbsent("web." + provider + ".skipped.stage", "aop_backoff");
-            if (retryAfterMs != null && retryAfterMs > 0L) {
-                TraceStore.put("web." + provider + ".skipped.extraMs", retryAfterMs);
-                TraceStore.putIfAbsent("web." + provider + ".cooldownMs", retryAfterMs);
+            if (cooldownMs != null && cooldownMs > 0L) {
+                TraceStore.put("web." + provider + ".skipped.extraMs", cooldownMs);
+                TraceStore.putIfAbsent("web." + provider + ".cooldownMs", cooldownMs);
             }
             TraceStore.put("web." + provider + ".skipped.tsMs", System.currentTimeMillis());
             TraceStore.inc("web." + provider + ".skipped.count");

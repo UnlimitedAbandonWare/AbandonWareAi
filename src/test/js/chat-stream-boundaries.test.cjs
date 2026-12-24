@@ -17,6 +17,73 @@ function functionSource(name) {
 function loadFunctions(context,...names) {
   for(const name of names) vm.runInContext(functionSource(name),context);
 }
+const eventLimitDeclaration=source.match(/^const MAX_SSE_EVENT_UTF8_BYTES = \d+;$/m)?.[0];
+assert.ok(eventLimitDeclaration,'chat.js defines the SSE payload byte limit');
+
+function parserFixture() {
+  const context=vm.createContext({
+    TextEncoder,TextDecoder,
+    streamProtocolError:code=>Object.assign(new Error(code),{streamFailureCode:code}),
+  });
+  vm.runInContext(eventLimitDeclaration,context);
+  loadFunctions(context,'sseFieldValue','createSseEventParser');
+  return context.createSseEventParser();
+}
+
+for(const [label,seed] of [['ASCII','x'],['Korean and emoji','한😀'.repeat(12000)]]) {
+  for(const size of [131071,131072,131073]) {
+    test(`SSE ${label} JSON at ${size} UTF-8 bytes`,()=>{
+      const parser=parserFixture();
+      const initial=JSON.stringify({detail:seed});
+      const data=JSON.stringify({detail:seed+'x'.repeat(size-Buffer.byteLength(initial))});
+      const frame=Buffer.from(`id: 42\r\nevent: trace\r\ndata: ${data}\r\n\r\n`);
+      assert.equal(Buffer.byteLength(data),size);
+      if(size===131073) {
+        assert.throws(()=>parser.push(frame),{streamFailureCode:'sse_event_too_large'});
+        return;
+      }
+      const events=parser.push(frame);
+      assert.equal(events.length,1);
+      assert.equal(events[0].id,'42');
+      assert.equal(events[0].type,'trace');
+      assert.equal(events[0].data,data);
+    });
+  }
+}
+
+test('byte-fragmented UTF-8 and CRLF decode exactly once across SSE frames',()=>{
+  const parser=parserFixture();
+  const data=JSON.stringify({detail:'한글 😀 끝'});
+  const frames=Buffer.from(`id: 42\r\nevent: trace\r\ndata: ${data}\r\n\r\nid: 43\nevent: final\ndata: {"answer":"완료"}\n\n`);
+  const events=[];
+  for(const byte of frames) events.push(...parser.push(Uint8Array.of(byte)));
+  assert.deepEqual(events.map(event=>[event.id,event.type]),[['42','trace'],['43','final']]);
+  assert.equal(events[0].data,data);
+  assert.equal(JSON.parse(events[1].data).answer,'완료');
+});
+
+test('SSE data join includes the newline separator in its byte count',()=>{
+  for(const extra of [0,1]) {
+    const parser=parserFixture();
+    assert.equal(parser.push(Buffer.from('data: '+'a'.repeat(131070)+'\n')).length,0);
+    const next=Buffer.from('data: '+'b'.repeat(1+extra)+'\n\n');
+    if(extra===0) assert.equal(Buffer.byteLength(parser.push(next)[0].data),131072);
+    else assert.throws(()=>parser.push(next),{streamFailureCode:'sse_event_too_large'});
+  }
+});
+
+test('SSE EOF discards unterminated final frames, including incomplete UTF-8',()=>{
+  for(const suffix of ['', '\n', '\r', '\r\n']) {
+    const parser=parserFixture();
+    assert.equal(parser.push(Buffer.from('event: final\ndata: {"answer":"끝"}'+suffix)).length,0);
+    assert.equal(parser.finish().length,0);
+  }
+  const parser=parserFixture();
+  parser.push(Buffer.from('event: final\ndata: '));
+  parser.push(Buffer.from('😀').subarray(0,2));
+  assert.equal(parser.finish().length,0);
+});
+
 function setup({type='text/event-stream', wire='', wires=null, run=null, abort=false,
   stall=false, fetchStall=false, controlledReads=false, deadline=null}={}) {
   const observed={calls:0,readers:0,cancelled:0,acks:0,rendered:[],heartbeatCleared:0,
@@ -32,7 +99,7 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
   let responseIndex=0;
   let activeRun=run;
   const context=vm.createContext({
-    TextEncoder,TextDecoder,AbortController,setTimeout,clearTimeout,MAX_SSE_EVENT_UTF8_BYTES:100000,
+    TextEncoder,TextDecoder,AbortController,setTimeout,clearTimeout,
     document:{getElementById(){return assistant;},dispatchEvent(event){observed.dockEvents.push(event);}},
     CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},
     activeStreamAssistant:null,streamController:null,activeStreamHeartbeatTimer:null,
@@ -52,11 +119,13 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
     activeRunIdentitySnapshot:()=>activeRun,clearActiveRunIdentity(){activeRun=null;},
     clearActiveRunIdentityIfMatch(expected){if(activeRun===expected)activeRun=null;},
     isActiveStreamRenderTarget:()=>true,isAssistantStreamStopped:()=>false,
-    assistantReasoningStates:new WeakMap(),
+    assistantReasoningStates:new WeakMap(),pendingStreamRenderFrames:new WeakMap(),assistantStreamRenderState:new WeakMap(),
     renderChatEvent:(payload,element,event,finalRun)=>{
       observed.rendered.push({event,payload,finalRun});
-      if(event==='token'||event==='message')
+      if(event==='token'||event==='message') {
         element.dataset.ariaText=(element.dataset.ariaText||'')+context.filterAssistantReasoningChunk(payload.data,element);
+        context.recordClientStreamMetric(element,{firstRender:true});
+      }
     },
     recordChatTransitionDebug(){},
     acknowledgeExactRun:async()=>{observed.acks++;return true;},
@@ -81,7 +150,8 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
       };
     }
   });
-  loadFunctions(context,'chatTraceRequestUrl');
+  vm.runInContext(eventLimitDeclaration,context);
+  loadFunctions(context,'chatTraceRequestUrl','cancelScheduledStreamRender','recordClientStreamMetric');
   loadFunctions(context,'filterAssistantReasoningChunk');
   loadFunctions(context,'sseFieldValue','createSseEventParser','isTerminalSseEventType','decodeSseEvent');
   loadFunctions(context,'readBoundedFailureBody','normalizeSessionIdValue','streamChat');
@@ -398,8 +468,12 @@ test('WP6 live SSE progress permits a first visible body at eight seconds',async
     await new Promise(setImmediate);
   };
   await new Promise(setImmediate);
+  assert.equal(s.assistant.dataset.streamHeadersMs,'0');
+  assert.equal(s.assistant.dataset.streamSseStartMs,undefined);
   s.observed.clock=1000;
   await deliver(event('status',{code:'working'}));
+  assert.equal(s.assistant.dataset.streamSseStartMs,'1000');
+  assert.equal(s.assistant.dataset.streamFirstAnswerMs,undefined);
   s.observed.clock=4000;
   await deliver(event('status',{code:'heartbeat'}));
   s.observed.clock=5000;s.observed.tick();
@@ -407,7 +481,7 @@ test('WP6 live SSE progress permits a first visible body at eight seconds',async
   s.observed.clock=8000;
   await deliver(event('token',{data:'visible answer'}));
   assert.equal(s.assistant.dataset.ariaText,'visible answer');
-  assert.equal(s.assistant.dataset.streamSseStartMs,'0');
+  assert.equal(s.assistant.dataset.streamSseStartMs,'1000');
   assert.equal(s.assistant.dataset.streamFirstAnswerMs,'8000');
   assert.equal(s.assistant.dataset.streamHttpStatus,'200');
   s.observed.clock=8100;

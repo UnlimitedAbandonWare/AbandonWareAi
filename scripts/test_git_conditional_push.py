@@ -13,6 +13,20 @@ TARGET = "github.com/example/sample"
 
 
 class PushTest(unittest.TestCase):
+    def test_projection_message_uses_terminal_trailers_only(self):
+        source = "a" * 40
+        body = f"Summary\r\n\r\nSource-Commit: {source}\r\n\r\nOrdinary body."
+        self.assertEqual(publication._projection_message(body, "", source),
+                         body + f"\r\n\r\nSource-Commit: {source}\r\n")
+        labels = "Reason: keep parsing\nVerify: checked\nConstraint: local\n"
+        body = "Summary\n\n" + labels
+        expected = body + f"\nSource-Commit: {source}\n"
+        self.assertEqual(publication._projection_message(body, labels, source), expected)
+        self.assertEqual(publication._projection_message(expected, f"Source-Commit: {source}\n", source),
+                         expected)
+        with self.assertRaisesRegex(publication.CycleError, "projection-source-trailer-conflict"):
+            publication._projection_message(expected, f"Source-Commit: {'b' * 40}\n", source)
+
     def prepare(self, branch="codex/sample", allow_ref=REF):
         def git_text(_repo, *args):
             return {("branch", "--show-current"): branch,
@@ -173,7 +187,9 @@ class PushTest(unittest.TestCase):
             # Local makes two commits: one touching a.txt, one syncing r.txt
             (work / "a.txt").write_text("v2\n", encoding="utf-8")
             rgit(work, "add", "a.txt")
-            rgit(work, "commit", "-m", "local code change")
+            rgit(work, "commit", "-m", "local code change", "-m",
+                 "Task-Id: local-fixture\nAgent: fixture\nPattern: first\nPattern: second")
+            source = rgit(work, "rev-parse", "HEAD")
             (work / "r.txt").write_text("remote-v2\n", encoding="utf-8")
             rgit(work, "add", "r.txt")
             rgit(work, "commit", "-m", "sync r.txt")
@@ -181,6 +197,7 @@ class PushTest(unittest.TestCase):
             local_tree = rgit(work, "rev-parse", "HEAD^{tree}")
 
             self.assertTrue(publication._remote_ff_absorbed(work, prev_pub, new_base, local_head))
+            rgit(work, "config", "trailer.task-id.cmd", "echo unexpected > unexpected-trailer.txt")
             state = {"publishedOid": prev_pub, "sourceHead": src_head}
             receipt = {}
             with patch.object(publication, "_save_state"):
@@ -191,6 +208,10 @@ class PushTest(unittest.TestCase):
             self.assertEqual(receipt["projectedCommitCount"], 1)
             self.assertEqual(rgit(work, "rev-parse", f"{cand}^{{tree}}"), local_tree)
             self.assertEqual(rgit(work, "rev-parse", f"{cand}^"), new_base)
+            self.assertEqual(rgit(work, "show", "-s", "--format=%(trailers:only,unfold)", cand),
+                             "\n".join(("Task-Id: local-fixture", "Agent: fixture", "Pattern: first",
+                                        "Pattern: second", f"Source-Commit: {source}")))
+            self.assertFalse((work / "unexpected-trailer.txt").exists())
 
     def test_verify_github_api_403_ratelimit_falls_back_without_retry(self):
         import hashlib

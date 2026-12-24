@@ -17,6 +17,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path: sys.path.insert(0, str(SCRIPT_DIR))
 import devin_offload_cli as offload  # noqa: E402
+from devin_plan_tools import PlanTools
 import devin_fleet_progress as progress  # noqa: E402
 from central_exec_coordinator import DEFAULT_STORE, apply_delegated_run_bind, shared_vision_decisions  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
@@ -52,12 +53,11 @@ def load_plan(path, *, document=False):
 def worker_id(task, index, fleet_id):
     raw = str((task or {}).get("worker") or (task or {}).get("id") or "")
     wid = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw.strip()).strip("-.")
-    if not wid or not WORKER_ID_RE.match(wid):
-        wid = "%s-w%d" % (fleet_id, index)
+    if not wid or not WORKER_ID_RE.match(wid): wid = "%s-w%d" % (fleet_id, index)
     return wid[:80]
 def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
                   auto_route=False, queue_state=None, free_verifier=None,
-                  free_cache=None, isolation=None, coord_store=None):
+                  free_cache=None, isolation=None, coord_store=None, tool_observations=None):
     """Normalize every task; return (norms, issues, conflicts)."""
     max_workers = min(MAX_WORKERS, max_workers)
     if len(tasks) > max_workers:
@@ -109,7 +109,7 @@ def validate_plan(tasks, max_workers=MAX_WORKERS, fleet_id="fleet",
                     norm["modelBlocked"] = "free_model_evidence_needed"
         norms = [router.attach_isolation_context(n, iso) for n in norms]
         if auto_route:
-            norms = router.order_workers_for_launch(norms)
+            norms = router.order_workers_for_launch(PlanTools(tool_observations or (queue_state or {}).get("toolObservations")).attach(norms))
     conflicts = [] if issues else offload.plan_conflicts(norms)
     if coord_store is not None and not issues and not conflicts:
         conflicts = _vision_conflicts(norms, coord_store)
@@ -167,7 +167,7 @@ def cmd_validate(args):
             queue_state=qs, free_cache=getattr(args, "free_model_cache", None), isolation=iso)
     held = {t["worker"]: t["modelBlocked"] for t in (norms or []) if t.get("modelBlocked")}
     ok = not issues and not conflicts and not held
-    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routedDealer", "routeAction", "routeReason", "modelRouteReason", "modelBlocked")
+    keys = ("index", "worker", "title", "access", "allowed_paths", "acceptance", "model", "priority", "difficulty", "routedDealer", "routeAction", "routeReason", "modelRouteReason", "modelBlocked", "capability", "client", "toolRoute")
     out = {"ok": ok, "issues": issues, "conflicts": conflicts, "maxWorkers": min(MAX_WORKERS, args.max_workers),
            "taskCount": len(tasks), "tasks": [{k: t[k] for k in keys if k in t} for t in (norms or [])],
            "worktreeIsolation": iso,
@@ -266,8 +266,10 @@ def cmd_launch(args):
     pacing = router.rolling_admission_plan(
         norms, qs, max_starts=getattr(args, "rolling_max_starts", 4),
         base_window_sec=getattr(args, "rolling_window_sec", 24.0), now=0.0)
-    if deferred:
-        results = sorted(results + deferred, key=lambda row: row["index"])
+    routes = {n["index"]: n["toolRoute"] for n in norms if "toolRoute" in n}
+    for row in results:
+        if row["index"] in routes: row["toolRoute"] = routes[row["index"]]
+    if deferred: results = sorted(results + deferred, key=lambda row: row["index"])
     manifest = {"schema": "devin-fleet-orchestrate/v1", "createdAt": utc_now(),
                 "fleetId": fleet_id, "plan": str(args.plan),
                 "dryRun": bool(args.dry_run), "store": str(args.store),

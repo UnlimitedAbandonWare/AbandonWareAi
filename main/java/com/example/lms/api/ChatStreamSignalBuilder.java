@@ -171,42 +171,7 @@ final class ChatStreamSignalBuilder {
     }
 
     static List<ChatStreamEvent.VectorRetrievalSnapshot> vectorRetrievalSnapshots(Map<String, Object> meta) {
-        if (!(meta.get("vector.retrieval.executions.v1") instanceof List<?> rows) || rows.isEmpty()) return null;
-        List<ChatStreamEvent.VectorRetrievalSnapshot> snapshots = new ArrayList<>();
-        for (Object value : rows) {
-            if (snapshots.size() >= 32) break;
-            if (!(value instanceof Map<?, ?> row)) continue;
-            Object expected = meta.get("vector.retrieval.bindings.v1") instanceof Map<?, ?> bindings
-                    ? bindings.get(row.get("executionId")) : null;
-            Map<?, ?> binding = expected instanceof Map<?, ?> valueBinding ? valueBinding : Map.of();
-            Object ownerId = meta.get("vector.retrieval.ownerId");
-            Object requestId = meta.get("requestId");
-            if (!(requestId instanceof String id) || id.isBlank()) requestId = meta.get("x-request-id");
-            String requestHash = requestId instanceof String id && !id.isBlank() ? SafeRedactor.hashValue(id) : null;
-            String retrievalHash = meta.get("retrievalExecutionId") instanceof String id && !id.isBlank()
-                    ? SafeRedactor.hashValue(id) : null;
-            boolean bound = ownerId instanceof String id
-                    && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-                    && ownerId.equals(binding.get("ownerId")) && ownerId.equals(row.get("ownerId"))
-                    && java.util.Objects.equals(requestHash, binding.get("requestIdHash"))
-                    && java.util.Objects.equals(binding.get("requestIdHash"), row.get("requestIdHash"))
-                    && java.util.Objects.equals(binding.get("retrievalExecutionIdHash"), row.get("retrievalExecutionIdHash"))
-                    && (retrievalHash == null || retrievalHash.equals(binding.get("retrievalExecutionIdHash")))
-                    && (!row.containsKey("requestId") || java.util.Objects.equals(requestId, row.get("requestId")))
-                    && (!row.containsKey("retrievalExecutionId")
-                        || java.util.Objects.equals(meta.get("retrievalExecutionId"), row.get("retrievalExecutionId")));
-            Integer[] counts = new Integer[4];
-            String[] keys = {"storeAttempts", "storeResponses", "rawMatchCount", "keptCount"};
-            for (int i = 0; i < keys.length; i++) {
-                Object count = row.get(keys[i]);
-                if (count instanceof Integer n && n >= 0 && n <= 1000000) counts[i] = n;
-            }
-            snapshots.add(new ChatStreamEvent.VectorRetrievalSnapshot(
-                    row.get("executionId") instanceof String id ? id : null,
-                    row.get("outcome") instanceof String outcome ? outcome : null,
-                    counts[0], counts[1], counts[2], counts[3], bound, safeString(row.get("skipReason"))));
-        }
-        return snapshots.isEmpty() ? null : List.copyOf(snapshots);
+        return com.example.lms.dto.AnswerExecutionTrace.vectorRetrievalSnapshots(meta, ChatStreamSignalBuilder::safeString);
     }
 
     private static ChatStreamEvent.RetrievalFusionSnapshot retrievalFusionSnapshot(Map<String, Object> meta) {

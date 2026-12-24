@@ -66,6 +66,77 @@ class FactVerifierFollowUpRecoveryTest {
     }
 
     @Test
+    void companyDefinitionUsesAnUnspacedAliasOnlyWhenTheExcerptNamesIt() {
+        String query = "늘 봄이는 어떤 회사인가요?";
+        String subject = "늘 봄이";
+        var compact = new ClaimVerifierService.WebPassage("https://example.org/about",
+                "늘봄이는 센서를 만드는 회사입니다.", true);
+        var spaced = new ClaimVerifierService.WebPassage("https://example.org/profile",
+                "늘 봄이는 센서를 만드는 회사입니다.", true);
+        var unrelated = new ClaimVerifierService.WebPassage("https://example.org/늘봄이",
+                "늘 봄은 다른 업체입니다.", true);
+
+        assertEquals("늘봄이", FactVerifierService.retainedDefinitionSubject(query, subject, Map.of("W1", compact)));
+        assertEquals(subject, FactVerifierService.retainedDefinitionSubject(query, subject, Map.of("W1", unrelated)));
+        assertEquals(subject, FactVerifierService.retainedDefinitionSubject(query, subject, Map.of("W1", compact, "W2", spaced)));
+    }
+
+    @Test
+    void citationAndIndependentRechecksKeepTheirOwnBudgetThresholds() throws Exception {
+        String url = "https://example.org/about";
+        String sentence = "Atlas Labs makes sensors.";
+        String cited = sentence + " [W1](" + url + ")";
+        var passages = Map.of("W1", new ClaimVerifierService.WebPassage(url, sentence, true));
+        var stateType = Class.forName(FactVerifierService.class.getName() + "$VerificationState");
+        var stateConstructor = stateType.getDeclaredConstructor(Map.class, boolean.class, boolean.class, Map.class);
+        stateConstructor.setAccessible(true);
+        var budgetConstructor = TimeBudget.class.getDeclaredConstructor(long.class, java.util.function.LongSupplier.class);
+        budgetConstructor.setAccessible(true);
+        for (long remaining : new long[]{1L, 2L, 1_999L, 2_000L, -1L, -2L, -3L}) {
+            var clock = new java.util.concurrent.atomic.AtomicLong();
+            TimeBudget budget = remaining == -1 ? null
+                    : budgetConstructor.newInstance(Math.max(1L, remaining),
+                            (java.util.function.LongSupplier) clock::get);
+            if (remaining == -2) budget.cancel();
+            if (remaining == -3) clock.set(1_000_000L);
+            TimeBudgetContext.set(budget);
+            var claims = mock(ClaimVerifierService.class);
+            var service = verifier(mock(ChatModel.class), mock(FactStatusClassifier.class), claims);
+            Object exactState = stateConstructor.newInstance(passages, false, false, passages);
+            Object retainedState = stateConstructor.newInstance(passages, false, false, passages);
+            var allocations = new java.util.ArrayList<Long>();
+            when(claims.verifyOrdinaryAttributedSubset(anyString(), anyString(), anyString(), anyMap()))
+                    .thenAnswer(input -> {
+                        var stage = TimeBudgetContext.get();
+                        allocations.add(stage == null ? -1L : stage.remainingMillis());
+                        return null;
+                    });
+            when(claims.verifyIndependentAttributedSubset(anyString(), anyString(), anyString(), anyMap()))
+                    .thenAnswer(input -> {
+                        var stage = TimeBudgetContext.get();
+                        allocations.add(stage == null ? -1L : stage.remainingMillis());
+                        return null;
+                    });
+
+            ReflectionTestUtils.invokeMethod(service, "verifyOrdinarySubsetCitations",
+                    QUESTION, sentence, cited, "offline", exactState, passages, false);
+            assertSame(budget, TimeBudgetContext.get());
+            ReflectionTestUtils.invokeMethod(service, "verifyRetainedSubset",
+                    QUESTION, cited, cited, "offline", retainedState);
+            assertSame(budget, TimeBudgetContext.get());
+            List<Long> expected = switch ((int) remaining) {
+                case 2 -> List.of(1L);
+                case 1_999 -> List.of(999L);
+                case 2_000 -> List.of(1_000L, 1_000L);
+                case -1 -> List.of(-1L, -1L);
+                default -> List.of();
+            };
+            assertEquals(expected, allocations, "remaining=" + remaining);
+            TimeBudgetContext.clear();
+        }
+    }
+
+    @Test
     void missingSourceCannotEstablishAnEntityMismatchOrWriteKnowledge() {
         String question = "What is a Bloom filter and when is it useful?";
         String draft = "A Bloom filter is a probabilistic set-membership test.";

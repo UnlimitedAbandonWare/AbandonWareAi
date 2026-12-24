@@ -336,6 +336,7 @@ public class PageController {
         if (auth != null && auth.isAuthenticated()) {
             model.addAttribute("username", auth.getName());
         }
+        model.addAttribute("learningOpsDiagnosticsReadAllowed", isAdmin(auth));
         return "index";
     }
 

@@ -8,6 +8,15 @@ from scripts import dot_tool_pick as picker
 
 @pytest.mark.parametrize(("ask", "intent", "command"), [
     ("experience recall", "git-experience-recall", "git_experience_recall.py"),
+    ("커밋한 내용 알려줘", "git-experience-recall", "git_experience_recall.py"),
+    ("그때 왜 이 함수를 뺐지", "git-experience-recall", "git_experience_recall.py"),
+    ("전에 패치했던 거 보여줘", "git-experience-recall", "git_experience_recall.py"),
+    ("지난번에 어디까지 했지", "git-experience-recall", "git_experience_recall.py"),
+    ("지금도 그 수정 살아 있나", "git-experience-recall", "git_experience_recall.py"),
+    ("저번에 왜 고쳤고 어디까지 검증했지?", "git-experience-recall", "git_experience_recall.py"),
+    ("저번에 바꾼 parser 수정 지금도 살아 있어?", "git-experience-recall", "git_experience_recall.py"),
+    ("지난 변경에서 어떤 검사만 남았지?", "git-experience-recall", "git_experience_recall.py"),
+    ("이전 패치의 남은 테스트를 알려줘", "git-experience-recall", "git_experience_recall.py"),
     ("prior commit lookup", "git-experience-recall", "git_experience_recall.py"),
     ("pitfall check", "git-experience-recall", "git_experience_recall.py"),
     ("비슷한 과거 커밋 교훈 찾아줘", "git-experience-recall", "git_experience_recall.py"),
@@ -32,12 +41,26 @@ def test_experience_routes_are_specific(monkeypatch, ask, intent, command):
         assert "--dry-run" in result["primaryCommand"]
 
 
+@pytest.mark.parametrize("ask", (
+    "이번 변경에서 어떤 검사만 남았지?", "지난 일정에서 어떤 검사만 남았지?",
+))
+def test_remaining_checks_route_only_with_past_change_context(monkeypatch, ask):
+    monkeypatch.setattr(picker, "_uaw_reweight", lambda _root, scored, **_: (scored, None))
+    assert picker.pick(picker.DEFAULT_ROOT, ask)["intent"] != "git-experience-recall"
+
+
 def test_missing_optional_recall_is_disclosed_at_pick(monkeypatch):
     monkeypatch.setattr(picker, "_uaw_reweight", lambda _root, scored, **_: (scored, None))
     result = picker.pick(picker.DEFAULT_ROOT / "__missing_experience_fixture__", "git_experience_recall.py")
     assert result["missingPaths"] == ["scripts/git_experience_recall.py"]
     assert result["preflight"]["reason"] == "primary-missing"
     assert not result["verifiedExisting"]
+
+
+def test_commit_message_drafting_has_no_tool_routing():
+    result = picker.pick(picker.DEFAULT_ROOT, "커밋 메시지 문안만 써줘")
+    assert result["executionStatus"] == "NOT_RUN"
+    assert not result.get("primaryCommand")
 
 
 @pytest.mark.parametrize("ask", [

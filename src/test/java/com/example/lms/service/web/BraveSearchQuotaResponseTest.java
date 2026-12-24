@@ -1,17 +1,35 @@
 package com.example.lms.service.web;
 
+import ai.abandonware.nova.orch.aop.ProviderRateLimitBackoffAspect;
+import ai.abandonware.nova.orch.web.RateLimitBackoffCoordinator;
+import com.abandonware.ai.addons.budget.TimeBudget;
+import com.example.lms.dto.AnswerExecutionTrace;
 import com.example.lms.search.TraceStore;
+import com.example.lms.trace.SafeRedactor;
+import org.aspectj.lang.ProceedingJoinPoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
@@ -66,6 +84,159 @@ class BraveSearchQuotaResponseTest {
         wire.verify();
         assertEquals(8, service.monthlyRemaining().get());
         assertFalse(service.isQuotaExhausted());
+    }
+
+    @Test
+    void unknown402RefundsTheFreeReservationWithoutPromotingTheBaseLane() {
+        var service = service();
+        var wire = respondWithError(service, HttpStatus.PAYMENT_REQUIRED, "UNKNOWN_DETAIL", null);
+
+        var result = service.searchWithMeta("brave unknown payment error", 2);
+
+        wire.verify();
+        assertEquals(BraveSearchResult.Status.HTTP_ERROR, result.status());
+        assertEquals(402, result.httpStatus());
+        assertEquals(8, service.monthlyRemaining().get());
+        assertFalse(service.isQuotaExhausted());
+        assertEquals("free", service.selectedKeyLane());
+    }
+
+    @Test
+    void unknown429KeepsLocalCooldownWithoutReportingRemoteRetryAfterOrQuotaExhaustion() {
+        var service = service();
+        var wire = respondWith429(service, "UNKNOWN_DETAIL");
+
+        var result = service.searchWithMeta("brave unknown rate limit", 2);
+
+        wire.verify();
+        assertEquals(BraveSearchResult.Status.HTTP_429, result.status());
+        assertEquals(429, result.httpStatus());
+        assertEquals(8, service.monthlyRemaining().get());
+        assertFalse(service.isQuotaExhausted());
+        assertEquals(2000L, result.cooldownMs());
+        assertEquals(2000L, TraceStore.get("web.brave.cooldown.hintMs"));
+        assertNull(TraceStore.get("web.brave.retryAfterMs"));
+        assertEquals("remote 429", result.message());
+    }
+
+    @Test
+    void unavailable503KeepsLocalCooldownWithoutReportingRemoteRetryAfter() {
+        var service = service();
+        var wire = respondWithError(service, HttpStatus.SERVICE_UNAVAILABLE, "UNKNOWN_DETAIL", null);
+
+        var result = service.searchWithMeta("brave unavailable without hint", 2);
+
+        wire.verify();
+        assertEquals(BraveSearchResult.Status.HTTP_503, result.status());
+        assertEquals(503, result.httpStatus());
+        assertEquals(2000L, result.cooldownMs());
+        assertEquals(2000L, TraceStore.get("web.brave.cooldown.hintMs"));
+        assertNull(TraceStore.get("web.brave.retryAfterMs"));
+        assertEquals("remote 503", result.message());
+    }
+
+    @Test
+    void blockedExchangeRetainsOneOwnedReceiptThroughCutoffWithoutInventingStatus() throws Exception {
+        for (boolean beforeCutoff : new boolean[] {false, true}) {
+            TraceStore.clear();
+            TraceStore.put("requestId", SafeRedactor.hashValue("fixture request"));
+            TraceStore.put("retrievalExecutionId", SafeRedactor.hashValue("fixture retrieval"));
+            TraceStore.put("searchExecutionId", SafeRedactor.hashValue("fixture search"));
+            var caller = TraceStore.context();
+            var service = service();
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            var template = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
+            var wire = MockRestServiceServer.bindTo(template).build();
+            wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?"))).andRespond(request -> {
+                entered.countDown();
+                try {
+                    if (!release.await(5, SECONDS)) throw new IOException("fixture response was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+                return withStatus(HttpStatus.SERVICE_UNAVAILABLE).createResponse(request);
+            });
+            var type = Class.forName("com.example.lms.search.provider.HybridSearchExecution");
+            var constructor = type.getDeclaredConstructor(TimeBudget.class);
+            constructor.setAccessible(true);
+            CompletableFuture<BraveSearchResult> response;
+            Object attemptId;
+            try (var execution = (AutoCloseable) constructor.newInstance(new TimeBudget(10_000L))) {
+                var captured = TraceStore.context();
+                response = CompletableFuture.supplyAsync(() -> {
+                    var previous = TraceStore.context();
+                    TraceStore.installContext(captured);
+                    try { return service.searchWithMeta("fixture search", 2); }
+                    finally { TraceStore.installContext(previous); }
+                });
+                assertTrue(entered.await(3, SECONDS));
+                var pending = singleBraveWire(caller);
+                attemptId = pending.get("providerAttemptId");
+                assertEquals(caller.get("requestId"), pending.get("requestId"));
+                assertEquals("RESPONSE_NOT_OBSERVED", pending.get("failureClass"));
+                assertEquals(false, pending.get("providerReceiptObserved"));
+                assertNull(pending.get("httpStatus"));
+                if (beforeCutoff) {
+                    release.countDown();
+                    assertEquals(503, response.get(3, SECONDS).httpStatus());
+                }
+            } finally {
+                release.countDown();
+            }
+            assertEquals(503, response.get(3, SECONDS).httpStatus());
+            var finalRow = singleBraveWire(caller);
+            assertEquals(attemptId, finalRow.get("providerAttemptId"));
+            assertEquals(beforeCutoff, finalRow.get("providerReceiptObserved"));
+            assertEquals(beforeCutoff ? 503L : null, finalRow.get("httpStatus"));
+            TraceStore.clear();
+            assertNull(TraceStore.get("web.brave.attempt.runs"));
+            wire.verify();
+        }
+    }
+
+    private static Map<String, Object> singleBraveWire(Map<String, Object> trace) {
+        List<Map<String, Object>> wires = AnswerExecutionTrace.capture(trace, null, true, 0).searches();
+        assertEquals(1, wires.size());
+        assertEquals("provider_wire", wires.get(0).get("receiptKind"));
+        return wires.get(0);
+    }
+
+    @Test
+    void unavailable503ThroughBackoffAspectKeepsEffectiveDelaySeparateFromRemoteHint() throws Throwable {
+        var service = service();
+        var wire = respondWithError(service, HttpStatus.SERVICE_UNAVAILABLE, "UNKNOWN_DETAIL", null);
+        var coordinator = new RateLimitBackoffCoordinator(new MockEnvironment());
+        var aspect = new ProviderRateLimitBackoffAspect(coordinator, null);
+        var call = mock(ProceedingJoinPoint.class);
+        when(call.getTarget()).thenReturn(service);
+        when(call.proceed()).thenAnswer(invocation -> service.searchWithMeta("brave aspect unavailable", 2));
+
+        var result = (BraveSearchResult) aspect.aroundBraveSearchWithMeta(call);
+
+        wire.verify();
+        assertEquals(BraveSearchResult.Status.HTTP_503, result.status());
+        assertTrue(coordinator.shouldSkip(RateLimitBackoffCoordinator.PROVIDER_BRAVE).shouldSkip());
+        assertEquals(2000L, TraceStore.get("web.failsoft.rateLimitBackoff.brave.last.baseMs"));
+        assertEquals(2000L, TraceStore.get("web.failsoft.rateLimitBackoff.brave.last.hintMs"));
+        assertEquals(2000L, TraceStore.get("web.brave.skipped.extraMs"));
+        assertNull(TraceStore.get("web.failsoft.rateLimitBackoff.brave.retryAfterMs"));
+        assertNull(TraceStore.get("web.failsoft.rateLimitBackoff.brave.last.retryAfterMs"));
+    }
+
+    @Test
+    void explicitRetryAfterIsReportedAndAppliedToTheLocalCooldown() {
+        var service = service();
+        var wire = respondWithError(service, HttpStatus.TOO_MANY_REQUESTS, "RATE_LIMITED", "7");
+
+        var result = service.searchWithMeta("brave unavailable with hint", 2);
+
+        wire.verify();
+        assertEquals(BraveSearchResult.Status.HTTP_429, result.status());
+        assertEquals(7000L, result.cooldownMs());
+        assertEquals(7000L, TraceStore.get("web.brave.retryAfterMs"));
+        assertEquals("remote 429 retryAfterMs=7000", result.message());
     }
 
     @Test
@@ -153,12 +324,20 @@ class BraveSearchQuotaResponseTest {
     }
 
     private static MockRestServiceServer respondWith429(BraveSearchService service, String errorCode) {
+        return respondWithError(service, HttpStatus.TOO_MANY_REQUESTS, errorCode, null);
+    }
+
+    private static MockRestServiceServer respondWithError(BraveSearchService service, HttpStatus status,
+                                                         String errorCode, String retryAfter) {
         var template = (RestTemplate) ReflectionTestUtils.getField(service, "restTemplate");
         var wire = MockRestServiceServer.bindTo(template).build();
+        var response = withStatus(status).contentType(MediaType.APPLICATION_JSON)
+                .body("{\"type\":\"ErrorResponse\",\"error\":{\"code\":\"" + errorCode
+                        + "\",\"status\":" + status.value() + "}}");
+        if (retryAfter != null) response.header(HttpHeaders.RETRY_AFTER, retryAfter);
         wire.expect(requestTo(org.hamcrest.Matchers.startsWith(ENDPOINT + "?")))
                 .andExpect(header("X-Subscription-Token", "free-subscription-fixture"))
-                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS).contentType(MediaType.APPLICATION_JSON)
-                        .body("{\"type\":\"ErrorResponse\",\"error\":{\"code\":\"" + errorCode + "\",\"status\":429}}"));
+                .andRespond(response);
         return wire;
     }
 }

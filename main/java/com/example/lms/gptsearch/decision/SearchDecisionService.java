@@ -68,6 +68,19 @@ public class SearchDecisionService {
                     + "|^why\\h+(?:is|are|does|do)\\h+(?:the\\h+)?"
                     + "(?:sky|sunlight|clouds?|rainbows?|ice|stars?|earth|moon|seawater|snowflakes?)\\h+"
                     + "(?:(?:look|appear|turn)\\h+)?(?:blue|red|white|bright|form|appear|twinkle|melt|freeze)[?!.]*$");
+    // A temperature in a standalone phase-change explanation is a premise, not a source selector.
+    private static final Pattern WATER_PHASE_CHANGE = Pattern.compile(
+            "(?iu)^(?:(?:왜\\h+물(?:이|은)?|물(?:이|은)?\\h+왜)\\h+"
+                    + "(?:(?:(?:섭씨\\h*)?100\\h*(?:도|°C|℃)에서\\h+)?끓"
+                    + "|(?:(?:섭씨\\h*)?0\\h*(?:도|°C|℃)에서\\h+)?(?:얼|어))"
+                    + "|(?:왜\\h+얼음(?:이|은)?|얼음(?:이|은)?\\h+왜)\\h+"
+                    + "(?:(?:섭씨\\h*)?0\\h*(?:도|°C|℃)에서\\h+)?녹)"
+                    + "(?:나요|아요|어요|죠|는\\h*건가요|는지\\h*설명해\\h*줘)[?!.？！。]*$");
+
+    public static boolean isWaterPhaseChangeExplanation(String query) {
+        return query != null && WATER_PHASE_CHANGE.matcher(query.strip()).matches();
+    }
+
     private static final Pattern BASIC_POLYGON_COUNT = Pattern.compile(
             "^(?:정?(?:[삼사오육칠팔구]|십[일이삼사오육칠팔구]?|[1-9]\\d?)각형|직사각형|"
                     + "평행사변형|마름모|사다리꼴)(?:의|이|가|은|는|에(?:는)?)?\\h+"
@@ -812,10 +825,12 @@ public class SearchDecisionService {
     private static boolean isStablePublicExplanation(QueryIntentSignals.IntentSignalResult intent,
             ExecutionMode executionMode) {
         String query = intent.normalizedQuery().strip();
+        boolean phaseChange = (executionMode == null || executionMode == ExecutionMode.AUTO)
+                && isWaterPhaseChangeExplanation(query);
         if (query.isEmpty() || intent.compound() || intent.hasSpecialInput() || intent.hypotheticalOrQuoted()
                 || intent.hasMultiHopRelationCue() || intent.hasPriorEntityAttributeCue()
                 || intent.hasRecencyCue() || intent.hasStalenessRecheckCue() || intent.hasTimeSensitiveFactCue()
-                || SearchQueryConstraints.hasConstraints(query) || hasExplicitEvidenceSearchIntent(query)
+                || (!phaseChange && SearchQueryConstraints.hasConstraints(query)) || hasExplicitEvidenceSearchIntent(query)
                 || ConstraintRoutingResolver.isInternalHomepageArchitectureQuery(query)
                 || QueryRiskClassifier.classify(query, null) == RiskBand.HIGH) {
             return false;
@@ -832,7 +847,7 @@ public class SearchDecisionService {
                     || STANDARD_LANGUAGE_CUE.matcher(query).results()
                             .map(match -> match.group().toLowerCase(Locale.ROOT)).distinct().limit(2).count() == 2;
         }
-        if (BASIC_NATURAL_CAUSE.matcher(query).matches()
+        if (phaseChange || BASIC_NATURAL_CAUSE.matcher(query).matches()
                 || ((executionMode == null || executionMode == ExecutionMode.AUTO)
                         && BASIC_POLYGON_COUNT.matcher(query).matches())) {
             return true;

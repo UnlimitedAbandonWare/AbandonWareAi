@@ -1,5 +1,6 @@
 """Experience in handoff retains the journal and evidence contracts."""
 import json
+import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -97,3 +98,61 @@ def test_continuity_uses_the_latest_report_even_if_it_repeats_earlier_experience
     assert packet["resolvedCommits"] == [FIRST_COMMIT, SECOND_COMMIT]
     assert packet["agentContinuity"]["latestCommit"] == FIRST_COMMIT
     assert packet["agentContinuity"]["nextAction"] == "Check sender"
+
+
+def test_decision_and_measurement_retain_their_context_without_promoting_a_check(journal):
+    wj.add_note(journal, TASK, "report", "\n".join([
+        "Decision: Preserve retry state until the page is processed",
+        "Report-Ref: docs/reconciliation.md",
+        "Metric-Delta: 2 to 3 cases using the same fixture",
+        "Follow-Up: Confirm timeout behavior under the same input",
+    ]), [], commit=FIRST_COMMIT)
+    packet = wj.handoff(journal, TASK, write=False)
+    assert packet["decisions"] == ["Preserve retry state until the page is processed"]
+    assert packet["reportRefs"] == ["docs/reconciliation.md"]
+    assert packet["metricDeltas"] == ["2 to 3 cases using the same fixture"]
+    assert packet["resolvedCommits"] == [FIRST_COMMIT]
+    assert packet["completionStages"]["independentAcceptance"]["status"] == "NOT_RUN"
+
+
+def test_bound_green_receipt_preserves_actual_time_and_count_across_source_drift(journal, monkeypatch):
+    import run_verified_command as runner
+
+    source = journal / "source.py"
+    source.write_text("value = 1\n", encoding="utf-8")
+    child = journal / "check.py"
+    child.write_text(
+        "from pathlib import Path\n"
+        "Path('TEST-example.Suite.xml').write_text('"
+        '<testsuite name="example.Suite" tests="3" skipped="1"><testcase name="one"/>'
+        '<testcase name="two"/><testcase name="deferred"><skipped/></testcase></testsuite>'
+        "')\n", encoding="utf-8",
+    )
+    command = [str(Path(sys.executable).resolve()), str(child)]
+    contract = {"schemaVersion": "awx.request-contract.v1", "taskId": TASK,
+                "revision": 1, "instructionRef": "synthetic-instruction", "stages": [{
+                    "id": "one", "sourceFiles": ["source.py"], "testFiles": ["check.py"],
+                    "successTests": [{"id": "focused", "commandId": "focused",
+                                      "expectation": "synthetic pass", "knowledgeRef": "known",
+                                      "argvSha256": hashlib.sha256(json.dumps(command).encode()).hexdigest(),
+                                      "expectedSuites": ["example.Suite"]}],
+                }]}
+    (journal / "request-contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    monkeypatch.setattr(runner, "check_request_contract",
+                        lambda *a, **kw: {"status": "READY", "stages": [{"id": "one", "status": "READY"}],
+                                         "errors": []}, raising=False)
+    report = runner.run(command, journal, journal / "receipt", suites=("example.Suite",), xml_dir=journal,
+                        timeout=10, sources=["source.py", "check.py"], contract="request-contract.json",
+                        stage="one", phase="GREEN", command_id="focused")
+    assert report["verificationPhaseOutcome"] == "GREEN"
+    data = {"taskId": TASK, "plannedScope": ["source.py"], "endedAtUtc": wj.utcnow(),
+            "events": [{"kind": "verify", "refs": ["receipt/run.json"]}]}
+    result = wj.journal_verification(journal, data)
+    assert result["status"] == "PASS"
+    assert result["verifiedCheckCount"] == 2
+    assert result["verifiedAt"] == report["endedAt"]
+    (journal / "request-contract.json").write_text(json.dumps({**contract, "revision": 2}), encoding="utf-8")
+    assert wj.journal_verification(journal, data)["status"] == "INVALIDATED"
+    (journal / "request-contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    source.write_text("value = 2\n", encoding="utf-8")
+    assert wj.journal_verification(journal, data)["status"] == "INVALIDATED"

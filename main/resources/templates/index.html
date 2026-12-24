@@ -148,10 +148,10 @@
     <nav class="nav" aria-label="Primary navigation">
       <a class="active" th:href="@{/index}" href="/index">Ops Gateway</a>
       <!-- vibe/proto-open: 디버그 1순위는 /chat + Read-RAG-Debug.bat(var/rag-launcher/LATEST.json). 아래 /admin/** 링크는 proto-open에서 토큰 없이 열리는 선택 표면 -->
-      <a th:href="@{/admin/dashboard}" href="/admin/dashboard">Development Ops Center</a>
-      <a th:href="@{/admin/learning-data}" href="/admin/learning-data">Development Data Review</a>
+      <a th:href="@{/admin/dashboard}" href="/admin/dashboard" data-learning-ops-admin>Development Ops Center</a>
+      <a th:href="@{/admin/learning-data}" href="/admin/learning-data" data-learning-ops-admin>Development Data Review</a>
       <a th:href="@{/chat-ui}" href="/chat-ui">Chat UI</a>
-      <a href="/api/diagnostics/rag/learning-ops/metrics/prometheus">Prometheus Metrics</a>
+      <a href="/api/diagnostics/rag/learning-ops/metrics/prometheus" data-learning-ops-admin>Prometheus Metrics</a>
       <form method="post" action="/logout">
         <!-- CSRF_INPUT -->
         <button type="submit">Sign out</button>
@@ -165,14 +165,14 @@
         <h1>RAG/Agent Development Operations</h1>
         <p class="sub">Metadata-filtered legacy surfaces, Chatbot feedback corpus, training samples, failure patterns, quarantine, and retraining signals are now the primary development evidence surface.</p>
       </div>
-      <div class="actions">
+      <div class="actions" data-learning-ops-admin>
         <button id="refreshBtn" class="button primary" type="button">Refresh</button>
         <a class="button" th:href="@{/admin/dashboard}" href="/admin/dashboard">Open Center</a>
         <a class="button" th:href="@{/admin/learning-data}" href="/admin/learning-data">Review Data</a>
       </div>
     </div>
 
-    <section class="grid cards" aria-label="Learning operations summary">
+    <section class="grid cards" aria-label="Learning operations summary" data-learning-ops-admin>
       <div class="panel">
         <div class="label">Training samples</div>
         <div id="sampleTotal" class="value">-</div>
@@ -201,7 +201,7 @@
     </section>
 
     <div class="grid two">
-      <section class="panel">
+      <section class="panel" data-learning-ops-admin>
         <div class="section-title">
           <h2>Recent Training Samples</h2>
           <span id="datasetBadge" class="badge">unknown</span>
@@ -225,26 +225,26 @@
       <section class="panel">
         <div class="section-title">
           <h2>Operations Links</h2>
-          <span id="diagnosticBadge" class="badge">loading</span>
+          <span id="diagnosticBadge" class="badge" data-learning-ops-admin>loading</span>
         </div>
         <div class="links">
           <a class="link-card" th:href="@{/chat}" href="/chat">
             <strong>Chat (Agent Execution Workspace)</strong>
             <span>Primary agentic chat surface with live execution commentary, expandable tool/file/RAG/GraphRAG evidence cards, and reload-safe SSE cursor recovery.</span>
           </a>
-          <a class="link-card" th:href="@{/admin/dashboard}" href="/admin/dashboard">
+          <a class="link-card" th:href="@{/admin/dashboard}" href="/admin/dashboard" data-learning-ops-admin>
             <strong>Development Ops Center</strong>
             <span>Samples, failures, model cards, 9-Matrix, quarantine.</span>
           </a>
-          <a class="link-card" th:href="@{/admin/learning-data}" href="/admin/learning-data">
+          <a class="link-card" th:href="@{/admin/learning-data}" href="/admin/learning-data" data-learning-ops-admin>
             <strong>Development Dataset Review</strong>
             <span>AutoLearn cycles, validation, retrain reflection.</span>
           </a>
-          <a class="link-card" href="/api/diagnostics/rag/learning-ops/metrics/prometheus">
+          <a class="link-card" href="/api/diagnostics/rag/learning-ops/metrics/prometheus" data-learning-ops-admin>
             <strong>Prometheus</strong>
             <span>Scrape-ready quantitative learning metrics.</span>
           </a>
-          <a class="link-card" th:href="@{/admin/vector-diagnostics}" href="/admin/vector-diagnostics">
+          <a class="link-card" th:href="@{/admin/vector-diagnostics}" href="/admin/vector-diagnostics" data-learning-ops-admin>
             <strong>Vector Diagnostics</strong>
             <span>Embedding store, DLQ, quarantine, ingest protection.</span>
           </a>
@@ -252,7 +252,7 @@
       </section>
     </div>
 
-    <section class="panel" style="margin-top:16px;">
+    <section class="panel" style="margin-top:16px;" data-learning-ops-admin>
       <div class="section-title">
         <h2>Legacy Development Candidates</h2>
         <span id="legacyCandidateBadge" class="badge">unknown</span>
@@ -276,7 +276,7 @@
   </main>
 </div>
 
-<script>
+<script data-learning-ops-admin>
   const $ = (id) => document.getElementById(id);
 
   function text(value, fallback = '-') {

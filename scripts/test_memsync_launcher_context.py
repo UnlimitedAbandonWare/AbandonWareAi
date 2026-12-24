@@ -2,7 +2,6 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -73,6 +72,17 @@ class Provider {
     if (Array.IndexOf(args, "--version") >= 0) { Console.WriteLine("fixture 1"); return 0; }
     if (Array.IndexOf(args, "app-server") >= 0) return AppServer();
     string lane = Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]);
+    if (lane == "devin" && args.Length >= 2) {
+      if (args[0] == "auth" && args[1] == "status") {
+        Console.WriteLine("User ID: fixture\nPlan: Pro");
+        return 0;
+      }
+      if (args[0] == "models" && args[1] == "list") {
+        Console.WriteLine("{\"families\":[{\"family_uid\":\"swe-2-1\",\"variants\":[" +
+                          "{\"model_uid\":\"swe-2-1-max\",\"cost_tier\":\"Free\"}]}]}");
+        return 0;
+      }
+    }
     if (lane == "grok" && Array.IndexOf(args, "--help") >= 0) {
       Console.WriteLine("  --no-memory Disable memory\n  --no-subagents Disable subagents\n" +
                         "  --tools <TOOLS>\n  --sandbox <MODE>");
@@ -512,13 +522,13 @@ class LauncherContext(unittest.TestCase):
         gate.write_text("function Assert-PcCodexSlot { @{ok=$true} }\n", encoding="utf-8")
         devin_dir = launchers["devin"].parent
         shutil.copyfile(TOOLS / "devin-dispatch" / "swe21_policy.py", devin_dir / "swe21_policy.py")
-        now = datetime.now(timezone.utc)
+        # The standard policy probes both plan and catalog under the fixture's LOCALAPPDATA.
+        probe = local / "Programs/Devin/resources/app/extensions/windsurf/devin/bin/devin.exe"
+        probe.parent.mkdir(parents=True)
+        shutil.copyfile(exe, probe)
         (devin_dir / "dispatch.config.json").write_text(json.dumps({"managedLocalModel": {
-            "model": "swe-2-1-max", "freeUntilExclusive": (now + timedelta(days=7)).isoformat(),
+            "model": "swe-2-1-max", "freeUntilExclusive": None,
         }}), encoding="utf-8")
-        (devin_dir / "free-model-cache.json").write_text(json.dumps({"models": {"swe-2-1-max": {
-            "free": True, "costTier": "Free", "familyUid": "swe-2-1", "checkedAtUtc": now.isoformat(),
-        }}}), encoding="utf-8")
         uaw_gate = fixture / "uaw-gate" / "uaw_gate_lib.ps1"
         uaw_gate.parent.mkdir()
         uaw_code = (TOOLS / "uaw-gate" / uaw_gate.name).read_text(encoding="utf-8-sig")

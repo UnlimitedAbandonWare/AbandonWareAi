@@ -22,6 +22,14 @@ sys.path.insert(0, str(ROOT / "scripts"))
 FAKE_SECRET = "sk-proj-" + "Ab3" * 24  # synthetic; must never leak into output
 
 
+class ReturnGuidanceTests(unittest.TestCase):
+    def test_pack_distinguishes_proposal_from_reviewed_result(self):
+        from gptpro_pack_context import build_start_here
+        start = build_start_here("brief", "abc1234", False, "now", {}, 0, 0, [])
+        for field in (".ai-context/OPERATIONS.md", "정정안", "다음 검사", "근거"):
+            self.assertIn(field, start)
+
+
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args],

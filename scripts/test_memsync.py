@@ -43,6 +43,296 @@ class T(unittest.TestCase):
         with open(os.path.join(self.h, "shared-memory", "journal.jsonl"), encoding="utf-8") as f:
             return [json.loads(l) for l in f if l.strip()]
 
+    def checkpoint(self, version, text, code=0, session="project", *extra):
+        rc, out, err = run(self.env, "progress", "--agent", "codex", "--task", "case-7",
+                           "--session", session, "--checkpoint", "--if-version", str(version),
+                           "--text", text, *extra)
+        self.assertEqual(rc, code, err)
+        return json.loads(out)
+
+    def test_development_resume_uses_one_reviewed_task_and_current_revision(self):
+        first = self.checkpoint(0, "[dev-next] A passed, next B")
+        corrected = self.checkpoint(1, "[dev-next] A passed, next C")
+        self.assertEqual(corrected["receipt"], self.checkpoint(2, "[dev-next] A passed, next C")["receipt"])
+        self.assertEqual(self.checkpoint(0, "[dev-next] A passed, next B")["receipt"], first["receipt"])
+        cmd = ("progress", "--agent", "codex", "--session", "fixture", "--task", "unrelated",
+               "--checkpoint", "--if-version", "0", "--text", "unrelated-only")
+        self.assertEqual(run(self.env, *cmd)[0], 0)
+        with patch.dict(os.environ, self.env):
+            for text in ("아까 하던 개발 이어서 해 줘", "[SD개발] demo-1에서 아까 하던 개발 이어서 해 줘"):
+                hint = memsync.project_hint(self.repo, self.repo, text)
+                self.assertIn("--receipt " + corrected["receipt"]["id"], hint)
+                self.assertNotIn("next C", hint)
+            self.assertNotIn("--receipt", memsync.project_hint(self.repo, self.repo, "continue"))
+            self.assertIsNone(memsync.project_hint(self.repo, self.home, text))
+            self.assertIsNone(memsync.project_hint(self.repo, self.repo, "[SD접수] 문안 작성 | case-7 이어서"))
+            self.assertIsNone(memsync.project_hint(self.repo, self.repo, "아까 하던 개발 이어서 해 줘. 아니 그만"))
+            self.assertIsNone(memsync.project_hint(self.repo, self.repo, "로그: [SD개발] case-7 이어서"))
+            for data in ("다음 회의 안건을 한 줄로 정리해 줘.", "이전 달력을 보여 줘.", "중복 단어를 찾아 줘.",
+                         "화면: [SD개발] case-7 이어서", "“[SD개발] case-7 이어서”",
+                         "다음 문구를 번역: [SD개발] case-7 이어서", "아까 하던 개발 이어서 해 줘. 잠깐만.",
+                         "case-7 계속. 여기서 멈춰 주세요.", "case-7 이어서. 아니; 그만해 줘",
+                         '"case-7 작업을 이어서 해 줘"', "“case-7 작업을 이어서 해 줘”",
+                         "[SD개발] case-7 작업을 이어서 해 줘. 일단 중단해 주세요.",
+                         "case-7 작업을 이어서 해 줘. 여기까지 하고 기다려 주세요.",
+                         "[SD개발] case-7 작업을 이어서 해 줘. 더 진행하지 마.",
+                         "case-7 재미있는 이름이네.", "[SD개발] case-7 수정해 줘. 아니, 수정하지 마."):
+                with self.subTest(data=data):
+                    self.assertIsNone(memsync.project_hint(self.repo, self.repo, data))
+        result = self.resume_view()
+        self.assertEqual(result["id"], corrected["receipt"]["id"])
+        self.assertEqual(result["revision"], 2)
+        self.assertNotIn("unrelated", str(result))
+        self.assertEqual(self.resume_view(self.home, 4), {"status": "HOLD"})
+        self.checkpoint(2, "work complete")
+        self.assertEqual(self.resume_view(code=4), {"status": "HOLD"})
+
+    def resume_view(self, cwd=None, code=0):
+        r = subprocess.run([sys.executable, "-B", MS, "print", "--agent", "codex",
+                            "--resume-development", "--current-only"],
+                           cwd=cwd or self.repo, env=self.env, capture_output=True)
+        self.assertEqual(r.returncode, code, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_development_view_is_read_only_and_stops_on_unreviewed_input(self):
+        receipt = self.checkpoint(0, "[dev-next] check input")["receipt"]["id"]
+        folder = Path(self.repo, "var/project-bridge")
+        folder.mkdir(parents=True)
+        with patch.dict(os.environ, self.env):
+            lock = Path(memsync.P().lock)
+            stamp = lock.stat().st_mtime_ns
+            self.assertEqual(self.resume_view()["id"], receipt)
+            self.assertEqual(lock.stat().st_mtime_ns, stamp)
+            bridge = folder / "Context-Bridge-20261224.md"
+            bridge.write_text(f"## 2026-12-24 13:59 KST chatgpt_dot {receipt}\nUNREVIEWED\n", encoding="utf8")
+            self.assertEqual(self.resume_view(code=4), {"status": "HOLD"})
+
+    def test_parallel_development_checkpoints_do_not_choose_by_time(self):
+        self.checkpoint(0, "[dev-next] check A")
+        self.assertEqual(run(self.env, "progress", "--agent", "codex", "--session", "fixture",
+                             "--task", "second", "--checkpoint", "--if-version", "0",
+                             "--text", "[dev-next] check B")[0], 0)
+        self.assertEqual(self.resume_view(code=4), {"status": "HOLD"})
+        with patch.dict(os.environ, self.env):
+            hint = memsync.project_hint(self.repo, self.repo, "아까 하던 개발 이어서 해 줘")
+            self.assertNotIn("--receipt", hint)
+
+    def test_checkpoint_noop_recovery_and_out_of_order(self):
+        first = self.checkpoint(0, "first decision")
+        Path(self.h, "MEMORY_FOR_DOT.md").write_text("obsolete", encoding="utf8")
+        same = self.checkpoint(1, " first    decision ")
+        self.assertTrue(same["replayed"] and same["materialized"])
+        self.assertIn("first decision", Path(self.h, "MEMORY_FOR_DOT.md").read_text(encoding="utf8"))
+        self.assertEqual(first["receipt"], same["receipt"])
+        self.checkpoint(1, "corrected next step")
+        self.assertEqual(self.checkpoint(0, "first decision")["currentVersion"], 2)
+        self.assertEqual(self.checkpoint(1, "stale", 4)["reason"], "version_conflict")
+        rc, out, err = run(self.env, "print", "--agent", "codex", "--receipt", first["receipt"]["id"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("corrected next step", out)
+        self.assertNotIn("first decision", out)
+        self.assertNotIn("corrected next step", run(self.env, "print", "--receipt", "0"*16)[1])
+        self.assertEqual(len(self.journal()), 2)
+
+    def test_checkpoint_rejects_ambiguous_and_lossy_updates(self):
+        self.checkpoint(0, "first")
+        self.assertEqual(self.checkpoint(0, "writer two", 4, "other")["reason"], "writer_conflict")
+        for value in ("x"*301, "x"*300 + " NOT approved"):
+            self.assertEqual(self.checkpoint(1, value, 2)["reason"], "invalid_packet")
+        self.assertEqual(self.checkpoint(1, "append", 2, "project", "--on-conflict", "rebase-append")["reason"],
+                         "invalid_packet")
+        self.assertEqual(len(self.journal()), 1)
+
+    def test_current_view_excludes_writer_unrelated_tasks_and_unverified_data(self):
+        def view(*args):
+            rc, raw, _ = run(self.env, "print", "--agent", "codex", "--current-only", *args)
+            return rc, json.loads(raw)
+        selected = ("--task", "case-7")
+        hold = (4, {"status": "HOLD"})
+        self.assertEqual(view(), hold)
+        self.assertEqual(view(*selected), hold)
+        head = self.checkpoint(0, "reviewed")["receipt"]["id"]
+        self.assertEqual(view("--task", "other"), hold)
+        self.assertEqual(view(*selected), (0, {"id": head, "revision": 1, "text": "reviewed"}))
+        f = Path(self.repo, "var/project-bridge/Context-Bridge-20261224.md")
+        f.parent.mkdir(parents=True)
+        f.write_text(f"## 2026-12-24 14:05 KST chatgpt_dot {head}\nPRIVATE_PROPOSAL\n", encoding="utf8")
+        self.assertEqual(view(*selected), hold)
+
+    def test_managed_task_rejects_legacy_overwrite_without_changing_other_tasks(self):
+        self.checkpoint(0, "managed task")
+        for session, version in (("project", 1), ("other", 0)):
+            rc, out, _ = run(self.env, "progress", "--agent", "codex", "--task", "case-7",
+                             "--session", session, "--event", "older", "--if-version", str(version),
+                             "--text", "unreviewed")
+            self.assertEqual(rc, 4)
+            self.assertEqual(json.loads(out)["reason"], "checkpoint_required")
+        self.assertEqual(self.checkpoint(1, "next step")["currentVersion"], 2)
+
+    def test_bridge_is_a_proposal_until_review_then_old_base_cannot_loop(self):
+        one = self.checkpoint(0, "verified baseline")["receipt"]["id"]
+        folder = Path(self.repo, "var/project-bridge")
+        folder.mkdir(parents=True)
+        f = folder / "Context-Bridge-20261224.md"
+        section = f"## 2026-12-24 13:59 KST chatgpt_dot {one}\nPRIVATE_PROPOSAL\n"
+        f.write_text(section + section, encoding="utf8")
+        with patch.dict(os.environ, self.env):
+            hint = memsync.project_hint(self.repo, self.repo, "이어서")
+            self.assertIn("review", hint)
+            self.assertNotIn("PRIVATE_PROPOSAL", hint)
+        def read():
+            return run(self.env, "print", "--agent", "codex", "--receipt", one)[1]
+        out = read()
+        self.assertEqual(out.count("PRIVATE_PROPOSAL"), 1)
+        self.assertIn("UNVERIFIED", out)
+        digest = out.split("review-sha256=")[1][:64]
+        self.assertEqual(self.checkpoint(1, "blind", 4)["reason"], "review_required")
+        self.assertEqual(self.checkpoint(1, "blind", 4, "project", "--review", "0"*64)["reason"], "review_required")
+        f.write_text(section + section.replace("PRIVATE_PROPOSAL", "conflict"), encoding="utf8")
+        self.assertIn("HOLD", read())
+        self.assertEqual(self.checkpoint(1, "blind", 4, "project", "--review", digest)["reason"], "review_required")
+        f.write_text(section, encoding="utf8")
+        self.checkpoint(1, "verified correction", 0, "project", "--review", digest)
+        self.assertIn("verified correction", read())
+        self.assertNotIn("PRIVATE_PROPOSAL", read())
+        self.assertEqual(len(self.journal()), 2)
+        self.assertNotIn("PRIVATE_PROPOSAL", json.dumps(self.journal()))
+
+    def test_legacy_proposal_is_not_bypassed_or_partially_reviewed(self):
+        cmd = ("progress", "--agent", "codex", "--task", "case-7", "--session", "project", "--text", "base")
+        old = json.loads(run(self.env, *cmd, "--event", "old", "--if-version", "0")[1])["receipt"]["id"]
+        f = Path(self.repo, "var/project-bridge/Context-Bridge-20261224.md")
+        f.parent.mkdir(parents=True)
+        def send(base, count):
+            f.write_text("".join(f"## 2026-12-24 14:05 KST chatgpt_dot {base}\n{i} " + "가"*295 + "\n"
+                                 for i in range(count)), encoding="utf8")
+            return run(self.env, "print", "--receipt", base)[1]
+        out = send(old, 30)
+        self.assertNotIn("review-sha256=", out)
+        self.assertIn("HOLD", out)
+        self.assertEqual(self.checkpoint(1, "blind", 4)["reason"], "bridge_unavailable")
+        out = send(old, 2)
+        self.assertEqual(out.count("가"*295), 2)
+        rc, result, _ = run(self.env, *cmd, "--event", "bypass", "--if-version", "1")
+        self.assertEqual(rc, 4)
+        self.assertEqual(json.loads(result)["reason"], "review_required")
+        review = out.split("review-sha256=")[1][:64]
+        new = self.checkpoint(1, "reconciled", 0, "project", "--review", review)["receipt"]["id"]
+        self.assertNotIn("review-sha256=", send(new, 2))
+
+    def test_codex_ack_is_local_even_without_print_and_never_returns_as_work(self):
+        rc, _, err = run(self.env, "tick")
+        self.assertEqual(rc, 0, err)
+        rc, note, err = run(self.env, "note", "--agent", "grok", "--kind", "PLAN",
+                            "--session", "sender", "--text", "Synthetic pending review")
+        self.assertEqual(rc, 0, err)
+        rc, raw, err = run(self.env, "tick", "--agent", "codex", "--session", "reader")
+        self.assertEqual(rc, 0, err)
+        ack = next(e for e in self.journal() if e["id"] == json.loads(raw)["ack"])
+        self.assertIn(json.loads(note)["id"], ack["ref"])
+        self.assertEqual((ack["agent"], ack["session"]), ("dot", "reader"))
+        self.assertEqual(ack.get("receiptScope"), "local-journal")
+        self.assertEqual(ack.get("requestedAgent"), "codex")
+        self.assertNotIn("Read receipt", ack["text"])
+        rc, raw, err = run(self.env, "tick", "--agent", "dot", "--session", "reader")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(json.loads(raw)["ack"])
+        rc, digest, err = run(self.env, "print", "--agent", "grok", "--session", "sender")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("web receipt and application unverified", digest)
+        self.assertNotIn(ack["id"], digest.split("## Peer unread", 1)[1].split("\n## ", 1)[0])
+
+    def test_reviewed_correction_is_first_for_a_fresh_reader_after_late_replay(self):
+        def record(event, expected, text, code=0):
+            rc, raw, err = run(self.env, "progress", "--task", "review", "--agent", "codex",
+                               "--session", "reviewer", "--event", event, "--if-version",
+                               str(expected), "--text", text)
+            self.assertEqual(rc, code, err)
+            return json.loads(raw)
+
+        first = record("original", 0, "Sample missing")
+        second = record("correction", 1, "Sample restored, verify replay")
+        self.assertEqual(record("correction", 1, "Sample restored, verify replay")["receipt"], second["receipt"])
+        self.assertEqual(record("original", 0, "Sample missing")["receipt"], first["receipt"])
+        self.assertEqual(record("correction", 1, "Other content", 4)["reason"], "event_conflict")
+        conflict = record("competing", 1, "Other decision", 4)
+        self.assertEqual(conflict["reason"], "version_conflict")
+        self.assertEqual(conflict["currentVersion"], 2)
+        rc, digest, err = run(self.env, "print", "--agent", "codex", "--session", "fresh")
+        self.assertEqual(rc, 0, err)
+        self.assertLess(digest.index("Sample restored"), digest.index("Sample missing"))
+        self.assertEqual([e["revision"] for e in self.journal() if e.get("task") == "review"], [1, 2])
+
+    def test_old_digest_cannot_hide_correction_and_replay_repairs_cache(self):
+        args = ("progress", "--agent", "codex", "--session", "reviewer", "--task", "review")
+        first = ("--event", "old", "--if-version", "0", "--text", "Missing sample")
+        second = ("--event", "new", "--if-version", "1", "--text", "Restored sample")
+        self.assertEqual(run(self.env, *args, *first)[0], 0)
+        digest = Path(self.h, "MEMORY_FOR_DOT.md")
+        old = digest.read_bytes()
+        self.assertEqual(run(self.env, *args, *second)[0], 0)
+        digest.write_bytes(old)
+        rc, text, err = run(self.env, "print", "--agent", "codex")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Restored sample", text)
+        self.assertIn("projection=stale", text)
+        self.assertEqual(digest.read_bytes(), old)
+        rc, raw, err = run(self.env, *args, *second)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(raw)["replayed"])
+        self.assertIn(b"Restored sample", digest.read_bytes())
+        self.assertEqual(len(self.journal()), 2)
+
+    def test_print_holds_on_journal_rollback_instead_of_reviving_old_work(self):
+        args = ("progress", "--agent", "codex", "--session", "reviewer", "--task", "review")
+        journal = Path(self.h, "shared-memory", "journal.jsonl")
+        self.assertEqual(run(self.env, *args, "--event", "a", "--if-version", "0", "--text", "Redo E1")[0], 0)
+        old = journal.read_bytes()
+        self.assertEqual(run(self.env, *args, "--event", "b", "--if-version", "1", "--text", "E1 passed")[0], 0)
+        full = journal.read_bytes()
+        digest = Path(self.h, "MEMORY_FOR_DOT.md")
+        good = digest.read_bytes()
+        journal.write_bytes(old)
+        for reader in ((), ("--session", "fresh")):
+            rc, text, err = run(self.env, "print", "--agent", "codex", *reader)
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("Redo E1", text)
+            self.assertIn("projection=stale", text)
+            self.assertIn("journal_corrupt", text)
+        self.assertEqual(journal.read_bytes(), old)
+        self.assertEqual(digest.read_bytes(), good)
+        journal.write_bytes(full)
+        self.assertIn("E1 passed", run(self.env, "print", "--agent", "codex")[1])
+
+    def test_resume_after_unrelated_traffic_keeps_writer_streams_separate(self):
+        def save(task, session, event, version, text):
+            rc, _, err = run(self.env, "progress", "--agent", "codex", "--session", session,
+                             "--task", task, "--event", event, "--if-version", str(version), "--text", text)
+            self.assertEqual(rc, 0, err)
+
+        save("sample", "one", "a", 0, "Outdated decision")
+        save("sample", "one", "b", 1, "Verified correction")
+        save("sample", "two", "c", 0, "Separate opinion")
+        save("sample-other", "one", "d", 0, "Different task")
+        with patch.dict(os.environ, self.env):
+            journal = memsync.Journal(memsync.P())
+            for i in range(32):
+                journal.add("grok", "NOTE", f"Unrelated note {i}", "fixture")
+            journal.flush()
+        before = self.journal()
+        args = ("print", "--agent", "codex", "--session", "reader")
+        self.assertIn("Verified correction", run(self.env, *args)[1])
+        rc, text, err = run(self.env, *args, "--task", "sample")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("dot/one task=sample rev=2", text)
+        self.assertIn("Verified correction", text)
+        self.assertIn("dot/two task=sample rev=1", text)
+        self.assertIn("Separate opinion", text)
+        for excluded in ("Outdated decision", "Unrelated note", "Different task"):
+            self.assertNotIn(excluded, text)
+        self.assertIn("No matching progress", run(self.env, *args, "--task", "unknown")[1])
+        self.assertEqual(before, self.journal())
+
     def test_flow(self):
         rc, out, err = run(self.env, "tick"); self.assertEqual(rc, 0, err)
         J = self.journal()

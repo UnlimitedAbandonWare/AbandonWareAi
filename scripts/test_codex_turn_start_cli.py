@@ -286,6 +286,45 @@ class TurnStartCliFlagsTest(unittest.TestCase):
         self.assertTrue(out.startswith("cm-start "), out)
         self.assertLessEqual(len(out.encode("utf-8")), 900)
 
+    def test_project_checkpoint_hint_is_bounded_and_private(self):
+        import os
+        import memsync
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+                "MEMSYNC_REPO": temp, "MEMSYNC_HOME": temp, "MEMSYNC_TEMP": temp,
+                "MEMSYNC_NO_CHANNEL": "1", "MEMSYNC_ACTIVITY_SIGNAL": "0"}):
+            cmd = [sys.executable, "-B", memsync.__file__, "progress", "--agent", "codex",
+                   "--session", "private-writer", "--checkpoint", "--if-version", "0",
+                   "--text", "private-payload", "--task"]
+            def create(task):
+                res = subprocess.run(cmd + [task], capture_output=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return json.loads(res.stdout)["receipt"]["id"]
+            def render(mode, prompt="", cwd=temp):
+                data = json.dumps({"cwd": cwd, "prompt": prompt})
+                with patch.object(cli.sys, "stdin", io.StringIO(data)):
+                    rc, out = _run_main(["--hook", mode, "--root", temp])
+                self.assertEqual(rc, 0)
+                ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+                self.assertLessEqual(len(out.encode()), cli.HOOK_STDOUT_MAX_BYTES)
+                self.assertLessEqual(len(ctx.encode()), cli.HOOK_CONTEXT_MAX_BYTES)
+                self.assertNotIn("private-", out)
+                return ctx
+            one = create("private-a")
+            db = Path(memsync.P().journal)
+            before = db.read_bytes()
+            self.assertIn("--receipt " + one, render("session-start"))
+            self.assertIn("--receipt " + one, render("user-prompt", "이어서 진행해 주세요"))
+            self.assertNotIn(one, render("user-prompt", "계속", str(ROOT)))
+            self.assertEqual(db.read_bytes(), before)
+            two = create("private-b")
+            self.assertNotIn("--receipt", render("user-prompt", "continue"))
+            self.assertNotIn("--receipt", render("user-prompt", "private-a private-b"))
+            self.assertIn(one, render("user-prompt", "private-a 이어서"))
+            self.assertIn(two, render("user-prompt", "private-b 계속"))
+            db.write_bytes(before)
+            self.assertIn("HOLD", render("session-start"))
+            self.assertNotIn(one, render("user-prompt", "private-a"))
+
     def test_hook_session_start_and_user_prompt_under_byte_cap_without_prompt_leak(self):
         import io
         from unittest.mock import patch

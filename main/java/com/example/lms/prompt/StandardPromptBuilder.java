@@ -910,7 +910,9 @@ public class StandardPromptBuilder implements PromptBuilder {
             sb.append("### INSTRUCTIONS: Answer the general question directly and helpfully in the user's language. "
                     + "Use and cite retrieved passages ONLY when their marker is listed in CITABLE EVIDENCE METADATA and directly supports a claim you make — omit unused sources and URLs. "
                     + (Boolean.FALSE.equals(ctx.ragEnabled())
-                            ? "Use established general knowledge at the requested level of detail, "
+                            ? "Use established general knowledge at the requested level of detail. "
+                                    + "For physical quantities, state the relevant physical conditions (such as pressure for a boiling point), "
+                                    + "correct false premises and qualify approximate values. Clearly "
                                 : "When search results are empty, failed, or do not directly cover the question, give a concise answer from established general knowledge rather than refusing with evidence_needed alone, ")
                         + "state any uncertainty clearly, and leave out citations and URLs for that background.\n");
         } else if (!citableEvidenceAvailable && sourceConstrained) {
@@ -932,6 +934,13 @@ public class StandardPromptBuilder implements PromptBuilder {
                     + optionalEvidenceGap);
         } else {
             sb.append("### INSTRUCTIONS: Synthesize answers from relevant sources (higher authority first). Cite the parts that sources directly support, distinguish source opinions from facts, and mark unsupported source-dependent points as unconfirmed. Respect the requested source scope.\n");
+        }
+        if (citableEvidenceAvailable && !nativeFocusSearch && !retrievalOffDirectMode
+                && QueryTypeHeuristics.companyDefinitionSubject(safeQuery) != null) {
+            sb.append("If the current citable passages establish the intended company and its main business, "
+                    + "explain what it does in the first sentence with the directly supporting citation. "
+                    + "Follow with distinct supported details. Keep homonymous companies separate and state any "
+                    + "material uncertainty about the identity or main business.\n");
         }
         sb.append("### CRITICAL SYSTEM CONTEXT ###\n");
         sb.append("Current Date: ").append(currentDate).append("\n");

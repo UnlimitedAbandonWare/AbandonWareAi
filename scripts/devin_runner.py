@@ -972,6 +972,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 def _row_view(run_id: str, row: dict) -> dict:
     """Project one batch_status row into the observed result view."""
     state = row["state"]
+    if (any(key in row and type(row[key]) is not bool for key in ("terminal", "accepted", "returned"))
+            or not isinstance(row.get("acceptanceStatus", ""), str)
+            or (state == "DONE" and not all(k in row for k in ("terminal", "returned", "accepted")))):
+        return _unavailable_view(run_id, "malformed-sub-result")
     returned = row.get("returned") is True
     terminal = row.get("terminal") is True
     acceptance = row.get("acceptanceStatus", "UNKNOWN")
@@ -981,7 +985,10 @@ def _row_view(run_id: str, row: dict) -> dict:
         acceptance = "UNKNOWN"
     reason = row.get("reason")
     reason_code = reason.partition(":")[0].strip() if isinstance(reason, str) else ""
+    if not reason_code and not accepted and terminal:
+        reason_code = "receipt-unconfirmed" if acceptance != "FAIL" else "acceptance-failed"
     return {"run_id": run_id, "state": state, "started": row.get("started") is True,
+            "nativeAcceptance": {key: row.get(key) for key in ("accepted", "acceptanceStatus", "returned")},
             "terminal": terminal, "returned": returned, "accepted": accepted,
             "acceptanceStatus": acceptance, "modelSeen": row.get("modelSeen") or "",
             "result_dir": row.get("result_dir") if returned else None,
@@ -998,13 +1005,16 @@ def read_sub_results(run_ids, timeout: float) -> list:
     devin_sub's status accepts repeated --run-id and answers with
     {"ok": True, "runs": [...]}; previously every result read spawned its own
     devin_sub process (~0.3-0.6s each plus its JSON parse)."""
+    if __package__:
+        from .devin_offload_cli import RUN_ID_RE
+    else:
+        from devin_offload_cli import RUN_ID_RE
     ids = list(run_ids)
-    valid = {rid for rid in ids
-             if isinstance(rid, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,100}", rid)}
+    valid = dict.fromkeys(rid for rid in ids if isinstance(rid, str) and RUN_ID_RE.fullmatch(rid))
     views = {}
     if valid:
         command = [sys.executable, "-B", str(DEFAULT_SUB_CLI), "status"]
-        for rid in sorted(valid):
+        for rid in valid:
             command += ["--run-id", rid]
         rows, ok_receipt = None, False
         try:
@@ -1013,18 +1023,27 @@ def read_sub_results(run_ids, timeout: float) -> list:
                                       **_hidden_run_kwargs())
             receipt = json.loads(observed.stdout)
             rows = receipt.get("runs") if isinstance(receipt, dict) else None
-            ok_receipt = (observed.returncode == 0 and receipt.get("ok") is True
-                          and isinstance(rows, list))
+            ok_receipt = isinstance(rows, list) and (
+                (observed.returncode == 0 and receipt.get("ok") is True)
+                or (observed.returncode == 1 and receipt.get("ok") is False))
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-        by_id = {r.get("run_id"): r for r in rows if isinstance(r, dict)} if rows else {}
-        for rid in valid:
-            row = by_id.get(rid)
-            if ok_receipt and isinstance(row, dict) and isinstance(row.get("state"), str):
-                views[rid] = _row_view(rid, row)
+        matches = {rid: [] for rid in valid}
+        for row in rows if ok_receipt else ():
+            key = row.get("run_id") if isinstance(row, dict) else None
+            if isinstance(key, str) and key in matches:
+                matches[key].append(row)
+        for rid, found in matches.items():
+            if len(found) == 1 and isinstance(found[0].get("state"), str) and found[0]["state"].strip():
+                views[rid] = _row_view(rid, found[0])
             else:
-                views[rid] = _unavailable_view(rid, "sub-result-unavailable")
-    return [views.get(rid, _unavailable_view(rid, "invalid-sub-run-id")) for rid in ids]
+                reason = "duplicate-sub-result" if len(found) > 1 else "sub-result-unavailable"
+                views[rid] = _unavailable_view(rid, reason)
+        # batch_status returns ok=false for a partial registration lookup only.
+        if ok_receipt and not receipt["ok"] and all(row["state"] != "UNKNOWN" for row in views.values()):
+            views = {rid: _unavailable_view(rid, "contradictory-batch-status") for rid in valid}
+    return [views[rid] if isinstance(rid, str) and rid in views
+            else _unavailable_view(rid if isinstance(rid, str) else "", "invalid-sub-run-id") for rid in ids]
 
 
 def read_sub_result(run_id: str, timeout: float) -> dict:

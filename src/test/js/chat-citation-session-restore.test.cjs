@@ -214,21 +214,24 @@ for (const { name, fields, turnFields, live, context, badge } of restoreProvenan
 function loadModelHelpers() {
   const modelSelect=new Element('select');
   modelSelect.options=[];
+  const modelEvents=[];
+  modelSelect.dispatchEvent=event=>modelEvents.push(event.type);
   modelSelect.prepend=function(o){this.options.unshift(o);return o};
   modelSelect.appendChild=function(o){this.options.push(o);return o};
   const mode=new Element('select'); mode.value='auto';
   const sandbox={
     document:doc, state:{currentSessionId:44}, dom:{modelSelect,modelSelectionMode:mode,modelStatus:new Element(),googleSearchRescue:{dataset:{rescueOwnerScopeId:'owner-a'}}},
     pendingRestoredModelRoute:null, restoredSessionHydrationGeneration:3, localControlOverrideActive:false, chatModelCatalogReady:true,
+    lastRestoredModelNotice:null, Event,
     normalizeSessionIdValue:v=>Number.isFinite(Number(v))&&Number(v)>0?Number(v):null,
     requestedModelLabel:v=>v, setStatusRailValue:(el,text)=>{el.textContent=text}, syncControlStatus:()=>{}
   };
-  const c=load(['restoredSelectionMode','selectableOptionForValue','currentRestoredRouteOwnerScope','clearPendingRestoredModelRoute','rememberPendingRestoredModelRoute','pendingRestoredModelRouteIsCurrent','ensureUnavailableRestoredModelOption','applyPendingRestoredModelRoute'],sandbox);
-  return {c,modelSelect,mode,sandbox};
+  const c=load(['restoredSelectionMode','selectableOptionForValue','currentRestoredRouteOwnerScope','clearPendingRestoredModelRoute','rememberPendingRestoredModelRoute','pendingRestoredModelRouteIsCurrent','notifyRestoredModelRoute','ensureUnavailableRestoredModelOption','applyPendingRestoredModelRoute'],sandbox);
+  return {c,modelSelect,mode,sandbox,modelEvents};
 }
 
 test('delayed catalog applies the exact pending strict route only when selectable', () => {
-  const {c,modelSelect,mode}=loadModelHelpers();
+  const {c,modelSelect,mode,modelEvents}=loadModelHelpers();
   c.rememberPendingRestoredModelRoute('chatgpt-oauth:gpt-6.2-sol','strict',44);
   assert.equal(c.applyPendingRestoredModelRoute({hydrated:false}),false);
   const opt=new Element('option'); opt.value='chatgpt-oauth:gpt-6.2-sol'; opt.disabled=false;
@@ -236,6 +239,7 @@ test('delayed catalog applies the exact pending strict route only when selectabl
   assert.equal(c.applyPendingRestoredModelRoute({hydrated:true}),true);
   assert.equal(modelSelect.value,'chatgpt-oauth:gpt-6.2-sol');
   assert.equal(mode.value,'strict');
+  assert.deepEqual(modelEvents,['awx:session-model-restored']);
 });
 
 test('manual override and stale owner/session cancel a pending restored route', () => {

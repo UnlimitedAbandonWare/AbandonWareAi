@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO_ROOT / "scripts"
@@ -18,6 +19,29 @@ import bench_github_memory_synergy as bench  # noqa: E402
 
 
 class BenchGithubMemorySynergyTests(unittest.TestCase):
+    def test_catalog_order_survives_tied_topics_without_inventing_dates(self):
+        from orch import know
+        import dev_knowledge_catalog as catalog
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            path = root / catalog.DEFAULT_CATALOG_REL
+            path.parent.mkdir(parents=True)
+            path.write_text("{}", encoding="utf-8")
+            entries = [dict(id=key, score=10, sourceFreshness="current",
+                            period="2026-12") for key in ("A", "Z")]
+            with patch.object(catalog, "query_catalog", return_value={"entries": entries}):
+                rows = know.lookup(root, "sensor")
+            self.assertEqual([row["id"] for row in rows], ["A", "Z"])
+            self.assertIsNone(rows[0]["verifiedAt"])
+
+    def test_supplemental_questions_are_scored_separately(self):
+        result = bench.eval_patch_memory()
+        self.assertEqual((len(bench.EVAL_CASES), len(bench.HOLDOUT_CODEX_CASES)), (12, 8))
+        self.assertEqual(result["queryCount"], 16)
+        self.assertEqual(len(set(row["id"] for row in result["cases"])), 16)
+        self.assertEqual(result["falseReuse"], 0)
+        self.assertTrue(all(row["payloadBytes"] <= 1800 for row in result["cases"]))
+
     def test_live_benchmark_and_compare_schema(self):
         rep = bench.run_benchmark(REPO_ROOT)
         self.assertEqual(rep["schemaVersion"], bench.SCHEMA)

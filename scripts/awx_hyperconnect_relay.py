@@ -5,6 +5,11 @@
 Connects GPT Pro Web, Antigravity Desktop, Codex Desktop, and UnlimitedAbandon DOT
 by composing existing Orchestra, task_context, and sentinel primitives.
 Stdlib-first, Python -B safe, zero git writes, zero network/paid calls, zero secret reads.
+
+수동 인계는 intake에 --task-id, --directive-id, --bridge-file, --bridge-at,
+--author-surface를 지정해 먼저 확인한다. 같은 입력에 --delivered와
+--expect-sha256 <미리보기의 directiveSha256>을 추가해야 로컬 수신을 기록한다.
+이때 출처는 사용자가 지정한 값이며 다른 앱의 인증이나 수신을 증명하지 않는다.
 """
 from __future__ import annotations
 
@@ -140,7 +145,7 @@ def _binding_matches(root: Path, path: str, expected: object) -> bool:
 
 
 def run_git_ro(root: Path, args: list[str], timeout: int = 15) -> tuple[int, str]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
     try:
         proc = subprocess.run(["git", "--no-optional-locks", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
         return proc.returncode, proc.stdout.strip()
@@ -239,7 +244,7 @@ def resolve_github_links(root: Path, branch: str, source_sha: str, paths: list[s
         rc_ls, line = run_git_ro(root, ["ls-tree", anchor_sha, "--", norm])
         parts = line.split()
         remote_oid = parts[2] if (rc_ls == 0 and len(parts) >= 4 and parts[1] == "blob") else None
-        rc_hb, local_oid = run_git_ro(root, ["hash-object", str(root / norm)]) if (root / norm).is_file() else (1, "")
+        rc_hb, local_oid = run_git_ro(root, ["hash-object", "--no-filters", "--", norm]) if (root / norm).is_file() else (1, "")
         if remote_oid and rc_hb == 0 and remote_oid == local_oid:
             links.append({"path": norm, "blobSha": remote_oid, "url": f"{REPO_URL}/blob/{anchor_sha}/{norm}"})
         else:
@@ -261,22 +266,89 @@ def is_signal_publication_commit(commit_message: str, changed_paths: list[str]) 
     return bool(cleaned) and all(any(p == pref.rstrip("/") or p.startswith(pref) for pref in SIGNAL_ONLY_PREFIXES) for p in cleaned)
 
 
+def _bridge_reference(root: Path, path: Path, at: str) -> dict[str, Any]:
+    """명시한 인계 한 건의 위치와 지문만 반환한다. 본문과 전체 경로는 저장하지 않는다."""
+    if not re.fullmatch(r"Context-Bridge-[0-9]{8}\.md", path.name) or path.drive.startswith("\\\\"):
+        raise HyperconnectError("invalid-bridge-file")
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} KST", at):
+        raise HyperconnectError("invalid-bridge-time")
+    try:
+        path = path.absolute()
+        if any(part.lower().startswith((".secrets", ".env")) or part.lower() in {".git", ".codex", ".aws"}
+               for part in path.parts):
+            raise HyperconnectError("protected-bridge-path")
+        if any(p.is_symlink() or getattr(p.lstat(), "st_file_attributes", 0) & 0x400
+               for p in (*reversed(path.parents), path)) or not path.is_file():
+            raise HyperconnectError("unsafe-bridge-path")
+        with path.open("rb") as stream:
+            data = stream.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise HyperconnectError("bridge-size-limit")
+        lines = data.decode("utf-8-sig").replace("\r\n", "\n").splitlines(keepends=True)
+    except (OSError, UnicodeError):
+        raise HyperconnectError("bridge-read-failed") from None
+    headings = [i for i, line in enumerate(lines) if re.match(r"^#{1,6}[ \t]+", line)]
+    matches = [i for i in headings if re.match(r"^#{1,6}[ \t]+" + re.escape(at) + r"(?=\s|$)", lines[i])]
+    if len(matches) != 1:
+        raise HyperconnectError("bridge-section-missing-or-ambiguous")
+    start = matches[0]
+    end = next((i for i in headings if i > start), len(lines))
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    if end == start + 1:
+        raise HyperconnectError("bridge-section-empty")
+    br, branch = run_git_ro(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    rc, head = run_git_ro(root, ["rev-parse", "HEAD"])
+    if br or rc or branch == "HEAD" or not re.fullmatch(r"[\w./-]+", branch) or not HEX40_RE.fullmatch(head):
+        raise HyperconnectError("bridge-local-source-unresolved")
+    return {"file": path.name, "atKst": at, "startLine": start + 1, "endLine": end,
+            "sectionSha256": sha256_hex("".join(lines[start:end]).encode("utf-8")),
+            "localBranch": branch, "localHead": head}
+
+
 def intake_directive(
     store_dir: Path, *, directive_id: str, task_id: str, directive_text: str,
     author_surface: str = "gptpro_web", target_executor: str = "antigravity_desktop",
     parent_task_id: str | None = None, approval_mode: str = "bounded-local-edit", delivered: bool = False,
+    bridge_file: Path | None = None, bridge_at: str = "", expect_sha256: str = "", root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    if not SAFE_ID_RE.fullmatch(directive_id) or not SAFE_ID_RE.fullmatch(task_id):
+    if not all(SAFE_ID_RE.fullmatch(x) for x in (directive_id, task_id)) or (
+            parent_task_id is not None and not SAFE_ID_RE.fullmatch(parent_task_id)):
         raise HyperconnectError("invalid-directive-or-task-id")
     if author_surface not in SURFACES or target_executor not in SURFACES or approval_mode not in APPROVAL_MODES:
         raise HyperconnectError("invalid-surface-or-approval-mode")
-    digest, now = sha256_hex(sanitize_rel_text(directive_text).encode("utf-8")), utc_now()
+    identity = {"directiveId": directive_id, "taskId": task_id, "parentTaskId": parent_task_id,
+                "authorSurface": author_surface, "targetExecutor": target_executor, "approvalMode": approval_mode}
+    if bridge_file is not None:
+        if directive_text or author_surface not in ("gptpro_web", "chatgpt_dot"):
+            raise HyperconnectError("invalid-bridge-source")
+        identity.update(targetExecutor="codex_desktop", approvalMode="read-only",
+                        bridgeRef=_bridge_reference(root, bridge_file, bridge_at),
+                        localAckOnly=True, liveCrossProductVerified=False)
+        assert_secret_free(identity)
+        digest = sha256_hex(canonical_bytes(identity))
+        # 미리보기만으로는 전달이나 실행을 기록하지 않는다.
+        if (delivered or expect_sha256) and expect_sha256 != digest:
+            raise HyperconnectError("bridge-preview-digest-mismatch")
+        if not delivered:
+            return {**identity, "state": "PREVIEW", "directiveSha256": digest}
+    else:
+        if bridge_at or expect_sha256:
+            raise HyperconnectError("bridge-file-required")
+        digest = sha256_hex(sanitize_rel_text(directive_text).encode("utf-8"))
+    now = utc_now()
     with store_lock(store_dir):
         ledger = load_ledger(store_dir)
         prev = ledger["directives"].get(directive_id)
         if prev and prev["directiveSha256"] != digest:
             raise HyperconnectError("directive-id-digest-conflict")
-        rec = prev or {"directiveId": directive_id, "taskId": task_id, "parentTaskId": parent_task_id, "directiveSha256": digest, "authorSurface": author_surface, "targetExecutor": target_executor, "approvalMode": approval_mode, "authoredAtUtc": now, "deliveredAtUtc": None, "appliedAtUtc": None, "appliedExecutionId": None, "state": "DIRECTIVE_AUTHORED"}
+        if prev and (prev.get("bridgeRef") != identity.get("bridgeRef")
+                     or any(prev.get(k) != v for k, v in identity.items())):
+            raise HyperconnectError("directive-scope-conflict")
+        if prev and (not delivered or prev["deliveredAtUtc"] is not None):
+            return dict(prev)
+        rec = prev or {**identity, "directiveSha256": digest, "authoredAtUtc": now, "deliveredAtUtc": None,
+                       "appliedAtUtc": None, "appliedExecutionId": None, "state": "DIRECTIVE_AUTHORED"}
         if delivered and rec["deliveredAtUtc"] is None:
             rec["deliveredAtUtc"] = now
         if rec["state"] != "APPLIED_BY_EXECUTOR" and delivered:
@@ -368,6 +440,7 @@ def build_signal_envelope(
     open_issues: list[str], next_action: str, parent_task_id: str | None = None,
     directive_id: str | None = None, publication_sha: str | None = None,
     hop_trail: list[str] | None = None, approval_mode: str = "read-only", fast_stop_mode: bool = False,
+    journal_sha256: str | None = None, observation_sha256: str | None = None,
 ) -> dict[str, Any]:
     if not SAFE_ID_RE.fullmatch(task_id) or not SAFE_ID_RE.fullmatch(execution_id):
         raise HyperconnectError("invalid-task-or-execution-id")
@@ -378,12 +451,27 @@ def build_signal_envelope(
     trail = list(hop_trail or [actor_surface])
     if len(trail) > MAX_HOPS or len(set(trail)) != len(trail):
         raise HyperconnectError("signal-hop-cycle-or-cap-exceeded")
-    _, branch = run_git_ro(root, ["rev-parse", "--abbrev-ref", "HEAD"])
-    _, head = run_git_ro(root, ["rev-parse", "HEAD"])
+    if journal_sha256 is not None and observation_sha256 is not None:
+        raise HyperconnectError("ambiguous-local-source")
+    local_digest = observation_sha256 if observation_sha256 is not None else journal_sha256
+    if local_digest is not None:
+        # 대화별 저널에는 다른 작업의 게시판, 원격 참조, 경로를 수집하지 않는다.
+        if not HEX64_RE.fullmatch(local_digest) or modified_files or receipts or publication_sha:
+            raise HyperconnectError("invalid-local-journal")
+        _, branch = run_git_ro(root, ["rev-parse", "--abbrev-ref", "HEAD"], timeout=1)
+        _, head = run_git_ro(root, ["rev-parse", "HEAD"], timeout=1)
+        branch = branch or "unknown"
+        siblings = {"foreignLeaseCount": None, "foreignLeases": [], "activeIntents": [], "leaseScanSkipped": True}
+        gh_info = {"remoteSha": None, "commitReachable": False, "links": [], "unpublishedPaths": []}
+    else:
+        _, branch = run_git_ro(root, ["rev-parse", "--abbrev-ref", "HEAD"])
+        _, head = run_git_ro(root, ["rev-parse", "HEAD"])
     source_sha = head if HEX40_RE.fullmatch(head) else "0" * 40
     norm_files, rel_paths, tc_card = _normalize_files_and_context(root, task_id, modified_files)
     eval_recs, verified_ok, ev_sha = evaluate_receipts(root, receipts, task_id=task_id)
-    gh_info = resolve_github_links(root, branch or "codex/owned-runtime-browser-restart", source_sha, rel_paths)
+    if local_digest is None:
+        gh_info = resolve_github_links(root, branch or "codex/owned-runtime-browser-restart", source_sha, rel_paths)
+        siblings = collect_active_sibling_work(root, exclude_task=task_id, fast_only=fast_stop_mode)
     now = utc_now()
     pub_reachable = bool(publication_sha and gh_info["remoteSha"] and gh_info["commitReachable"] and run_git_ro(root, ["merge-base", "--is-ancestor", publication_sha, gh_info["remoteSha"]])[0] == 0)
     completed_ts = now if completion_state in {"COMPLETED", "PARTIAL", "FAILED"} else None
@@ -402,10 +490,14 @@ def build_signal_envelope(
             "purpose": sanitize_rel_text(purpose, root)[:240], "latestUserRequirements": [sanitize_rel_text(x, root)[:180] for x in latest_requirements[:6]],
             "modifiedFiles": norm_files, "verificationReceipts": eval_recs, "designVsImplDelta": [sanitize_rel_text(x, root)[:200] for x in design_deltas[:6]],
             "openIssues": [sanitize_rel_text(x, root)[:200] for x in open_issues[:6]], "nextAction": sanitize_rel_text(next_action, root)[:220],
-            "activeSiblingWork": collect_active_sibling_work(root, exclude_task=task_id, fast_only=fast_stop_mode),
+            "activeSiblingWork": siblings,
             "github": gh_info, "taskContextRelay": tc_card,
         },
     }
+    if journal_sha256 is not None:
+        envelope["payload"]["journalSha256"] = journal_sha256
+    if observation_sha256 is not None:
+        envelope["payload"]["observationSha256"] = observation_sha256
     assert_secret_free(envelope, "signal-envelope")
     return envelope
 
@@ -437,35 +529,81 @@ def render_latest_handoff_md(envelope: dict[str, Any]) -> str:
     return "\n".join(lines)[:3200] + "\n"
 
 
+def _latest_task_signal(ledger: dict[str, Any], out_dir: Path, task: str) -> str | None:
+    latest = ledger.get("latestByTask", {}).get(task)
+    if latest:
+        return latest
+    # 기존 대장은 전체 최신 신호 또는 작업별 파일로 확인한다.
+    last = ledger.get("latestSignalId")
+    if ledger["signals"].get(last, {}).get("envelope", {}).get("taskId") == task:
+        return last
+    path = out_dir / "tasks" / task / "SIGNAL.json"
+    return parse_strict_json(path.read_bytes()).get("signalId") if path.is_file() else None
+
+
+def _write_current_views(ledger: dict[str, Any], out_dir: Path, env: dict[str, Any]) -> None:
+    """대장 잠금 안에서 최신 신호의 누락되거나 달라진 파일만 복구한다."""
+    task, sid = env["taskId"], env["signalId"]
+    folders = [out_dir] if ledger.get("latestSignalId") == sid else []
+    if _latest_task_signal(ledger, out_dir, task) == sid:
+        folders.append(out_dir / "tasks" / task)
+    for folder in folders:
+        for name, body in (("SIGNAL.json", canonical_bytes(env)),
+                           ("LATEST_HANDOFF.md", render_latest_handoff_md(env).encode("utf-8"))):
+            path = folder / name
+            if not path.is_file() or path.read_bytes() != body:
+                atomic_write_bytes(path, body)
+
+
+def _same_handoff(old: dict[str, Any], new: dict[str, Any]) -> bool:
+    # 신호 ID에는 포함되지 않은 작업 지시, 문제 기록과 다음 조치도 비교한다.
+    fields = ("directiveId", "actor", "branch", "approvalScope", "hopTrail", "publicationSha")
+    payload = ("purpose", "latestUserRequirements", "designVsImplDelta", "openIssues", "nextAction")
+    return (all(old.get(k) == new.get(k) for k in fields)
+            and all(old["payload"].get(k) == new["payload"].get(k) for k in payload))
+
+
 def postprocess_and_store(root: Path, store_dir: Path, out_dir: Path, envelope: dict[str, Any], *, commit_message: str = "", commit_paths: list[str] | None = None) -> dict[str, Any]:
     if (commit_message or commit_paths) and is_signal_publication_commit(commit_message, commit_paths or []):
         return {"status": "SIGNAL_COMMIT_LOOP_SUPPRESSED", "signalId": envelope["signalId"]}
     sig_id, slot_key = envelope["signalId"], f"{envelope['taskId']}|{envelope['executionId']}|r{envelope['revision']}"
-    sig_bytes, handoff_md = canonical_bytes(envelope), render_latest_handoff_md(envelope).encode("utf-8")
     with store_lock(store_dir):
         ledger = load_ledger(store_dir)
-        if sig_id in ledger["signals"]:
-            existing = ledger["signals"][sig_id]
+        existing = ledger["signals"].get(sig_id)
+        pinned = ledger["slotPins"].get(slot_key)
+        if existing and _same_handoff(existing["envelope"], envelope):
             existing["duplicateCount"] = int(existing.get("duplicateCount") or 0) + 1
             save_ledger(store_dir, ledger)
+            _write_current_views(ledger, out_dir, existing["envelope"])
             return {"status": "DUPLICATE_SUPPRESSED", "signalId": sig_id, "signalState": existing["envelope"]["signalState"]}
-        pinned = ledger["slotPins"].get(slot_key)
-        if pinned and pinned != sig_id:
+        if existing or (pinned and pinned != sig_id):
             ledger["quarantine"].append({"slotKey": slot_key, "signalId": sig_id, "reason": "conflicting-slot-digest"})
             save_ledger(store_dir, ledger)
             return {"status": "HOLD_CONFLICTING_DIGEST", "signalId": sig_id, "pinnedSignalId": pinned}
+        current = _latest_task_signal(ledger, out_dir, envelope["taskId"])
+        prior = ledger["signals"].get(current, {}).get("envelope", {})
+        if prior.get("executionId") == envelope["executionId"] and prior["revision"] > envelope["revision"]:
+            raise HyperconnectError("superseded-revision")
         if envelope.get("directiveId"):
             drec = ledger["directives"].get(envelope["directiveId"])
-            if drec is None or drec["taskId"] != envelope["taskId"] or drec.get("deliveredAtUtc") is None:
+            if (drec is None or drec["taskId"] != envelope["taskId"] or drec.get("deliveredAtUtc") is None
+                    or drec.get("parentTaskId") != envelope.get("parentTaskId")
+                    or drec["targetExecutor"] != envelope["actor"]["surface"]):
                 raise HyperconnectError("directive-undelivered-or-task-mismatch")
-            drec.update(state="APPLIED_BY_EXECUTOR", appliedAtUtc=envelope["timestamps"]["completedAtUtc"] or utc_now(), appliedExecutionId=envelope["executionId"])
+            ref = drec.get("bridgeRef")
+            if ref:
+                if (ref["localHead"] != envelope["sourceSha"] or ref["localBranch"] != envelope["branch"]
+                        or envelope["approvalScope"]["mode"] != "read-only"):
+                    raise HyperconnectError("bridge-source-or-scope-mismatch")
+                # 수동 인계 자료를 읽은 사실은 지시 실행이나 외부 반영의 증거가 아니다.
+            else:
+                drec.update(state="APPLIED_BY_EXECUTOR", appliedAtUtc=envelope["timestamps"]["completedAtUtc"] or utc_now(), appliedExecutionId=envelope["executionId"])
         ledger["slotPins"][slot_key] = sig_id
         ledger["latestSignalId"] = sig_id
+        ledger.setdefault("latestByTask", {})[envelope["taskId"]] = sig_id
         ledger["signals"][sig_id] = {"envelope": envelope, "duplicateCount": 0, "relays": {}}
         save_ledger(store_dir, ledger)
-    for target_folder in (out_dir, out_dir / "tasks" / envelope["taskId"]):
-        atomic_write_bytes(target_folder / "SIGNAL.json", sig_bytes)
-        atomic_write_bytes(target_folder / "LATEST_HANDOFF.md", handoff_md)
+        _write_current_views(ledger, out_dir, envelope)
     return {"status": "RECORDED", "signalId": sig_id, "signalState": envelope["signalState"], "signalPath": (out_dir / "SIGNAL.json").as_posix(), "handoffPath": (out_dir / "LATEST_HANDOFF.md").as_posix(), "evidenceSha256": envelope["evidenceSha256"]}
 
 
@@ -500,6 +638,8 @@ def relay_to_targets(root: Path, store_dir: Path, out_dir: Path, signal_id: str,
         if rec is None:
             raise HyperconnectError(f"unknown-signal:{signal_id}")
         env, results = rec["envelope"], {}
+        if _latest_task_signal(ledger, out_dir, env["taskId"]) != signal_id:
+            raise HyperconnectError("superseded-or-unconfirmed-task-signal")
         prior_relays = rec.setdefault("relays", {})
         for target in targets:
             if target not in SURFACES:
@@ -516,7 +656,8 @@ def relay_to_targets(root: Path, store_dir: Path, out_dir: Path, signal_id: str,
                     existing_orch_id=existing_oid if HEX12_RE.fullmatch(existing_oid) else None,
                 )
             elif target in {"chatgpt_dot", "local_codex_dot"}:
-                results[target] = _stage_dot_relay(out_dir, env, target)
+                directive = ledger["directives"].get(env.get("directiveId"), {})
+                results[target] = _stage_dot_relay(out_dir, env, target, directive.get("bridgeRef"))
             elif target == "gptpro_web":
                 results[target] = _stage_gptpro_git_memory_draft(root, out_dir, env)
             else:
@@ -552,30 +693,70 @@ def _stage_codex_relay(
     return {"status": "STAGED_AWAITING_ACK", "cardPath": card_path.as_posix(), "orchestraSignalId": orch_id, "parentOrchestraSignalId": parent_orch_id, "acknowledged": False}
 
 
-def _stage_dot_relay(out_dir: Path, env: dict[str, Any], target: str) -> dict[str, Any]:
+def _stage_dot_relay(out_dir: Path, env: dict[str, Any], target: str,
+                     bridge_ref: dict[str, Any] | None = None) -> dict[str, Any]:
     dot_path, gh = out_dir / "tasks" / env["taskId"] / f"DOT_RELAY_{target}.md", env["payload"]["github"]
+    checks = sorted({r["verdict"] for r in env["payload"]["verificationReceipts"]})
+    issues = len(env["payload"]["openIssues"])
     lines = [
         f"# DOT RELAY CARD ({target}) — {env['taskId']} r{env['revision']}",
         f"- signalId: `{env['signalId']}` | sourceSha: `{env['sourceSha']}` | evidenceSha256: `{env['evidenceSha256']}`",
+        f"- branch: `{env['branch']}` | directiveId: `{env.get('directiveId') or 'none'}`",
+        f"- checks={','.join(checks) or 'NOT_RUN'} | openIssues={issues} | localOnly=true | liveCrossProductVerified=false",
         f"- state: `{env['completionState']}` (`verifiedAt={env['timestamps']['verifiedAtUtc']}`)",
-        f"- remoteSha: `{gh['remoteSha'] or 'unobserved'}` (`commitReachable={gh['commitReachable']}`)",
-        f"- purpose: {env['payload']['purpose']}", f"- nextAction: `{env['payload']['nextAction']}`",
-        f"- ackCmd: `python -B scripts/awx_hyperconnect_relay.py ack --signal-id {env['signalId']} --receiver {target} --session-ref <dot-session> --stage READ --evidence-sha256 {env['evidenceSha256']}`",
+        f"- remoteSha: `{gh['remoteSha'] or 'unobserved'}` (local tracking ref, `commitReachable={gh['commitReachable']}`)",
     ]
-    body = ("\n".join(lines) + "\n").encode("utf-8")[:1599]
+    if env["payload"].get("journalSha256"):
+        lines.extend([
+            f"- journal SHA-256 {env['payload']['journalSha256']}",
+            "- 로컬 저널의 보고값. 웹 전달·수신과 실제 반영은 미확인.",
+        ])
+    elif env["payload"].get("observationSha256"):
+        lines.extend([
+            f"- observation SHA-256 {env['payload']['observationSha256']}",
+            "- 로컬 실패 신호. 해결·외부 수신 미확인.",
+        ])
+    elif bridge_ref:
+        lines.extend([
+            f"- 수동 인계 `{bridge_ref['file']}` {bridge_ref['atKst']} ({bridge_ref['startLine']}–{bridge_ref['endLine']}행)",
+            f"- 단락 SHA-256 `{bridge_ref['sectionSha256']}`",
+            f"- 로컬 추적 참조에서 확인되지 않은 파일 {len(gh['unpublishedPaths'])}개. 웹 수신 및 자동 동기화 미확인.",
+        ])
+    else:
+        lines.append(f"- ackCmd: `python -B scripts/awx_hyperconnect_relay.py ack --signal-id {env['signalId']} --receiver {target} --session-ref <dot-session> --stage READ --evidence-sha256 {env['evidenceSha256']}`")
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    if len(body) > 1599:
+        raise HyperconnectError("dot-card-metadata-too-large")
+    for key in ("nextAction", "purpose"):
+        text = GIT_MEMORY_PRIVATE_RE.sub("ref", env["payload"][key])
+        line = f"- {key}: {text}\n".encode("utf-8")
+        if len(body) + len(line) > 1599:
+            line = line[:max(0, 1599 - len(body) - 4)].decode("utf-8", "ignore").encode("utf-8")
+            body += line + b"...\n" if line else b""
+            break
+        body += line
     atomic_write_bytes(dot_path, body)
-    return {"status": "STAGED_AWAITING_ACK", "cardPath": dot_path.as_posix(), "wireBytes": len(body), "acknowledged": False}
+    result = {"status": "STAGED_AWAITING_ACK", "cardPath": dot_path.as_posix(), "wireBytes": len(body), "acknowledged": False}
+    if env["payload"].get("journalSha256") or env["payload"].get("observationSha256"):
+        result["cardSha256"] = sha256_hex(body)
+    return result
 
 
 def _stage_gptpro_git_memory_draft(root: Path, out_dir: Path, env: dict[str, Any]) -> dict[str, Any]:
     clean_blobs: dict[str, str] = {}
     for item in env["payload"]["modifiedFiles"]:
         rel = item["path"]
-        if not rel.lower().startswith(("data/", "var/", "scratch/")):
+        if (not rel.lower().startswith(("data/", "var/", "scratch/"))
+                and _binding_matches(root, rel, item.get("postimageSha256"))):
             rc, line = run_git_ro(root, ["ls-tree", env["sourceSha"], "--", rel])
             parts = line.split()
-            if rc == 0 and len(parts) >= 4 and parts[1] == "blob" and HEX40_RE.fullmatch(parts[2]):
+            rc_blob, working = run_git_ro(root, ["hash-object", "--no-filters", "--", rel])
+            if (rc == rc_blob == 0 and len(parts) >= 4 and parts[1] == "blob"
+                    and HEX40_RE.fullmatch(working) and parts[2] == working):
                 clean_blobs[rel] = parts[2]
+    # 일부 파일만 일치하는 변경 묶음을 커밋 전체의 근거로 사용하지 않는다.
+    if len(clean_blobs) != len(env["payload"]["modifiedFiles"]):
+        clean_blobs.clear()
     safe_role = GIT_MEMORY_PRIVATE_RE.sub("ref", env["actor"]["role"])[:40] or "Carbon"
     draft = {
         "phase": "handoff", "sender": "codex", "recipient": "gptpro", "baseCommit": env["sourceSha"], "sourceCommit": env["sourceSha"], "files": clean_blobs,
@@ -628,6 +809,7 @@ def record_ack(store_dir: Path, out_dir: Path, *, signal_id: str, receiver: str,
                 expected_digest = cur.get("userReachReceiptSha256") if stage == "USER_REACHED" else (cur.get("resultSha256") if stage == "APPLIED" else "")
                 if expected_digest and result_sha256 != expected_digest:
                     raise HyperconnectError("ack-conflicting-stage-digest")
+                _write_current_views(ledger, out_dir, env)
                 return {"status": stage, "signalId": signal_id, "receiver": receiver, "ackAtUtc": cur["ackAtUtc"], "signalState": env["signalState"], "idempotentReplay": True}
             if ACK_STAGE_RANK[stage] < ACK_STAGE_RANK.get(cur_stage, 0):
                 raise HyperconnectError("ack-stage-regression-forbidden")
@@ -648,13 +830,8 @@ def record_ack(store_dir: Path, out_dir: Path, *, signal_id: str, receiver: str,
             env["timestamps"]["userReachedAtUtc"] = now
         env["signalState"] = _aggregate_ack_signal_state(str(env.get("signalState") or "GENERATED"), receivers)
         rec["relays"][receiver].update(acknowledged=True, status=stage)
-        is_latest = ledger.get("latestSignalId") == signal_id
         save_ledger(store_dir, ledger)
-        folders = [out_dir / "tasks" / env["taskId"], *([out_dir] if is_latest else [])]
-        for folder in folders:
-            if folder.is_dir():
-                atomic_write_bytes(folder / "SIGNAL.json", canonical_bytes(env))
-                atomic_write_bytes(folder / "LATEST_HANDOFF.md", render_latest_handoff_md(env).encode("utf-8"))
+        _write_current_views(ledger, out_dir, env)
     return {"status": stage, "signalId": signal_id, "receiver": receiver, "ackAtUtc": now, "signalState": env["signalState"]}
 
 
@@ -768,9 +945,15 @@ def _build_cli() -> argparse.ArgumentParser:
         p.add_argument(flag, type=Path, default=default)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("probe")
-    s_in = sub.add_parser("intake")
-    for flag in ("--directive-id", "--task-id", "--text"):
+    s_in = sub.add_parser("intake", description=__doc__.split("\n\n")[-1])
+    for flag in ("--directive-id", "--task-id"):
         s_in.add_argument(flag, required=True)
+    source = s_in.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text")
+    source.add_argument("--bridge-file", type=Path, help="로컬 Context-Bridge 파일에서 한 단락의 위치와 지문만 미리 봅니다.")
+    s_in.add_argument("--bridge-at", default="", help="인계 제목의 YYYY-MM-DD HH:MM KST")
+    s_in.add_argument("--author-surface", choices=("chatgpt_dot", "gptpro_web"), help="직접 확인한 수동 인계 출처")
+    s_in.add_argument("--expect-sha256", default="", help="--delivered로 로컬에 기록할 때 확인한 미리보기 directiveSha256")
     s_in.add_argument("--parent-task-id", default=None)
     s_in.add_argument("--delivered", action="store_true")
     sub.add_parser("postprocess").add_argument("--spec-json", type=Path, required=True)
@@ -807,7 +990,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "probe":
         out = probe_prerequisites(root)
     elif args.cmd == "intake":
-        out = intake_directive(store_dir, directive_id=args.directive_id, task_id=args.task_id, directive_text=args.text, parent_task_id=args.parent_task_id, delivered=args.delivered)
+        if bool(args.bridge_file) != bool(args.author_surface):
+            raise HyperconnectError("bridge-file-and-author-required-together")
+        out = intake_directive(store_dir, directive_id=args.directive_id, task_id=args.task_id,
+                               directive_text=args.text or "", parent_task_id=args.parent_task_id,
+                               author_surface=args.author_surface or "gptpro_web", delivered=args.delivered,
+                               bridge_file=args.bridge_file, bridge_at=args.bridge_at,
+                               expect_sha256=args.expect_sha256, root=root)
     elif args.cmd == "postprocess":
         spec = parse_strict_json(args.spec_json.read_bytes())
         out = postprocess_and_store(root, store_dir, out_dir, build_signal_envelope(root, **spec["envelope"]), commit_message=str(spec.get("commitMessage") or ""), commit_paths=list(spec.get("commitPaths") or []))

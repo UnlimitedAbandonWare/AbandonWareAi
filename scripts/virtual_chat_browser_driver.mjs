@@ -8,6 +8,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { inspectAnswerTrace, traceExecutionFactsMatch } from './chat_public_browser_verify.mjs';
 
 const req = createRequire(import.meta.url);
 const { selectModel, bareModelId } = req('./browser_model_select.js');
@@ -466,6 +467,14 @@ class DriverSession {
     const newErrs = this.consoleErrors.length + this.pageErrors.length - prevErrCount;
     const hasFinalPayload = Boolean(parsed.finalPayload);
     const fp = parsed.finalPayload || {};
+    const currentTrace = domAssistants.length === prevAssistantCount + 1
+      ? await inspectAnswerTrace(this.page.locator('#chatWindow .message.assistant').nth(prevAssistantCount)).catch(() => null)
+      : null;
+    const currentTraceBound = currentTrace?.panelCount === 1 && currentTrace.receiptCount === 1
+      && fp.traceTurnId != null && currentTrace.traceTurnId === String(fp.traceTurnId);
+    const visibleTraceLines = currentTraceBound && currentTrace.open && currentTrace.receiptVisible
+      ? await currentTrace.receipt.locator(':scope > dd > span:visible').allInnerTexts().catch(() => [])
+      : [];
     const wireEvidence = Array.isArray(fp.evidence) && fp.evidence.length
       ? fp.evidence
       : (Array.isArray(fp.citations) ? fp.citations : []);
@@ -488,6 +497,11 @@ class DriverSession {
       citations: wireEvidence,
       traceFacts: fp.executionTrace?.facts || {},
       traceVisibleInUi: traceVisible,
+      currentTurnTracePanelCount: currentTrace?.panelCount ?? 0,
+      currentTurnTraceOpen: currentTrace?.open === true,
+      currentTurnTraceReceiptVisible: currentTrace?.receiptVisible === true,
+      currentTurnTraceBound: currentTraceBound,
+      currentTurnTraceMatchesWire: traceExecutionFactsMatch(fp.executionTrace?.facts, visibleTraceLines),
       completed: Boolean(hasFinalPayload && !isHttpErr && !parsed.streamError && streamData?.closed),
       cancelled: cancelled || parsed.cancelled,
       streamError: parsed.streamError || (isHttpErr ? ('http_' + streamData.httpStatus) : null),

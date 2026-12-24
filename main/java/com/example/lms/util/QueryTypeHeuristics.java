@@ -23,7 +23,7 @@ public final class QueryTypeHeuristics {
     private static final Pattern HAS_HANGUL_OR_LETTER = Pattern.compile(".*[\\p{IsHangul}\\p{L}].*");
     private static final Pattern DIGITS_ONLY = Pattern.compile("\\d+");
     private static final Pattern SCOPED_LEADING_CONNECTIVE = Pattern.compile(
-            "(?iu)^(?:(?:그럼|그러면|혹시|근데|그런데|그리고)[ \\t]+)+");
+            "(?iu)^(?:(?:그럼|그러면|혹시|근데|그런데|그리고)[,，]?\\h+)+");
     private static final String TYPED_ENTITY = "(?:인물|캐릭터|기능|도구|장치|제품|서비스|모델|프로젝트|개념|기술|기체)";
     private static final String SCOPED_DETAIL_FACET = "(?:(?:기본|전투|작동|정확한|주요)\\h+)?"
             + "(?:등급|원소|무기|역할|동작|방식|제약|지원|비용|장단점|설정|사양|특징|사용법|출시)";
@@ -142,8 +142,21 @@ public final class QueryTypeHeuristics {
     private static final Pattern ORGANIZATION_NAME_DEFINITION = Pattern.compile(
             "^([\\p{L}][\\p{L}\\p{N}·.&_-]{1,31}"
                     + "[ \\t]+(?:엔터테인먼트|홀딩스|스튜디오|프로덕션|코퍼레이션|컴퍼니))"
-                    + "(?:이|가|은|는)?[ \\t]+(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠|"
-                    + "(?:무슨|어떤)[ \\t]+회사(?:야|예요|인가요|입니까))[?.!？！。]*$");
+                    + "(?:이|가|은|는)?[ \\t]+(?:뭐냐|뭐야|뭐지|뭐예요|뭐에요|뭔가요|뭐죠)[?.!？！。]*$");
+    private static final String COMPANY_NAME_WORD = "[\\p{L}\\p{N}][\\p{L}\\p{N}·.&+_-]{0,31}?";
+    private static final Pattern COMPANY_NAME_DEFINITION = Pattern.compile(
+            "^(" + COMPANY_NAME_WORD + "(?:\\h+" + COMPANY_NAME_WORD + "){0,4})"
+                    + "(?:이|가|은|는)?\\h+(?:무슨|어떤)\\h+회사(?:야|예요|에요|인가요|입니까|인가|냐|죠|인지)"
+                    + "[?.!？！。]*$");
+    private static final Pattern COMPANY_SUBJECT_SCOPE = Pattern.compile(
+            "(?iu)(?:^|\\h)(?:[\\p{L}\\p{N}]{1,32}에서(?:의|만)?|회사|업체|기업|내가|네가|"
+                    + "(?:문서|자료|보고서)에\\h+따르면|"
+                    + "내|우리|저희|당사|사내|첨부|본|찾은|읽은|나온|나오는|말한|공유한|보여준|언급한|적힌|"
+                    + "동명의|같은|채용|비교|및|또는|대)(?=\\h|$)");
+    private static final Pattern COMPANY_SUBJECT_COORDINATION = Pattern.compile(
+            "[\\p{L}\\p{N}]\\h*하고\\h+(?=[\\p{L}\\p{N}])");
+    private static final java.util.Set<String> COMPANY_SUBJECT_LABELS = java.util.Set.of(
+            "주식회사", "대표", "ceo", "협력사");
     private static final Pattern CONTEXTUAL_ORGANIZATION_NAME = Pattern.compile(
             "^(?:이|그|저|제가|네가|(?:내|우리|저희|너희|당사)(?:가|팀|회사|학교|기관|조직)?|"
                     + "방금|아까|어제|오늘|지난번|예전|이전|해당|현재|어떤|무슨|사내|내부|비공개|"
@@ -399,14 +412,15 @@ public final class QueryTypeHeuristics {
         if (query == null) {
             return null;
         }
-        String question = QueryIntentSignals.analyze(query).normalizedQuery().strip();
+        var intent = QueryIntentSignals.analyze(query);
+        String question = SCOPED_LEADING_CONNECTIVE.matcher(intent.normalizedQuery().strip()).replaceFirst("");
+        String company = companyDefinitionSubject(question, intent);
+        if (company != null) return company;
         var match = UNQUALIFIED_NAME_DEFINITION.matcher(question);
         if (!match.matches()) {
-            question = SCOPED_LEADING_CONNECTIVE.matcher(question).replaceFirst("");
             match = ORGANIZATION_NAME_DEFINITION.matcher(question);
-            var organizationIntent = QueryIntentSignals.analyze(question);
             if (!match.matches() || CONTEXTUAL_ORGANIZATION_NAME.matcher(question).find()
-                    || hasExcludedScopeOrTopicShift(question, organizationIntent)) {
+                    || hasExcludedScopeOrTopicShift(question, intent)) {
                 return null;
             }
         }
@@ -419,6 +433,28 @@ public final class QueryTypeHeuristics {
                 || LOCAL_LOOKUP_REFERENTS.contains(normalized)
                 || LOCAL_DEFINITION_REFERENTS.contains(normalized)
                 || isStopToken(normalized) ? null : name;
+    }
+
+    /** Recognize an explicit company identity request without rewriting the user question. */
+    public static String companyDefinitionSubject(String query) {
+        if (query == null) return null;
+        var intent = QueryIntentSignals.analyze(query);
+        String question = SCOPED_LEADING_CONNECTIVE.matcher(intent.normalizedQuery().strip()).replaceFirst("");
+        return companyDefinitionSubject(question, intent);
+    }
+
+    private static String companyDefinitionSubject(String question, QueryIntentSignals.IntentSignalResult intent) {
+        var match = COMPANY_NAME_DEFINITION.matcher(question);
+        if (!match.matches() || intent.hasRecencyCue() || intent.hasTimeSensitiveFactCue()
+                || hasExcludedScopeOrTopicShift(question, intent)
+                || CONTEXTUAL_ORGANIZATION_NAME.matcher(question).find()
+                || SCOPED_TYPED_PRIVATE_SCOPE.matcher(question).find()) return null;
+        String name = match.group(1).replaceAll("\\h+", " ");
+        String normalized = name.toLowerCase(Locale.ROOT);
+        return COMPANY_SUBJECT_SCOPE.matcher(name).find() || MULTI_ENTITY_CONJUNCTION.matcher(name).find()
+                || COMPANY_SUBJECT_COORDINATION.matcher(name).find() || COMPANY_SUBJECT_LABELS.contains(normalized)
+                || LOCAL_LOOKUP_SCOPE.matcher(name).matches() || LOCAL_LOOKUP_REFERENTS.contains(normalized)
+                ? null : name;
     }
 
     /** Extract a standalone title for the final verifier, which must also resolve it from current sources. */
@@ -540,7 +576,7 @@ public final class QueryTypeHeuristics {
         if (s.isEmpty()) {
             return false;
         }
-        return DEFINITONAL.matcher(s).matches();
+        return DEFINITONAL.matcher(s).matches() || companyDefinitionSubject(s) != null;
     }
 
     /**

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -511,6 +513,79 @@ def eval_holdout_conditional(root: Path) -> dict[str, Any]:
     }
 
 
+def _patch_fixture():
+    """Synthetic, independent of the tracked catalog and any user's journal."""
+    records = [
+        ("trailers", "작업 번호 누락", "_experience_entries", "test_split_trailers",
+         "빈 줄 때문에 마지막 묶음만 읽음", "원본과 게시본 경로 대조",
+         "커밋할 때 남긴 작업 번호 누락 원인은 뭐였지?"),
+        ("handoff", "검사 인계", "filter_remaining_acceptance", "test_revision_mismatch",
+         "지시 개정 후에는 이전 검사가 무효", "현재 개정과 검사 원본 대조",
+         "Devin에서 SOL로 검사 인계할 때 그냥 건너뛰어도 되나?"),
+        ("index", "공유 색인", "load_checkpoint", "test_stale_snapshot",
+         "다른 범위의 색인으로 현재 소스를 입증할 수 없음", "고정 소스와 범위 버전 대조",
+         "공유 색인은 최신인가?"),
+        ("receipt", "자기 응답", "restore_signal", "test_self_ack",
+         "발신자가 쓴 응답은 수신 증거가 아님", "독립 수신자의 부모 커밋 확인",
+         "PR 9 자기 응답은 PC 수신인가?"),
+    ]
+    entries, probes = [], []
+    for key, symptom, symbol, check, reason, follow, question in records:
+        sha = hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()
+        report, task = f"docs/{key}-proof.md", f"job-{key}"
+        entry = dict(id=f"fixture-{key}", domain="agent-ops", title=symptom,
+                     keywords=[symptom], summary=reason, reuseGuidance=follow,
+                     validityClass="NEEDS_VERIFICATION", checks=[check],
+                     sourceBindings=[dict(path=f"scripts/{key}.py", symbol=symbol)],
+                     provenance=dict(commits=[sha], journals=[task], reports=[report]))
+        entries.append(entry)
+        for kind, ask in (("symptom", question), ("symbol", f"{symbol} 왜 바꿨지?"),
+                          ("check", f"{check} 남은 검사는?"),
+                          ("origin", f"{(sha, task, Path(report).name, sha[:10])[len(entries)-1]} 지난 수정 알려줘")):
+            probes.append((f"{key}-{kind}", ask, entry))
+    return entries, probes
+
+
+def eval_patch_memory() -> dict[str, Any]:
+    """Score returned evidence fields independently from keyword and rank hits."""
+    import dev_knowledge_catalog as dkc
+    entries, probes = _patch_fixture()
+    cases = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        catalog = root / dkc.DEFAULT_CATALOG_REL
+        catalog.parent.mkdir(parents=True)
+        payload = json.dumps({"schemaVersion": dkc.SCHEMA, "entries": entries}, ensure_ascii=False)
+        catalog.write_bytes(payload.encode())
+        for entry in entries:
+            binding = entry["sourceBindings"][0]
+            path = root / binding["path"]
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(f"def {binding['symbol']}(): pass\n", encoding="utf-8")
+        for case_id, ask, expected in probes:
+            start = time.perf_counter()
+            result = dkc.query_catalog(root, ask=ask, limit=3, max_bytes=1750)
+            elapsed = round((time.perf_counter() - start) * 1000, 3)
+            hits = result.get("entries") or []
+            top = hits[0] if hits else {}
+            origin = expected["provenance"]
+            rank = next((i for i, e in enumerate(hits, 1) if e["id"] == expected["id"]), None)
+            cases.append(dict(id=case_id, rank=rank, elapsedMs=elapsed,
+                              payloadBytes=len(json.dumps(result, ensure_ascii=False).encode()),
+                              evidence=top.get("reports") == origin["reports"] and
+                                       top.get("commits") == origin["commits"],
+                              reason=top.get("summary") == expected["summary"],
+                              scope=top.get("validityClass") == expected["validityClass"],
+                              nextCheck=top.get("reuseGuidance") == expected["reuseGuidance"],
+                              falseReuse=any(e.get("validityClass") == "IMMEDIATE_REUSE" for e in hits)))
+    fingerprint = json.dumps([entries, probes], ensure_ascii=False, sort_keys=True).encode()
+    return dict(queryCount=len(cases), inputSha256=hashlib.sha256(fingerprint).hexdigest(),
+                top1=sum(c["rank"] == 1 for c in cases), top3=sum(bool(c["rank"]) for c in cases),
+                falseReuse=sum(c["falseReuse"] for c in cases),
+                correct=sum(c["rank"] == 1 and all(c[k] for k in ("evidence", "reason", "scope", "nextCheck"))
+                            for c in cases), p95Ms=_p95([c["elapsedMs"] for c in cases]), cases=cases)
+
+
 def run_benchmark(root: Path) -> dict[str, Any]:
     tools = (
         "dev_knowledge_catalog",
@@ -527,6 +602,7 @@ def run_benchmark(root: Path) -> dict[str, Any]:
         "queryCount": len(EVAL_CASES),
         "results": results,
         "holdoutCodex": holdout,
+        "patchMemory": eval_patch_memory(),
     }
 
 

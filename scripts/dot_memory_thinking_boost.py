@@ -450,7 +450,7 @@ def _github_knowledge_records(root, query, now):
             "tier": 1,
             "kind": "github-memory",
             "ref": f"docs/kb/historical-dev-knowledge-catalog.json#{wid}",
-            "when": "2026-12-13",
+            "when": "",
             "line": _oneline(f"[{w.get('validityClass')}] {wid}: {w.get('warning')}"),
             "score": 8.5,
         })
@@ -465,12 +465,22 @@ def _github_knowledge_records(root, query, now):
         tag = f"{e.get('validityClass')}/{fresh}"
         if not is_current:
             tag = f"DRIFTED/{tag}"
+            # A documented historical match can answer "why" without giving
+            # it current-code status or the pack's visible-term bonus.
+            if (fresh == "drifted" and raw_score >= 35
+                    and (e.get("reports") or e.get("commits"))
+                    and e.get("validityClass") not in ("CONFLICT_OR_OBSOLETE", "NEEDS_VERIFICATION")):
+                rank_score = round(5.5 + min(raw_score / 35.0, 3.5), 2)
         line = _oneline(f"[{tag}] {eid}: {e.get('summary')}")
         # Compare visible matches on the same scale as tier-one pack lines.
         if fresh == "current" and e.get("validityClass") == "IMMEDIATE_REUSE":
             visible = line.removeprefix(f"[{tag}] ")
             rank_score = max(rank_score, round(_TIER_ONE_TERM_WEIGHT * _match_score(visible, terms), 2))
-        when = str(e.get("lastVerifiedAt") or e.get("period") or "2026-12")
+        when = str(e.get("lastVerifiedAt") or "")
+        period = str(e.get("period") or "")
+        if not when and re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", period):
+            when = period
+            line = f"[record period {period}] {line}"
         hits.append({
             "tier": 1,
             "kind": "github-memory",

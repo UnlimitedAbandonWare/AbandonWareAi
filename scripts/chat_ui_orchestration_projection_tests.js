@@ -357,6 +357,69 @@ test('web receipts replace provisional rows and deduplicate only the same provid
   }
 });
 
+test('provider attempts survive replay, empty final, omitted final and conflicting receipts honestly', () => {
+  const { buildMechanismProjection: build, describeSearchRow } = require(PROJECTION_PATH);
+  const row = { provider: 'brave', outcome: 'OK', clientAttemptObserved: true,
+    providerReceiptObserved: true, httpStatus: 200, returnedCount: 2, providerAttemptId: 'hash:111111111111' };
+  const rows = [row, { ...row, providerAttemptId: 'hash:222222222222' }, { ...row, provider: 'naver' }, row];
+  const start = build(null, {}, { searchProviders: rows });
+  assert.equal(start.lanes.web.rows.length, 3);
+  const next = searches => build(start, {}, { executionTrace: { searches } }).lanes.web;
+  assert.match(next(undefined).observationNote, /잠정/);
+  const empty = next([]);
+  assert.equal(empty.rows.length, 0);
+  assert.equal(empty.outcome, 'NOT_OBSERVED');
+  assert.match(empty.observationNote, /잠정.*3건/);
+  assert.equal(next(rows).observationNote, null);
+  const timed = next([{ ...row, queryHash: 'hash:0123456789ab', latencyMs: 83 }]);
+  assert.match(describeSearchRow(timed.rows[0]).text, /0123456789ab.*83\s*ms/);
+  const failed = rows.map(r => ({ ...r, outcome: 'EXCEPTION', httpStatus: null, providerReceiptObserved: false }));
+  for (const observed of [true, false]) {
+    const web = build(null, {}, { executionTrace: { searches: failed, facts: {
+      'web.codex.invoked': observed, 'web.codex.searchCallObserved': observed,
+      'web.codex.rescuedLegacyFailure': observed } } }).lanes.web;
+    assert.equal(web.codex.rescuedLegacy, observed);
+    assert.equal(web.rows.length, 3);
+    assert.ok(web.rows.every(r => r.outcome !== 'OK' && r.reason === 'no_receipt'));
+  }
+  const clash = next([row, { ...row, httpStatus: 201 }]).rows[0];
+  assert.equal(clash.reason, 'conflict');
+  assert.equal(clash.httpStatus, null);
+  const partial = build(start, {}, { executionTrace: { searches: rows, facts: {
+    'search.receipts.omittedCount': 9, 'search.receipts.compacted': true } } });
+  assert.match(partial.lanes.web.observationNote, /9건 생략/);
+  assert.match(build(partial, {}, {}).lanes.web.observationNote, /9건 생략/);
+  assert.equal(next([{ ...row, receiptKind: 'hybrid_provider_search_method' }]).rows.length, 0);
+  for (const [patch, label] of [
+    [{ receiptBinding: 'unknown' }, /연결 확인 불가/], [{ httpStatus: 401 }, /인증/],
+    [{ httpStatus: 403 }, /인증/], [{ httpStatus: 429 }, /요청 제한/], [{ httpStatus: 503 }, /제공자 오류/],
+    [{ failureClass: 'CLIENT_CANCELLED' }, /취소/], [{ failureClass: 'BREAKER_OR_COOLDOWN' }, /대기/],
+    [{ failureClass: 'TIMEOUT_OR_BUDGET' }, /시간/],
+    [{ failureReason: 'timeout', providerReceiptObserved: false, httpStatus: null }, /시간 초과/],
+    [{ failureReason: 'CLIENT_CANCELLED', providerReceiptObserved: false, httpStatus: null }, /취소/]
+  ]) {
+    const failed = next([{ ...row, ...patch }, { ...row, provider: 'naver' }]).rows;
+    assert.match(describeSearchRow(failed[0]).text, label);
+    assert.notEqual(failed[0].outcome, 'OK');
+    assert.equal(failed[1].outcome, 'OK');
+  }
+});
+
+test('three observed searches with matching hashes replay once per attempt', () => {
+  const { buildMechanismProjection: build, describeSearchRow } = require(PROJECTION_PATH);
+  const attempts = [10, 4, 10].map((returnedCount, i) => ({
+    provider: i === 2 ? 'naver' : 'brave', returnedCount, httpStatus: 200, receiptKind: 'provider_wire',
+    clientAttemptObserved: true, providerReceiptObserved: true, outcome: 'OK', latencyMs: 200 + i,
+    queryHash: 'hash:' + String(i % 2 + 1).repeat(12), providerAttemptId: 'hash:' + String(i + 1).repeat(12)
+  }));
+  const fields = { executionTrace: { searches: [...attempts, attempts[1]] } };
+  const web = build(build(null, {}, fields), {}, fields).lanes.web;
+  assert.deepEqual(web.rows.map(r => [r.provider, r.httpStatus, r.returnedCount]),
+    [['brave', 200, 10], ['brave', 200, 4], ['naver', 200, 10]]);
+  assert.equal(new Set(web.rows.map(r => r.queryHash)).size, 2);
+  assert.ok(web.rows.every(r => describeSearchRow(r).text.includes(r.latencyMs + ' ms')));
+});
+
 test('web assembly preserves observed execution when a different lane is skipped', () => {
   const { buildMechanismProjection } = require(PROJECTION_PATH);
   const brave = { provider: 'brave', outcome: 'OK', returnedCount: 4, afterFilterCount: 4,
@@ -399,6 +462,48 @@ test('subsystem status allowlist preserves budget and provider state across rebi
   assert.equal(live.subsystems.states.codexWebState, 'PROVIDER_BUSY');
   assert.equal(live.subsystems.states.vectorRagState, undefined);
   assert.deepEqual(buildMechanismProjection(null, {}, fields, { rebind: true }).subsystems, live.subsystems);
+});
+
+test('verified vector store calls stay visible without inventing a retrieval outcome', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const row = { executionId: '11111111-1111-1111-1111-111111111111', bindingVerified: true,
+    outcome: 'UNKNOWN', storeAttempts: 2, storeResponses: 2, rawMatchCount: null, keptCount: null };
+  const project = (...vectorRetrievals) => buildMechanismProjection(null, {}, { vectorRetrievals }).lanes.vector;
+  const v = project(row, row);
+  assert.equal(v.storeAttempts, 2);
+  assert.equal(v.storeResponses, 2);
+  assert.equal(v.returnedCount, null);
+  assert.equal(v.keptCount, null);
+  assert.equal(v.evidenceLevel, 'summary_only');
+  assert.equal(v.outcome, 'UNKNOWN');
+  assert.deepEqual(v.receiptIssues, ['UNKNOWN_OUTCOME']);
+  for (const patch of [{ storeResponses: 3 }, { bindingVerified: false }, { executionId: null },
+    { storeAttempts: '2' }, { storeResponses: 0 }, { rawMatchCount: 4, keptCount: 2 }]) {
+    assert.equal(project({ ...row, ...patch }).storeResponses, null);
+  }
+  const conflict = project(row, { ...row, storeResponses: 1 });
+  assert.equal(conflict.hasConflict, true);
+  assert.equal(conflict.storeResponses, null);
+  assert.equal(project(row, { ...row, executionId: '22222222-2222-2222-2222-222222222222' }).storeAttempts, null);
+});
+
+test('separate verified store operations remain distinct and missing history never reuses an earlier answer', () => {
+  const { buildMechanismProjection } = require(PROJECTION_PATH);
+  const a = { executionId: '11111111-1111-1111-1111-111111111111', bindingVerified: true,
+    outcome: 'UNKNOWN', storeAttempts: 2, storeResponses: 2 };
+  const b = { ...a, executionId: '22222222-2222-2222-2222-222222222222', storeResponses: 1 };
+  const project = (...vectorRetrievals) => buildMechanismProjection(null, {}, { vectorRetrievals });
+  const live = project(a, a, b);
+  assert.deepEqual(live.lanes.vector.storeOperations, [{ attempts: 2, responses: 2 }, { attempts: 2, responses: 1 }]);
+  assert.equal(live.lanes.vector.storeAttempts, null);
+  for (const rows of [[a, b, { ...b, storeResponses: 2 }], [a, { ...b, bindingVerified: false }],
+    [a, { ...b, storeResponses: 4 }], [a, { ...b, outcome: 'OK', rawMatchCount: 2, keptCount: 1 }]]) {
+    assert.equal(project(...rows).lanes.vector.storeOperations, null);
+  }
+  const historical = buildMechanismProjection(live, {}, { executionTrace: { facts: {} } }, { restored: true });
+  assert.equal(historical.lanes.vector.historyWithoutCounts, true);
+  assert.equal(historical.lanes.vector.storeOperations, undefined);
+  assert.equal(historical.lanes.vector.outcome, 'NOT_OBSERVED');
 });
 
 test('vector receipts separate incomplete observations from conflicting executions', () => {

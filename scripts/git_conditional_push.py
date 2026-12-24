@@ -16,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from codex_git_inspect import MESSAGE_LABEL_KEYS
 from git_auto_commit_orchestrator import hooks_active
 from git_auto_commit_policy import (
     CycleError, OID, emit, exact_root, gate, git, git_text, run, safe_regular, tool_json,
@@ -204,6 +205,23 @@ def _apply_sanitized_blobs(repo: Path, tree_oid: str, overlays: list[tuple[str, 
         return out_tree if OID.fullmatch(out_tree) else None
 
 
+def _projection_message(body: str, parsed_trailers: str, source: str) -> str:
+    """Append the source SHA to the existing Git-parsed trailer block."""
+    keys = {}
+    for line in parsed_trailers.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            keys.setdefault(key.strip().casefold(), set()).add(value.strip())
+    previous = keys.get("source-commit")
+    if keys.get("source-head") or (previous and previous != {source}):
+        raise CycleError("projection-source-trailer-conflict")
+    newline = "\r\n" if "\r\n" in body else "\n"
+    if previous:
+        return body.rstrip() + newline
+    separator = newline if keys.keys() - MESSAGE_LABEL_KEYS else newline * 2
+    return body.rstrip() + separator + f"Source-Commit: {source}" + newline
+
+
 def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                                  head_tree: str, state: dict, receipt: dict | None = None) -> str:
     existing = state.get("pendingCandidateOid")
@@ -246,12 +264,14 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                 chain_ok = True
                 projected_count = 0
                 for c_oid in commits:
-                    meta_proc = git(repo, "show", "-s", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%T%x00%B", c_oid)
-                    parts = meta_proc.stdout.decode("utf-8", errors="replace").split("\0", 7) if meta_proc.returncode == 0 else []
-                    if len(parts) != 8 or not OID.fullmatch(parts[6]):
+                    fmt = "%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%T%x00%(trailers:only,unfold)%x00%B"
+                    meta_proc = git(repo, "show", "-s", "--no-notes", "--no-show-signature",
+                                    f"--format={fmt}", c_oid)
+                    parts = meta_proc.stdout.decode("utf-8", errors="replace").split("\0", 8) if meta_proc.returncode == 0 else []
+                    if len(parts) != 9 or not OID.fullmatch(parts[6]):
                         chain_ok = False
                         break
-                    an, ae, ad, cn, ce, cd, c_tree, body = parts
+                    an, ae, ad, cn, ce, cd, c_tree, trailers, body = parts
                     if prev_pub != base:
                         mt = git(repo, "merge-tree", "--write-tree", f"--merge-base={prev_pub}", base, c_oid)
                         mt_tree = mt.stdout.decode("utf-8", errors="replace").splitlines()[0].strip() if mt.returncode == 0 and mt.stdout else ""
@@ -267,7 +287,7 @@ def _create_or_reuse_projection(repo: Path, branch: str, base: str, head: str,
                         c_tree = san_tree
                     if c_tree == parent_tree:
                         continue
-                    msg = body.rstrip() + ("" if f"Source-Commit: {c_oid}" in body else f"\n\nSource-Commit: {c_oid}\n")
+                    msg = _projection_message(body, trailers, c_oid)
                     c_env = {
                         **base_env,
                         "GIT_AUTHOR_NAME": an or "codex",

@@ -16,6 +16,29 @@ import dot_tool_pick as picker
 
 
 class SkillEvidenceRouteTest(unittest.TestCase):
+    def test_skydive_entry_precedes_commands_and_never_echoes_payload(self):
+        import vibe_preflight
+        for text, skill in (
+            ("[SD접수] 상태 조회 | 데빈 결과 조회 어디까지 했어?", "demo1-skydive-intake"),
+            ("[SD접수] 문안 작성 | 커밋해 줘라고 쓰는 문안을 작성해 줘.", "demo1-skydive-intake"),
+            ("$demo1-skydive-intake [SD접수] 연결 확인 | 작은새", "demo1-skydive-intake"),
+            ("[SD개발] | 인증 API의 토큰 만료 처리 수정해 줘", "demo1-skydive-develop"),
+            ("로그: [SD개발] 서버 재시작해 줘", None),
+            ("화면: 데모원 워커를 재시작해 줘", None),
+            ("“데모원 워커를 재시작해 줘”", None),
+            ("> 데모원 워커를 재시작해 줘", None),
+            ("[SD개발] | 로그: 오류 처리 수정해 줘.", None),
+            ("[SD개발] 파일 수정해 줘. 아니, 그만.", None),
+            ("[SD모름] 커밋해 줘", None),
+        ):
+            with self.subTest(text=text):
+                result = picker.pick(ROOT, text)
+                self.assertEqual(vibe_preflight.tool_pick_route(result)["skill"], skill)
+                self.assertEqual(result["executionStatus"], "NOT_RUN")
+                self.assertFalse(result["primaryCommand"])
+                self.assertFalse(result["preflight"].get("nextCommand"))
+                self.assertNotIn(text, json.dumps(result, ensure_ascii=False))
+
     def test_partial_cache_is_ignored_without_refresh(self):
         scored = [(-1, i, {"id": n}) for i, n in enumerate(("a", "b"))]
         with mock.patch("uaw_dynamic_skill_bridge.load_fresh_cache",

@@ -8,11 +8,59 @@ import com.example.lms.service.chat.ChatRunRegistry;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CodexSearchTraceTest {
+    @Test
+    void prefetchMergeRejectsForeignRowsAndPreservesDistinctSameRequestAttempts() {
+        var registry = new ChatRunRegistry();
+        org.springframework.test.util.ReflectionTestUtils.setField(registry, "replayCapacity", 16);
+        org.springframework.test.util.ReflectionTestUtils.setField(registry, "ttlSeconds", 300);
+        var run = registry.beginOrJoin(1L).context();
+        var owner = AttachmentOwnerIdentity.forAdministrator("synthetic");
+        var request = ChatRequestDto.builder().sessionId(1L).build();
+        request.bindVerifiedRequestOwner(owner);
+        var foreign = ChatRequestDto.builder().sessionId(1L).build();
+        foreign.bindVerifiedRequestOwner(AttachmentOwnerIdentity.forAdministrator("different-owner"));
+        String key = "web.naver.filter.runs";
+        String retrieval = "hash:aaaaaaaaaaaa";
+        String search = "hash:bbbbbbbbbbbb";
+        String attempt = "hash:cccccccccccc";
+        MDC.put("x-request-id", "synthetic-request");
+        try (var scope = ChatRunExecutionContext.bind(run)) {
+            ChatWorkflowRequestTraceEnvelope.rehydrateRequestCorrelation("synthetic-request");
+            String requestHash = (String) TraceStore.get("requestId");
+            var captured = attempt(requestHash, retrieval, search, attempt);
+            var stale = attempt("hash:ffffffffffff", retrieval, search, attempt);
+            var otherRetrieval = attempt(requestHash, "hash:dddddddddddd", search, attempt);
+            var otherSearch = attempt(requestHash, retrieval, "hash:eeeeeeeeeeee", attempt);
+            var otherAttempt = attempt(requestHash, retrieval, search, "hash:111111111111");
+            var existing = List.of(stale, otherRetrieval, otherSearch, otherAttempt);
+            TraceStore.put(key, existing);
+            var envelope = new ChatWorkflowRequestTraceEnvelope.ControllerPrefetch(run, owner.hash(),
+                    requestHash, requestHash, Map.of(key, List.of(captured)), Map.of(), Map.of());
+
+            ChatWorkflowRequestTraceEnvelope.restoreControllerPrefetch(foreign, envelope);
+            assertThat(TraceStore.get(key)).isEqualTo(existing);
+            ChatWorkflowRequestTraceEnvelope.restoreControllerPrefetch(request, envelope);
+            ChatWorkflowRequestTraceEnvelope.restoreControllerPrefetch(request, envelope);
+
+            assertThat(TraceStore.get(key)).isEqualTo(List.of(otherRetrieval, otherSearch, otherAttempt, captured));
+        } finally {
+            TraceStore.clear();
+            MDC.remove("x-request-id");
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(registry, "shutdown");
+        }
+    }
+
+    private static Map<String, Object> attempt(String request, String retrieval, String search, String attempt) {
+        return Map.of("provider", "naver", "requestId", request, "retrievalExecutionId", retrieval,
+                "searchExecutionId", search, "providerAttemptId", attempt);
+    }
+
     @Test
     void bindsNativeReceiptToExactPrefetchAndRestoresASecretFreeAnswerTrace() {
         var registry = new ChatRunRegistry();

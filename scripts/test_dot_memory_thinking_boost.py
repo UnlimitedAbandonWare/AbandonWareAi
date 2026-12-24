@@ -412,6 +412,37 @@ class TestStartupCost(unittest.TestCase):
                         hits = boost.recall(needle, root=tmp)
                     self.assertEqual(hits[0]["kind"], expected)
 
+    def test_record_month_has_distinct_label_and_never_replaces_a_check_date(self):
+        import dev_knowledge_catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / dev_knowledge_catalog.DEFAULT_CATALOG_REL
+            path.parent.mkdir(parents=True)
+            path.write_text("{}", encoding="utf-8")
+            entries = [dict(id="record", period="2026-07"),
+                       dict(id="invalid", period="2026-15"),
+                       dict(id="verified", period="2026-07", lastVerifiedAt="2026-07-29")]
+            with patch.object(dev_knowledge_catalog, "query_catalog", return_value={"entries": entries}):
+                hits = boost._github_knowledge_records(tmp, "history", None)
+            self.assertEqual([row["when"] for row in hits], ["2026-07", "", "2026-07-29"])
+            self.assertIn("record period", hits[0]["line"])
+            self.assertNotIn("record period", hits[2]["line"])
+
+    def test_historical_evidence_retains_relevance_and_warns_about_drift(self):
+        import dev_knowledge_catalog
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp) / dev_knowledge_catalog.DEFAULT_CATALOG_REL
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text("{}", encoding="utf-8")
+            strong = dict(id="PAST", score=60, sourceFreshness="drifted",
+                          validityClass="FAILURE_LESSON_PRESERVE", reports=["report.md"])
+            weak = dict(id="OTHER", score=12, sourceFreshness="current")
+            with patch.object(dev_knowledge_catalog, "query_catalog",
+                              return_value={"entries": [strong, weak]}):
+                hits = boost.recall("old failure", root=tmp)
+            self.assertIn("#PAST", hits[0]["ref"])
+            self.assertIn("DRIFTED", hits[0]["line"])
+            self.assertEqual(hits[0]["when"], "")
+
     def test_bm25_github_memory_outranks_stale_and_future_timestamp_gets_zero_bonus(self):
         future = datetime(2099, 1, 1, tzinfo=timezone.utc)
         now = datetime(2026, 12, 13, tzinfo=timezone.utc)

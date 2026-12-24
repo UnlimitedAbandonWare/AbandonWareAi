@@ -1381,8 +1381,15 @@ function validateTurnTraces(raw) {
 
 function turnTracesByTurnId(turnTraces) {
   const map = new Map();
-  for (const trace of Array.isArray(turnTraces) ? turnTraces : []) {
-    if (trace && normalizeMessageTurnId(trace.turnId) !== null) map.set(trace.turnId, trace);
+  const traces = Array.isArray(turnTraces) ? turnTraces : [];
+  const counts = new Map();
+  for (const trace of traces) {
+    if (!trace || normalizeMessageTurnId(trace.turnId) === null) continue;
+    counts.set(trace.turnId, (counts.get(trace.turnId) || 0) + 1);
+    counts.set(trace.snapshotId, (counts.get(trace.snapshotId) || 0) + 1);
+  }
+  for (const trace of traces) {
+    if (trace && counts.get(trace.turnId) === 1 && counts.get(trace.snapshotId) === 1) map.set(trace.turnId, trace);
   }
   return map;
 }
@@ -1410,7 +1417,9 @@ function validateSessionDetail(candidateId, detail) {
       (detail.settings === null || typeof detail.settings !== "object" || Array.isArray(detail.settings))) {
     return null;
   }
-  const turnTraces = validateTurnTraces(detail.turnTraces);
+  const turnTraces = validateTurnTraces(detail.turnTraces).filter(trace =>
+    (trace.fields.sessionId === undefined || trace.fields.sessionId === String(expectedId)) &&
+    (trace.fields.assistantMessageId === undefined || normalizeMessageTurnId(trace.fields.assistantMessageId) === trace.turnId));
   const tracesByTurnId = turnTracesByTurnId(turnTraces);
   const messages = detail.messages
     .filter((message) => {
@@ -1452,15 +1461,16 @@ function sessionListRowMetadata(candidateId) {
 }
 
 let visibleTraceRefreshGeneration = 0;
+let traceRefreshDeniedSession = null;
 const executionModeReceipts = new WeakMap();
 
 async function refreshVisibleTurnTraces() {
   const refreshGeneration = ++visibleTraceRefreshGeneration;
   const hydrationGeneration = restoredSessionHydrationGeneration;
   const sid = normalizeSessionIdValue(state.currentSessionId) || restoreCurrentSessionId();
-  if (!sid || !window.AwxChatTraceUi?.enabled() || !dom.chatMessages) return;
+  if (!sid || traceRefreshDeniedSession === sid || !window.AwxChatTraceUi?.enabled() || !dom.chatMessages) return;
   try {
-    const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
+    const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`), { cache: "no-store" });
     const detail = await response.json();
     if (refreshGeneration !== visibleTraceRefreshGeneration ||
         hydrationGeneration !== restoredSessionHydrationGeneration ||
@@ -1498,13 +1508,21 @@ async function refreshVisibleTurnTraces() {
       else if (legacyTurns.has(turnId)) window.AwxChatTraceUi?.upsertLegacySummary?.(bubble, true);
     }
     restoreSessionModeBadge(sid, validated);
-  } catch (_) {
+  } catch (error) {
+    if (refreshGeneration === visibleTraceRefreshGeneration && [401, 403, 429].includes(error?.status)) {
+      traceRefreshDeniedSession = sid;
+    }
     // Trace restoration is diagnostic only; the transcript remains available.
   }
 }
 
 document.addEventListener("change", event => {
   if (!event.target?.matches?.("[data-chat-trace-toggle]")) return;
+  if (event.detail?.traceOwnerReset === true) {
+    visibleTraceRefreshGeneration += 1;
+    traceRefreshDeniedSession = null;
+    return;
+  }
   if (window.AwxChatTraceUi?.enabled()) {
     for (const bubble of dom.chatMessages?.querySelectorAll(".message.assistant") || []) {
       const executionMode = executionModeReceipts.get(bubble);
@@ -4433,9 +4451,9 @@ function renderAssistantFinalAnswer(bubble, text) {
   markAssistantAnswerReady(bubble, safeText);
 }
 
-function replaceWithSanitizedHtml(bubble, html) {
-  const cleanHtml = stripAssistantReasoningBlocks(html);
-  return window.AwxChatTraceUi?.upsert(bubble, { html: cleanHtml }) || null;
+function replaceWithSanitizedHtml(bubble, html, { detailStatus, detailReason } = {}) {
+  const cleanHtml = typeof html === "string" ? stripAssistantReasoningBlocks(html) : "";
+  return window.AwxChatTraceUi?.upsert(bubble, { html: cleanHtml, detailStatus, detailReason }) || null;
 }
 
 function appendSanitizedTraceBlock(bubble, rawHtml) {
@@ -4444,8 +4462,7 @@ function appendSanitizedTraceBlock(bubble, rawHtml) {
 }
 
 function renderTraceHtml(payload = {}, bubble) {
-  const holder = bubble;
-  replaceWithSanitizedHtml(holder, payload.html || "");
+  replaceWithSanitizedHtml(bubble, payload.html, payload.traceSignal || {});
 }
 
 function selectionEntropySignal(payload = {}) {
@@ -8003,6 +8020,8 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
           : bubble?.dataset?.webRequested === "false" ? false : null
       });
     } catch { /* Optional diagnostics must not interrupt final answer delivery or ACK. */ }
+    if (bubble?.dataset.answerTraceSessionId === String(sid) && !ephemeral && !generationIncomplete &&
+        window.AwxChatTraceUi?.needsRecovery?.(bubble)) void refreshVisibleTurnTraces();
     if (bubble && completeAnswer && !generationIncomplete && sameActiveRunIdentity(exactFinalRun)) {
       visibleFinalRuns.set(bubble, exactFinalRun);
     }
@@ -8259,7 +8278,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
       }
       renderTraceSignalDetail(signal, pipeline, bubble);
       renderScoreDeltaDetail(signal, bubble);
-      if (payload.html) renderTraceHtml(payload, bubble);
+      if (payload.html || payload.traceSignal?.detailStatus) renderTraceHtml(payload, bubble);
     }
     setStatusRailValue(dom.traceStatus, type);
   } else if (type === "debug_fx") {

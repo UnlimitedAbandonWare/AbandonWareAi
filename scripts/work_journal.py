@@ -111,6 +111,9 @@ EXPERIENCE_FIELDS = {
     "failed-approach": "failedApproaches",
     "followup": "followUps",
     "follow-up": "followUps",
+    "decision": "decisions",
+    "report-ref": "reportRefs",
+    "metric-delta": "metricDeltas",
 }
 EXPERIENCE_LINE = re.compile(
     r"^[ \t]*(?:[-*+][ \t]+)?(" + "|".join(EXPERIENCE_FIELDS) + r"):[ \t]*(.+)$",
@@ -279,6 +282,15 @@ def open_journal(root, task_id, agent, purpose, scope):
     directory.mkdir(parents=True, exist_ok=False)
     with _journal_update_lock(directory):
         save(directory, journal)
+    # 조회값은 호출자에게만 전달한다. 새 저널의 결과나 검증 근거로 복사하지 않는다.
+    if os.environ.get("CODEX_THREAD_ID") and journal["plannedScope"]:
+        try:
+            from awx_local_work_memory import lookup
+            prior = lookup(root, journal["plannedScope"], recover=True)
+            if prior:
+                return {**journal, "localMemoryContext": prior}
+        except Exception:
+            return {**journal, "localMemoryContext": "HOLD: local-memory-lookup"}
     return journal
 
 
@@ -596,6 +608,15 @@ def close_journal(root, task_id, result, summary, touch_status=True,
         journal["result"] = result
         journal["endedAtUtc"] = utcnow()
         save(directory, journal)
+    # 확정된 저널만 대화별 로컬 기억으로 전달한다. 실패해도 원래 종료 판정은 보존한다.
+    if os.environ.get("CODEX_THREAD_ID"):
+        try:
+            from awx_local_work_memory import register
+            memory = register(root, task_id)
+            if memory:
+                journal["localMemory"] = memory
+        except Exception:
+            journal["localMemory"] = {"status": "HOLD"}
     # The commit helper can call back into the journal, so release journal.lock first.
     advisory = commit_advisory(root, journal)
     interrupted_cp = (auto_commit and result in {"partial", "blocked"}
@@ -1007,12 +1028,25 @@ def _runner_states(root, journal, refs, latest_files, digest_cache=None):
     return rows
 
 
-def _handoff_experience(journal, verification_status):
+def journal_experience(journal):
+    """Interpret journal notes and typed references without inferring acceptance."""
     commits = []
+    if isinstance(journal.get("commits"), list):
+        commits.extend(sha.lower() for sha in journal["commits"]
+                       if isinstance(sha, str) and COMMIT_SHA.fullmatch(sha))
     notes = {field: {} for field in EXPERIENCE_FIELDS.values()}
     recent = {}
-    for event in journal.get("events", []):
-        text = event["text"]
+    prior = [journal.get(field) for field in ("purpose", "summary", "report")]
+    if isinstance(journal.get("notes"), list):
+        prior.extend(journal["notes"])
+    events = journal.get("events")
+    for event in [*prior, *(events if isinstance(events, list) else [])]:
+        if isinstance(event, str):
+            event = {"text": event}
+        if not isinstance(event, dict):
+            continue
+        text = "\n".join(event[field] for field in ("text", "note", "summary", "message", "detail")
+                         if isinstance(event.get(field), str))
         stored = event.get("commits")
         if isinstance(stored, list):
             commits.extend(sha.lower() for sha in stored
@@ -1040,18 +1074,73 @@ def _handoff_experience(journal, verification_status):
     return {
         "resolvedCommits": list(dict.fromkeys(commits)),
         **{field: list(values.values()) for field, values in notes.items()},
+    }, recent, commits[-1] if commits else None
+
+
+def _handoff_experience(journal, verification_status):
+    experience, recent, latest_commit = journal_experience(journal)
+    return {
+        **experience,
         "agentContinuity": {
             "taskId": journal["taskId"],
             "reportedBy": journal["agent"],
             "status": journal["status"],
             "basis": "journal-reported",
             "sourceVerification": verification_status,
-            "latestCommit": commits[-1] if commits else None,
+            "latestCommit": latest_commit,
             "reuse": recent.get("reusablePatterns"),
             "avoid": recent.get("failedApproaches"),
             "nextAction": recent.get("followUps"),
         },
     }
+
+
+def journal_verification(root, journal):
+    """Validate the latest linked GREEN source receipt and retain its actual test count."""
+    root = Path(root).resolve()
+    verify_events = [e for e in journal.get("events", [])
+                     if isinstance(e, dict) and e.get("kind") == "verify"]
+    if not verify_events:
+        return {"status": "NOT_RUN", "reason": "journal-verify-event-missing"}
+    event = verify_events[-1]
+    refs = event.get("refs")
+    run_refs = list(dict.fromkeys(ref for ref in refs
+                                  if isinstance(ref, str) and Path(ref).name == "run.json")) if isinstance(refs, list) else []
+    if len(run_refs) != 1:
+        reason = "journal-run-ref-missing" if not run_refs else "journal-run-ref-ambiguous"
+        return {"status": "NOT_RUN", "reason": reason}
+    try:
+        run_path = ref_path(root, run_refs[0])
+        raw = ck.contents(run_path)
+        ck.require(raw is not None and len(raw) <= 256 * 1024, "journal-run-ref-unreadable")
+        receipt = _json_load(raw)
+        bound = receipt["contractBinding"]
+        scope = journal.get("plannedScope")
+        names = bound["sourceFiles"] + bound["testFiles"]
+        ck.require(scope and set(scope).issubset(names) and bound["taskId"] == journal["taskId"],
+                   "journal-run-scope-mismatch")
+        ck.require(receipt.get("scope") in ("verification", "author-check", "independent-acceptance"),
+                   "journal-run-kind-unsupported")
+        for name in [*names, receipt["contractPath"]]:
+            ref_path(root, name)
+        for name in [receipt["log"], *(r["path"] for r in receipt["resultFiles"])]:
+            ref_path(root, (run_path.parent / name).relative_to(root).as_posix())
+        from run_verified_command import evidence_executed_tests, validate_bound_receipt
+        checked = validate_bound_receipt(run_path.parent, expected_phase="GREEN", expected_root=root)
+        ck.require(checked.get("ok") is True and checked.get("report") == receipt
+                   and receipt.get("processExit", {}).get("confirmed") is True,
+                   "journal-run-receipt-invalid")
+        closing = journal.get("endedAtUtc")
+        if closing:
+            ck.require(datetime.fromisoformat(receipt["endedAt"]) <= datetime.fromisoformat(closing),
+                       "journal-run-after-close")
+        count = evidence_executed_tests(receipt)
+        ck.require(type(count) is int and count > 0, "journal-run-executed-count-missing")
+        return {"status": "PASS", "kind": "source-check", "verifiedAt": receipt["endedAt"],
+                "verifiedCheckCount": count, "sourceIdentity": receipt["sourceIdentity"],
+                "requestedSuites": receipt["expectedSuites"]}
+    except (ck.CheckpointError, OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return {"status": "INVALIDATED", "reason": "journal-run-receipt-unbound-or-invalid"}
 
 
 def handoff(root, task_id, out=None, write=True, acceptance_refs=None, run_refs=None):

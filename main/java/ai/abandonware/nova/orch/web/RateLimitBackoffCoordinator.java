@@ -87,6 +87,15 @@ public class RateLimitBackoffCoordinator {
      * @param retryAfterValue raw Retry-After header value (delta-seconds or HTTP-date) if available
      */
     public void recordRateLimited(String provider, Long retryAfterMs, String reason, String retryAfterValue) {
+        recordRateLimited(provider, retryAfterMs, reason, retryAfterValue, null);
+    }
+
+    public void recordRateLimitedWithCooldownHint(String provider, Long cooldownHintMs, String reason) {
+        recordRateLimited(provider, null, reason, null, cooldownHintMs);
+    }
+
+    private void recordRateLimited(String provider, Long retryAfterMs, String reason, String retryAfterValue,
+                                   Long cooldownHintMs) {
         if (!isEnabled()) {
             return;
         }
@@ -103,7 +112,7 @@ public class RateLimitBackoffCoordinator {
         long baseMs = maxPositive(
                 retryAfterMs,
                 (parsedRetryAfterMs > 0L) ? parsedRetryAfterMs : null,
-                expBackoffMs
+                Math.max(expBackoffMs, cooldownHintMs == null ? 0L : cooldownHintMs)
         );
         long clampedBaseMs = clampMs(baseMs, minBackoffMs(), maxBackoffMs());
         long jitterMs = computeJitterMs(clampedBaseMs);
@@ -130,9 +139,13 @@ public class RateLimitBackoffCoordinator {
             TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.kind", "RATE_LIMIT");
             TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.streak", st.consecutive429.get());
 
-            // breakdown: base = max(retryAfter, expBackoff) -> jitter -> cap
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.retryAfterMs", (retryAfterMs == null) ? 0L : retryAfterMs);
-            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.retryAfterParsedMs", parsedRetryAfterMs);
+            // breakdown: base = max(retryAfter, cooldownHint, expBackoff) -> jitter -> cap
+            Long observedRetryAfterMs = retryAfterMs == null ? 0L : retryAfterMs;
+            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.retryAfterMs",
+                    cooldownHintMs == null ? observedRetryAfterMs : null);
+            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.retryAfterParsedMs",
+                    cooldownHintMs == null ? parsedRetryAfterMs : null);
+            TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.hintMs", cooldownHintMs);
             TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.expBackoffMs", expBackoffMs);
             TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.baseMs", clampedBaseMs);
             TraceStore.put("web.failsoft.rateLimitBackoff." + p + ".last.jitterMs", jitterMs);

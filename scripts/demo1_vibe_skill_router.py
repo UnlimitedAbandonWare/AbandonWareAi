@@ -539,6 +539,134 @@ def _norm(text):
     return re.sub(r"\s+", " ", (text or "").lower()).strip()
 
 
+_SD_SKILL_PREFIX = re.compile(
+    r"(?:\$demo1-skydive-(?:intake|develop)|"
+    r"\[\$(?P<link>demo1-skydive-(?:intake|develop))\]\((?P<path>[^)\r\n]+)\))\s+"
+)
+_SD_STOP = re.compile(
+    r"(?:^|[.!?…;\n|,])\s*"
+    r"(?:(?:아니(?:요)?|일단|우선|이제|지금은|여기서|여기까지(?:\s*하고)?|이쯤에서|잠시|잠깐)\s+)*"
+    r"(?:잠깐(?:만)?|그만(?:\s*해)?|멈춰|중단(?:\s*해)?|기다려|끝까지\s*들어\s*봐|"
+    r"(?:더\s*)?(?:진행|계속|실행)하지\s*(?:마(?:라|세요)?|말아)|"
+    r"(?:please\s+)?(?:stop|wait|hold on))"
+    r"(?:\s*(?:줘|주세요|주십시오|요))?"
+    r"(?!\s+(?:(?:기다리|멈추|그만하|중단하)(?:라는|라고|도록)|(?:해\s+)?달라(?:는|고)))"
+    r"(?=$|[\s,.!?…;])",
+    re.I,
+)
+_SD_DATA = re.compile(
+    r"(?:[>\[|]|\x60{3}|~{3}|\d{4}-\d{2}-\d{2}\s|"
+    r"(?:예문|예시|인용)(?:\s*[:：]|(?:로|처럼)\s)|"
+    r"(?:로그|화면|출력)(?:\s+(?:내용|기록))?\s*[:：]|"
+    r"(?:example|log|transcript|output|user|assistant|system)\s*[:：])",
+    re.I,
+)
+_SD_QUOTE = re.compile(r'\x60{3}[\s\S]*?\x60{3}|\x60([^\n\x60]+)\x60|'
+                       r'"[^"\n]*"|“[^”\n]*”|(?<!\w)\'[^\'\n]*\'|‘[^’\n]*’')
+_REFERENCE_LABEL = re.compile(
+    r"(?:화면(?:[ \t]+(?:내용|출력))?|로그(?:[ \t]+(?:내용|기록))?|인용(?:문)?|"
+    r"screen(?:[ \t]+(?:capture|output))?|log(?:[ \t]+(?:entry|output))?|quote|transcript)[ \t]*[:：]",
+    re.I,
+)
+_SD_DEVELOP_LIMIT = re.compile(
+    r"(?:문안|초안|지시서|프롬프트)\s*(?:만|[을를]?\s*(?:써|작성|만들))|"
+    r"(?:조회|원인)\s*만|(?:수정|변경|구현|고치)\s*(?:하)?지\s*(?:마|말|않)|"
+    r"\b(?:only\s+(?:a\s+)?(?:draft|example)|(?:draft|example)\s+only|"
+    r"read[- ]only|do not|don't|never)\b",
+    re.I,
+)
+_SD_KOREAN_ACTION = re.compile(
+    r"(.+?)\s+(?:(?:개발|수정|변경|구현|개선|확인|검증|조사|점검|테스트|디버깅|리팩터링|분석)\s*해|"
+    r"고쳐|바꿔|살펴봐|추가해|삭제해|이어\s*(?:가|서\s*해))(?:\s*(?:줘|주세요|주십시오))?[.!?]*"
+)
+_SD_ENGLISH_ACTION = re.compile(
+    r"(?:please\s+)?(?:fix|edit|modify|implement|debug|check|verify|test|refactor)\s+(.+)",
+    re.I,
+)
+_SD_VAGUE_TARGET = re.compile(
+    r"(?:(?:이|그|저|아까\s*하던|지금|이전)\s+)?"
+    r"(?:코드|파일|버그|오류|기능|작업|대상|개발|테스트|문제|이거|저거|그거)[을를은는]?[.!?]*|"
+    r"(?:this|that|it|the\s+(?:code|file|bug|issue))[\s.!?]*",
+    re.I,
+)
+
+
+def _skydive_development_request(body):
+    body = body.strip().removeprefix("|").lstrip()
+    if _SD_DATA.match(body):
+        return False
+    # A quoted file path can name a target, but a quoted instruction cannot.
+    def quoted_target(quote):
+        path = quote[1]
+        return path if path and re.fullmatch(r"[\w./\\-]+\.\w+", path) else " "
+
+    direct = _SD_QUOTE.sub(quoted_target, body)
+    if _SD_STOP.search(direct) or _SD_DEVELOP_LIMIT.search(direct):
+        return False
+    # The opening request must carry the intent. Later constraints still apply.
+    request = re.split(r"(?<=[.!?])[^\S\n]+|\n", direct, maxsplit=1)[0].strip()
+    action = _SD_KOREAN_ACTION.fullmatch(request) or _SD_ENGLISH_ACTION.fullmatch(request)
+    target = action[1].strip() if action else ""
+    return bool(re.search(r"\w", target) and not _SD_VAGUE_TARGET.fullmatch(target))
+
+
+def is_reference_only(user_text):
+    """Recognize a supplied screen, log, or quotation with no outside request."""
+    text = (user_text or "").strip()
+    label = _REFERENCE_LABEL.match(text)
+    if label:
+        text = text[label.end():].strip()
+    quote = _SD_QUOTE.match(text)
+    if quote:
+        return quote.end() == len(text)
+    if text.startswith(">"):
+        return all(line.lstrip().startswith(">") for line in text.splitlines() if line.strip())
+    return bool(label and len(text.splitlines()) <= 1)
+
+
+def skydive_recommendation(index, user_text, root):
+    """Resolve direct Skydive requests and hold evidence-only input."""
+    text = (user_text or "").lstrip()
+    prefix = _SD_SKILL_PREFIX.match(text)
+    if prefix:
+        skill = prefix["link"]
+        if not skill or Path(prefix["path"].strip("<>")) == Path(root).resolve() / SKILLS_DIR / skill / "SKILL.md":
+            text = text[prefix.end():]
+    marker = re.search(r"\[SD[가-힣]+\]", text)
+    if not marker and not is_reference_only(text):
+        return None
+    result = {
+        "schemaVersion": SCHEMA, "intent": None, "primary": None,
+        "optional": None, "score": 0, "via": "skydive-entry",
+        "forbidden_skipped": list(index.get("default_forbid_families") or []),
+        "unlocked_families": [], "executionStatus": "NOT_RUN",
+    }
+    if not marker:
+        return {**result, "reason": "skydive-reference-only"}
+    if marker.start() != 0:
+        return {**result, "reason": "skydive-direct-marker-required"}
+    if Path(root).resolve() != Path(__file__).resolve().parents[1]:
+        return {**result, "reason": "skydive-project-required"}
+    for entry in index.get("intents") or []:
+        if not isinstance(entry, dict) or entry.get("skydive_tag") != marker[0]:
+            continue
+        body = text[marker.end():].strip()
+        if entry.get("readOnly"):
+            operation, separator, payload = body.partition("|")
+            matches = (separator and payload.strip()
+                       and _norm(operation) in (entry.get("operations") or [])
+                       and not _SD_STOP.search(_SD_QUOTE.sub(" ", payload.lstrip())))
+        else:
+            matches = _skydive_development_request(body)
+        if not matches:
+            return {**result, "reason": "skydive-direct-intent-required"}
+        result.update(intent=entry["intent"], primary=entry["primary_skill"], score=1)
+        if entry.get("readOnly"):
+            result.update(access="read-only", readOnly=True)
+        return _finalize_skill_plan(root, result, index.get("families") or {})
+    return {**result, "reason": "skydive-unsupported-tag"}
+
+
 _BROWSER_DENIED = re.compile(
     r"브라우저(?:는|를|도)?\s*(?:(?:열|띄우|실행하|사용하|검증하)지\s*(?:마|말|않)|없이|제외|금지)")
 
@@ -829,6 +957,9 @@ def _positive_weight(entry, positive_stats):
 
 
 def resolve(index, user_text, root=".", positive_stats=None):
+    skydive = skydive_recommendation(index, user_text, root)
+    if skydive is not None:
+        return skydive
     text = _norm(_recommendation_text(user_text, index))
     browser_denied = _BROWSER_DENIED.search(user_text or "")
     families = index.get("families") or {}

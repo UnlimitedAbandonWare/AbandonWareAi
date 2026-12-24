@@ -280,7 +280,7 @@ def announce_agy(root, event):
         f"Managed completion identity, if needed: --platform agy --session {session} --execution {execution}"}}]}
 
 
-def task_resume_context(root, prompt):
+def task_resume_context(root, prompt, *, session=None):
     """Resolve an explicitly selected task without discovering a recent task or granting authority."""
     line = prompt.split("\n", 1)[0].rstrip("\r") if isinstance(prompt, str) else ""
     if not line.startswith(RESUME_MARKER + " ") and line != RESUME_MARKER:
@@ -289,24 +289,84 @@ def task_resume_context(root, prompt):
     if not match:
         raise ValueError("resume-request-invalid")
     task, instruction, revision, expected = match.groups()
+    from awx_local_work_memory import resume_in_conversation
+    from codex_work_checkpoint import no_links
+
+    if not session or session != os.environ.get("CODEX_THREAD_ID"):
+        return None
+    store = binding_store(root, "codex", session, "session-anchor")
+    no_links(store.state_path)
+    binding = get_binding(store)
+    if (not binding or binding.get("closed", False) is not False
+            or (binding["task"], binding["instruction"]) != (task, instruction)
+            or not resume_in_conversation(root, task, session)):
+        return None
+    no_links(root / TASKS / task / "state.md")
+    no_links(root / TASKS / task / "state.md.mutex/state.lock")
     if not doctor.check_launch_state(root, task, instruction, int(revision), expected)["allowed"]:
         raise ValueError("resume-checkpoint-stale-or-inactive")
-    path = (TASKS / task / "state.md").as_posix()
-    return (f"Read the bound checkpoint {path} at revision {revision}, SHA-256 {expected}. "
-            "Confirm the fingerprint before resuming. Reuse existing run IDs, observed results "
-            "and failed approaches. Continue the recorded next check within the current user scope.")
+    # 상태 대조 중 연결이 바뀌면 재개 문구도 제공하지 않는다.
+    no_links(store.state_path)
+    if get_binding(store) != binding or not resume_in_conversation(root, task, session):
+        return None
+    return "현재 대화의 재개 조건을 확인했습니다. 기존 작업 범위와 검증 결과를 유지하세요."
 
 
 def resume_codex_prompt(root, event):
-    if event.get("hook_event_name") != "UserPromptSubmit" or not _cwd_in_root(root, event.get("cwd")):
+    """격리 검토안 B4. 명시적 재개와 자동 기억 조회를 섞지 않는다."""
+    if not isinstance(event, dict) or event.get("hook_event_name") != "UserPromptSubmit":
+        return {}
+    session, prompt, cwd = (event.get(k) for k in ("session_id", "prompt", "cwd"))
+    if (not isinstance(session, str) or not IDENTITY.fullmatch(session)
+            or session != os.environ.get("CODEX_THREAD_ID") or event.get("agent_id") is not None
+            or not isinstance(prompt, str) or not prompt.strip()
+            or not isinstance(cwd, str) or not Path(cwd).is_relative_to(root)
+            or ".." in Path(cwd).parts):
         return {}
     try:
-        context = task_resume_context(root, event.get("prompt"))
-    except ValueError:
-        return {}
-    if not context:
-        return {}
-    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
+        from codex_work_checkpoint import no_links
+
+        no_links(Path(cwd))
+        if not _cwd_in_root(root, cwd) or not Path(cwd).is_dir():
+            return {}
+        if prompt.lstrip().split(None, 1)[0] == RESUME_MARKER:
+            # 유효하지 않은 명시 요청을 일반 기억 조회로 바꾸지 않는다.
+            match = RESUME_REQUEST.fullmatch(prompt.split("\n", 1)[0].rstrip("\r"))
+            if not match:
+                return {}
+            from awx_hyperconnect_relay import assert_secret_free
+            task = match.group(1)
+            assert_secret_free(task)
+            try:
+                context = task_resume_context(root, prompt, session=session)
+            except ValueError:
+                return {}
+            if not context:
+                return {}
+            return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
+        store = binding_store(root, "codex", session, "session-anchor")
+        no_links(store.state_path)
+        binding = get_binding(store)
+        if binding and binding.get("closed") is not True:
+            return {}
+        from awx_local_work_memory import prepare_session_offer, reserve_session_offer
+        manual = prompt == "AWX_REOFFER"
+        if not manual and prompt.lstrip().split(None, 1)[0] == "AWX_REOFFER":
+            return {}
+        turn = event.get("turn_id")
+        if not isinstance(turn, str) or not IDENTITY.fullmatch(turn):
+            return {}
+        offer = prepare_session_offer(root, session)
+        if not offer:
+            return {}
+        context, marker, legacy = offer
+        result = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": context}}
+        json.dumps(result, allow_nan=False)
+        if not reserve_session_offer(marker, turn, manual, legacy):
+            return {}
+        return result
+    except Exception:
+        return {"systemMessage": "세션 기억 확인 보류"}
 
 
 def resume_codex(root, event):
@@ -1225,6 +1285,17 @@ def continue_bound_fleet(root, session):
     return {"decision": "block", "reason": format_active_fleet_block_reason([digest])}
 
 
+def record_local_stop(root, event, output):
+    # 계속 진행하도록 반환한 턴은 종료로 기록하지 않는다.
+    if output.get("decision") == "block" or not execution_key(root, "codex", event):
+        return
+    try:
+        from awx_local_work_memory import observe
+        observe(root, event)
+    except Exception:
+        sys.stderr.write("local-memory-stop-hold\n")
+
+
 def hook(root, platform, event):
     key = execution_key(root, platform, event)
     if key is None:
@@ -1383,6 +1454,8 @@ def main(argv=None):
                 output = record_codex_compaction(root, event)
             else:
                 output = hook(root, args.platform, event)
+                if args.platform == "codex":
+                    record_local_stop(root, event, output)
             print(json.dumps(output))
     except (ValueError, OSError, RuntimeError, CoordError):
         print('{"status":"ERROR","reason":"completion-binding-unavailable"}' if args.command == "arm" else '{}')

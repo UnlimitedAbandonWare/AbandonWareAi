@@ -1,5 +1,7 @@
 package com.example.lms.dto;
 
+import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,6 +16,70 @@ class AnswerExecutionTraceSearchProjectionTest {
     private static final String FOREIGN_RETRIEVAL = "hash:999999999999";
     private static final String FOREIGN_SEARCH = "hash:888888888888";
     private static final String FOREIGN_ATTEMPT = "hash:777777777777";
+
+    @Test
+    void twoBraveAttemptsAndOneNaverAttemptSurviveWhileAnIdenticalReplayIsDeduplicated() {
+        var firstBrave = wireRow(RETRIEVAL, SEARCH, ATTEMPT, "brave", 200, 10, 8, "NONE");
+        var secondBrave = wireRow(RETRIEVAL, SEARCH, "hash:444444444444", "brave", 200, 4, 3, "NONE");
+        var naver = wireRow(RETRIEVAL, SEARCH, "hash:555555555555", "naver", 200, 10, 5, "NONE");
+        var trace = AnswerExecutionTrace.capture(Map.of(
+                "retrievalExecutionId", RETRIEVAL, "searchExecutionId", SEARCH,
+                "web.brave.attempt.runs", List.of(firstBrave, secondBrave, new LinkedHashMap<>(firstBrave)),
+                "web.naver.filter.runs", List.of(naver, foreignWireRow())), null, true, 31);
+
+        var restored = AnswerExecutionTrace.decode(trace.encode());
+        assertThat(restored).isEqualTo(trace);
+        assertThat(restored.searches()).extracting(row -> row.get("providerAttemptId"))
+                .containsExactlyInAnyOrder(ATTEMPT, "hash:444444444444", "hash:555555555555");
+        assertThat(restored.searches()).extracting(row -> row.get("returnedCount"))
+                .containsExactlyInAnyOrder(10L, 4L, 10L);
+        assertThat(restored.facts()).doesNotContainKey("search.receipts.omittedCount");
+    }
+
+    @Test
+    void rowLimitKeepsObservedProviderReceiptsAndReportsOnlyUniqueOmissions() {
+        var naver = wireRow(RETRIEVAL, SEARCH, ATTEMPT, "naver", 429, 0, 0, "RATE_LIMIT");
+        var brave = wireRow(RETRIEVAL, SEARCH, "hash:444444444444", "brave", 403, 0, 0, "AUTH_OR_CONFIG");
+        var methodRows = new ArrayList<Map<String, Object>>();
+        for (int index = 0; index < 13; index++) {
+            var method = new LinkedHashMap<>(methodRow(RETRIEVAL, SEARCH, "naver", "BUDGET_EXHAUSTED", 0));
+            method.put("providerAttemptId", "hash:%012x".formatted(100 + index));
+            method.put("finishedAtEpochMs", 1_700_000_000_000L + index);
+            methodRows.add(method);
+        }
+        methodRows.add(naver);
+        methodRows.add(new LinkedHashMap<>(naver));
+        methodRows.add(foreignWireRow());
+        var trace = AnswerExecutionTrace.capture(Map.of(
+                "retrievalExecutionId", RETRIEVAL, "searchExecutionId", SEARCH,
+                "web.naver.filter.runs", methodRows, "web.brave.attempt.runs", List.of(brave)), null, true, 33);
+
+        var restored = AnswerExecutionTrace.decode(trace.encode());
+        assertThat(restored).isEqualTo(trace);
+        assertThat(restored.searches()).hasSize(12)
+                .anySatisfy(row -> assertThat(row).containsEntry("provider", "naver").containsEntry("httpStatus", 429L))
+                .anySatisfy(row -> assertThat(row).containsEntry("provider", "brave").containsEntry("httpStatus", 403L));
+        assertThat(restored.facts()).containsEntry("search.receipts.omittedCount", 3L);
+    }
+
+    @Test
+    void serializedUtf8BudgetIncludesMultibyteCharactersAtTheBoundary() {
+        String synthetic = "한🙂".repeat(400);
+        var sizingReceipt = new AnswerExecutionTrace(Map.of("serverElapsedMs", 1L, "synthetic", synthetic),
+                List.of(), List.of(), List.of(), List.of());
+        int baseBytes = Base64.getUrlDecoder().decode(sizingReceipt.encode()).length;
+        for (int boundary : List.of(8191, 8192, 8193)) {
+            var receipt = new AnswerExecutionTrace(Map.of("serverElapsedMs", 1L,
+                    "synthetic", synthetic + "x".repeat(boundary - baseBytes)),
+                    List.of(), List.of(), List.of(), List.of());
+            if (boundary < 8193) {
+                assertThat(Base64.getUrlDecoder().decode(receipt.encode())).hasSize(boundary);
+                assertThat(AnswerExecutionTrace.decode(receipt.encode())).isNotNull();
+            } else {
+                assertThat(receipt.encode()).isNull();
+            }
+        }
+    }
 
     @Test
     void sameRequestMethodFailureWireHttp200AndFilteredZeroStayDistinct() {
@@ -158,6 +224,76 @@ class AnswerExecutionTraceSearchProjectionTest {
         });
         assertThat(trace.searches()).noneSatisfy(row ->
                 assertThat(row).containsEntry("retrievalExecutionId", FOREIGN_RETRIEVAL));
+    }
+
+    @Test
+    void crowdedReceiptRetainsBoundProviderAttemptsAndLifecycleWithinByteLimit() {
+        String request = "hash:555555555555";
+        var naver = wireRow(RETRIEVAL, SEARCH, ATTEMPT, "naver", 200, 0, 0, "TIMEOUT_OR_BUDGET");
+        naver.put("httpStatus", "unknown");
+        naver.put("providerReceiptObserved", false);
+        naver.put("rawSize", "unknown");
+        naver.put("query", "synthetic input excluded from public receipt");
+        var brave = wireRow(RETRIEVAL, SEARCH, "hash:444444444444", "brave", 503, 0, 0, "PROVIDER_ERROR");
+        var codex = Map.of("requestId", request, "provider", "codex_auth", "providerAttemptId", "hash:666666666666",
+                "nativeSearchCompleted", true, "outcome", "VERIFIED_OK", "contributionCount", 2);
+        var input = new LinkedHashMap<String, Object>(Map.of(
+                "requestId", request, "retrievalExecutionId", RETRIEVAL, "searchExecutionId", SEARCH,
+                "web.naver.filter.runs", List.of(naver, foreignWireRow()), "web.brave.attempt.runs", List.of(brave),
+                "web.codex.runs", List.of(codex), "chat.subsystem.legacyReason", "TIMEOUT_OR_BUDGET",
+                "prompt.citableEvidenceCount", 3));
+        assertThat(AnswerExecutionTrace.capture(input, null, true, 100).searches()).hasSize(3);
+
+        input.put("web.await.events", crowdedSearchWaits(request));
+        input.put("chat.execution.events.v1", List.of(
+                Map.of("seq", 1, "eventType", "TASK_STARTED"), Map.of("seq", 2, "eventType", "SEARCH_STARTED"),
+                Map.of("seq", 3, "eventType", "SEARCH_COMPLETED"), Map.of("seq", 4, "eventType", "MODEL_STARTED"),
+                Map.of("seq", 5, "eventType", "TASK_COMPLETED")));
+        var trace = AnswerExecutionTrace.capture(input, "synthetic-model", true, 100);
+        String encoded = trace.encode();
+        assertThat(encoded).isNotNull();
+        assertThat(Base64.getUrlDecoder().decode(encoded).length).isLessThanOrEqualTo(8192);
+        var restored = AnswerExecutionTrace.decode(encoded);
+        assertThat(restored).isEqualTo(trace);
+        assertThat(restored.facts()).containsEntry("execution.events.totalCount", 5L)
+                .containsEntry("execution.events.omittedCount", 1L)
+                .containsEntry("search.receipts.omittedCount", 9L)
+                .containsEntry("prompt.citableEvidenceCount", 3L);
+        assertThat(restored.executionEvents()).hasSize(4)
+                .anySatisfy(row -> assertThat(row).containsEntry("eventType", "TASK_COMPLETED"));
+        assertThat(restored.searches()).extracting(row -> row.get("provider"))
+                .containsExactlyInAnyOrder("naver", "brave", "codex_auth");
+        assertThat(restored.searches()).anySatisfy(row -> assertThat(row)
+                .containsEntry("provider", "naver").containsEntry("receiptKind", "provider_wire")
+                .containsEntry("receiptBinding", "search_execution").containsEntry("requestId", request)
+                .containsEntry("retrievalExecutionId", RETRIEVAL).containsEntry("searchExecutionId", SEARCH)
+                .containsEntry("providerAttemptId", ATTEMPT).containsEntry("failureClass", "TIMEOUT_OR_BUDGET")
+                .containsEntry("clientAttemptObserved", true).containsEntry("providerReceiptObserved", false)
+                .doesNotContainKeys("httpStatus", "rawSize", "query"));
+        assertThat(restored.searches()).anySatisfy(row -> assertThat(row)
+                .containsEntry("provider", "brave").containsEntry("httpStatus", 503L)
+                .containsEntry("afterFilterCount", 0L).containsEntry("providerReceiptObserved", true));
+        assertThat(restored.searches()).anySatisfy(row -> assertThat(row)
+                .containsEntry("provider", "codex_auth").containsEntry("receiptKind", "native_web_search")
+                .containsEntry("nativeSearchCompleted", true).containsEntry("contributionCount", 2L));
+    }
+
+    private static List<Map<String, Object>> crowdedSearchWaits(String request) {
+        var waits = new ArrayList<Map<String, Object>>();
+        for (int index = 0; index < 9; index++) {
+            var row = new LinkedHashMap<String, Object>();
+            String label = "synthetic-receipt-label-".repeat(2) + index;
+            for (String key : List.of("engine", "stage", "step", "cause", "outcome", "failureClass", "failureReason",
+                    "fallbackReason", "delegationReason", "cooldownScope", "cooldownTrigger", "hydrationOutcome")) {
+                row.put(key, label);
+            }
+            row.put("requestId", request);
+            row.put("retrievalExecutionId", RETRIEVAL);
+            row.put("searchExecutionId", SEARCH);
+            row.put("finishedAtEpochMs", 1_700_000_000_000L + index);
+            waits.add(row);
+        }
+        return waits;
     }
 
     private static Map<String, Object> methodRow(String retrieval, String search, String provider,

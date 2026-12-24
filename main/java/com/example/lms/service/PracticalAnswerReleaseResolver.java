@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.nlp.KoreanQueryNormalizer;
 import com.example.lms.service.answer.ExactOutputContractGuard;
 import com.example.lms.service.postprocess.OutputSanitizer;
 import org.springframework.util.StringUtils;
@@ -48,8 +49,11 @@ public final class PracticalAnswerReleaseResolver {
             "CONFLICTING", "MISMATCH", "CONTRADICTED"
     );
 
+    private static final String CITATION_TOKEN =
+            "\\[(?:(?:W|V|D)\\d{1,3}|\\d{1,3})](?:\\([^)\\r\\n]*\\)|\\[[^]\\r\\n]*])?";
     private static final Pattern CITATION_LINK_OR_MARKER = Pattern.compile(
-            "(?iu)[ \\t]*(?<![\\p{L}\\p{N}_.\\\\])\\[(?:(?:W|V|D)\\d{1,3}|\\d{1,3})](?:\\([^)\\r\\n]*\\)|\\[[^]\\r\\n]*])?");
+            "(?iu)[ \\t]*(?<![\\p{L}\\p{N}_.\\\\])" + CITATION_TOKEN);
+    private static final Pattern DIRECT_CITATION = Pattern.compile("(?iu)[ \\t]*" + CITATION_TOKEN);
     private static final Pattern MARKDOWN_INLINE_LINK = Pattern.compile(
             "(?<!\\\\)\\[(?<label>[^]\\r\\n]+)]\\([^)\\r\\n]*\\)");
     private static final Pattern MARKDOWN_REF_LINK = Pattern.compile(
@@ -72,6 +76,7 @@ public final class PracticalAnswerReleaseResolver {
                     + "|요청이\\s*취소되었습니다|현재\\s*요청에\\s*사용할\\s*수\\s*있는\\s*근거가\\s*없"
                     + "|⚠️\\s*(?:llm|주의|note)|확인된\\s*근거가\\s*부족해\\s*답변을\\s*보류)\\b.*");
     private static final int MIN_SUBSTANTIVE_CHARS = 40;
+    private static final int MIN_COMPACT_CHARS = 18;
 
     private PracticalAnswerReleaseResolver() {}
 
@@ -169,6 +174,32 @@ public final class PracticalAnswerReleaseResolver {
      * warning stubs, or question echoes remain. Returns null when no substantive prose survives.
      */
     public static String sanitizeUncitedSubstantiveBody(String userQuery, String rawCandidate) {
+        String text = cleanUncitedBody(userQuery, rawCandidate);
+        if (text == null || (text.length() < MIN_SUBSTANTIVE_CHARS && !isCompactWorkedOrTechnicalAnswer(text))) {
+            return null;
+        }
+        return text;
+    }
+
+    // Only for an already selected low-risk direct explanation, never a rejected draft.
+    static String sanitizeDirectPhaseChangeBody(String normalizedQuery, String rawCandidate) {
+        if (!StringUtils.hasText(rawCandidate)) return null;
+        String draft = DIRECT_CITATION.matcher(rawCandidate).replaceAll("");
+        // A linked term can belong to a sentence. Never count link labels as independent prose.
+        String prose = MARKDOWN_INLINE_LINK.matcher(draft).replaceAll("");
+        prose = MARKDOWN_REF_LINK.matcher(prose).replaceAll("");
+        String body = cleanUncitedBody(normalizedQuery, prose);
+        boolean hadReferences = !prose.equals(rawCandidate) || containsForbiddenUncitedLinkOrMarker(rawCandidate);
+        if (body == null || (hadReferences && body.length() < MIN_COMPACT_CHARS)) return null;
+        String text = prose.equals(draft) ? body : cleanUncitedBody(normalizedQuery, draft);
+        if (text == null || OutputSanitizer.isMissingBodyNotice(text)
+                || text.matches("(?is)^(?:오류|에러|죄송|error\\b|exception\\b).*")
+                || text.codePoints().noneMatch(Character::isLetter)) return null;
+        String normalizedBody = KoreanQueryNormalizer.normalize(text).normalized().replaceFirst("[?!.？！。]+$", "");
+        return normalizedQuery.replaceFirst("[?!.？！。]+$", "").equalsIgnoreCase(normalizedBody) ? null : text;
+    }
+
+    private static String cleanUncitedBody(String userQuery, String rawCandidate) {
         if (!StringUtils.hasText(rawCandidate)) return null;
         String text = new OutputSanitizer().sanitize(rawCandidate).content();
         if (!StringUtils.hasText(text)) return null;
@@ -195,14 +226,11 @@ public final class PracticalAnswerReleaseResolver {
             String normalizedBody = text.strip().replaceAll("\\s+", " ");
             if (normalizedBody.equalsIgnoreCase(normalizedQuery)) return null;
         }
-        if (text.length() < MIN_SUBSTANTIVE_CHARS && !isCompactWorkedOrTechnicalAnswer(text)) {
-            return null;
-        }
         return text;
     }
 
     private static boolean isCompactWorkedOrTechnicalAnswer(String text) {
-        return text.length() >= 18 && (text.contains("`") || text.contains("=") || text.contains("\n"));
+        return text.length() >= MIN_COMPACT_CHARS && (text.contains("`") || text.contains("=") || text.contains("\n"));
     }
 
     public static String formatReferenceGeneralNoEvidence(String userQuery, String cleanBody) {

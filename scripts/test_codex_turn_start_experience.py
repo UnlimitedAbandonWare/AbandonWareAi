@@ -11,7 +11,7 @@ from scripts import codex_turn_start_cli as cli
 
 @pytest.fixture(autouse=True)
 def isolate_startup_checks(monkeypatch):
-    for name in ("preflight", "scope_lease", "cockpit", "memsync", "checkpoint"):
+    for name in ("preflight", "scope_lease", "cockpit", "memsync", "checkpoint", "model_stamina"):
         monkeypatch.setattr(cli, f"check_{name}", lambda *args, **_kwargs: {"status": "ok"})
 
 
@@ -41,6 +41,20 @@ def test_no_scope_skips_optional_import(monkeypatch):
     report = cli.collect_report(cli.build_parser().parse_args([]))
     load.assert_not_called()
     assert "gitExperience" not in report
+
+
+@pytest.mark.parametrize("ask, targets", [
+    ("좋은 아침", []),
+    ("커밋 메시지 문안만 써줘", ["src/tool.py"]),
+])
+def test_unrelated_question_and_draft_do_not_query_history(monkeypatch, ask, targets):
+    from scripts.git_experience_recall import startup_recall_needed
+
+    recall = Mock()
+    monkeypatch.setattr(cli, "_mod", lambda name: SimpleNamespace(
+        startup_recall_needed=startup_recall_needed, recall=recall))
+    assert cli.check_git_experience(cli._SCRIPT_DIR.parent, ask, targets) is None
+    recall.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["missing", "import-error", "recall-error", "over-budget", "invalid"])

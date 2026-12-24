@@ -427,7 +427,8 @@ def evaluate_stage1_scope(
         triggers.append("C3_REPEATED_PATCH_REVERT")
     if _C4_TOOL_FAIL_RE.search(combined) or ce_guards:
         triggers.append("C4_RECURRING_TOOL_OR_TEST_FAILURE")
-    if _C5_RATIONALE_RE.search(combined):
+    from git_experience_recall import startup_recall_needed
+    if _C5_RATIONALE_RE.search(combined) or startup_recall_needed(ask, ()):
         triggers.append("C5_OPAQUE_DESIGN_RATIONALE")
     if _C6_METRIC_RE.search(combined):
         triggers.append("C6_METRIC_REGRESSION_OR_CONFLICT")
@@ -554,6 +555,7 @@ def retrieve_stage2_scoped(
 
     hk_items: list[dict[str, Any]] = []
     hk_warnings: list[dict[str, Any]] = []
+    cat: dict[str, Any] = {"status": "unavailable"}
     try:
         import dev_knowledge_catalog as dkc
         cat = dkc.query_catalog(root, ask=combined[:260], targets=norm_targets[:4], limit=3, max_bytes=900)
@@ -587,13 +589,28 @@ def retrieve_stage2_scoped(
     ) else []
 
     git_fallback_items: list[dict[str, Any]] = []
-    if allow_git_fallback and (len(cdr_items) + len(hk_items) + len(cgp_items) + len(ce_items)) < 2:
+    git_attempted = False
+    unavailable = []
+    if cat.get("status") != "ok":
+        unavailable.append("knowledge-catalog")
+    if allow_git_fallback:
         try:
             import git_experience_recall as ger
-            ger_res = ger.recall(root, ask=combined[:240], targets=norm_targets[:4], limit=3, max_bytes=700, dedupe_provenance=True)
-            git_fallback_items = list(ger_res.get("entries") or [])[:2]
+            explicit = bool(ger.HISTORY_REQUEST.search(ask))
+            sparse = (len(cdr_items) + len(hk_items) + len(cgp_items) + len(ce_items)) < 2
+            drifted = any(e.get("sourceFreshness") in {"drifted", "deleted"} for e in hk_items[:1])
+            if not ger.DRAFT_REQUEST.search(ask) and (
+                explicit or drifted or (sparse and not ger.catalog_sufficient(cat))
+            ):
+                git_attempted = True
+                ger_res = ger.recall(root, ask=combined[:240], targets=norm_targets[:4],
+                                     limit=3, max_bytes=700, dedupe_provenance=True,
+                                     catalog_result=cat, force_git=True)
+                unavailable.extend(ger_res.get("unavailable") or [])
+                git_fallback_items = [r for r in ger_res.get("entries") or []
+                                      if r.get("source") != "knowledge-catalog"][:2]
         except Exception:
-            pass
+            unavailable.append("git")
 
     items: list[dict[str, Any]] = []
     for c in cdr_items:
@@ -601,7 +618,13 @@ def retrieve_stage2_scoped(
     for w in hk_warnings:
         items.append({"kind": "hk-warning", "id": w.get("id"), "freshness": w.get("validityClass"), "summary": redact_text(str(w.get("warning") or ""))})
     for e in hk_items:
-        items.append({"kind": "hk", "id": e.get("id"), "freshness": e.get("freshness"), "validity": e.get("validityClass"), "summary": redact_text(str(e.get("summary") or e.get("title") or ""))})
+        items.append({
+            "kind": "hk", "id": e.get("id"), "freshness": e.get("sourceFreshness"),
+            "validity": e.get("validityClass"), "reliability": e.get("reliabilityTier"),
+            "reports": e.get("reports", []), "commits": e.get("commits", []),
+            "nextCheck": redact_text(str(e.get("revalidateWhen") or "")),
+            "summary": redact_text(str(e.get("summary") or e.get("title") or "")),
+        })
     for g in cgp_items:
         items.append({"kind": "cgp", "id": g["id"], "signalType": g["signalType"], "summary": g["title"], "alternative": g["recommendedAlternative"]})
     for ce in ce_items:
@@ -609,17 +632,26 @@ def retrieve_stage2_scoped(
     for ls in lesson_items:
         items.append({"kind": "lesson", "id": ls["id"], "tool": ls["tool"], "summary": ls["situation"]})
     for gf in git_fallback_items:
-        items.append({"kind": "git-experience", "id": str(gf.get("ref") or ""), "freshness": gf.get("sourceFreshness"), "summary": redact_text(str(gf.get("summary") or ""))})
+        items.append({
+            "kind": "git-experience", "id": str(gf.get("ref") or ""),
+            "freshness": gf.get("sourceFreshness"), "targetFreshness": gf.get("targetFreshness"),
+            "verificationScope": gf.get("verificationScope"), "reports": gf.get("reports", []),
+            "decision": gf.get("decision"), "pitfall": gf.get("pitfall"),
+            "nextCheck": gf.get("followUp"), "summary": redact_text(str(gf.get("summary") or "")),
+        })
 
     # Enforce strict UTF-8 byte cap without letting one oversized entry block later compact items
     budget = max(400, int(max_bytes))
     trimmed: list[dict[str, Any]] = []
     for it in items:
+        it = {k: v for k, v in it.items() if v not in (None, "", [])}
         cand = [*trimmed, it]
         if len(json.dumps(cand, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= budget:
             trimmed = cand
         elif not trimmed:
-            slim = {k: (v[:120] if isinstance(v, str) else v) for k, v in it.items()}
+            slim = dict(it)
+            if "summary" in slim:
+                slim["summary"] = slim["summary"][:120]
             if len(json.dumps([slim], ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= budget:
                 trimmed = [slim]
 
@@ -640,7 +672,8 @@ def retrieve_stage2_scoped(
         "driftedCdrIds": drifted_ids,
         "crossSourceContradiction": bool(contradiction_reasons),
         "contradictionReasons": contradiction_reasons,
-        "usedGitFallback": bool(git_fallback_items),
+        "usedGitFallback": git_attempted,
+        "unavailable": list(dict.fromkeys(unavailable)),
     }
 
 

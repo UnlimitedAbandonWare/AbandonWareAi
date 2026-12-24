@@ -270,6 +270,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         t.setDaemon(true);
         return t;
     });
+    private static final long BOUNDED_BRAVE_HEAD_START_MS = 500L;
     private final ThreadLocal<HybridSearchExecution> activeExecution = new ThreadLocal<>();
 
     @Autowired(required = false)
@@ -472,6 +473,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         long nativeDeadline = TraceStore.getLong("web.codex.deadline");
         BoundedSearchResult baseline;
         String legacyState;
+        TraceStore.put("chat.subsystem.legacyReason", null);
         if ("only".equals(control)) {
             TraceStore.put("web.codex.control", "only");
             legacyState = "SKIPPED_BY_POLICY";
@@ -908,19 +910,31 @@ public class HybridWebSearchProvider implements WebSearchProvider {
 
     private static String legacyWebState(BoundedSearchResult baseline, List<LightSearchResult> runs,
             Set<Map<?, ?>> previousReceipts) {
-        Object executionId = TraceStore.get("searchExecutionId");
+        Map<String, Object> correlation = TraceStore.searchCorrelation(TraceStore.context());
         var receiptOutcomes = legacyProviderReceipts().filter(row -> !previousReceipts.contains(row))
-                .filter(row -> executionId == null || row.get("searchExecutionId") == null
-                        || executionId.equals(row.get("searchExecutionId")))
+                .filter(row -> correlation.entrySet().stream().noneMatch(id -> row.get(id.getKey()) != null
+                        && !id.getValue().equals(row.get(id.getKey()))))
                 .flatMap(row -> Stream.of(row.get("httpStatus"), row.get("outcome"),
                         row.get("failureClass"), row.get("failureReason"))
                         .filter(value -> !("AUTH_OR_CONFIG".equals(value)
                                 && Boolean.FALSE.equals(row.get("clientAttemptObserved"))
                                 && Boolean.FALSE.equals(row.get("providerReceiptObserved"))
                                 && "0".equals(String.valueOf(row.get("httpStatus"))))));
+        // A healthy result and a failed alternate retain their separate outcomes.
+        var successfulProviders = runs.stream().filter(run -> !run.snippets().isEmpty() && healthyLightOutcome(run.outcome()))
+                .map(LightSearchResult::provider).collect(java.util.stream.Collectors.toSet());
+        var failedAlternates = runs.stream().filter(run -> !run.disabled() && !successfulProviders.contains(run.provider()))
+                .map(LightSearchResult::outcome).map(HybridWebSearchProvider::legacyProviderFailure)
+                .filter(Objects::nonNull).filter(reason -> !"CANCELLED".equals(reason)).toList();
+        if (!baseline.snippets().isEmpty() && !successfulProviders.isEmpty() && !failedAlternates.isEmpty()) {
+            if (failedAlternates.contains("BUDGET_CUTOFF")) {
+                TraceStore.put("chat.subsystem.legacyReason", "TIMEOUT_OR_BUDGET");
+            }
+            return "PARTIAL_WITH_RESIDUAL_FAILURE";
+        }
         // An unconfigured provider never contacted the service. Keep actual HTTP and local rate limits.
-        var failures = Stream.concat(receiptOutcomes, runs.stream()
-                        .filter(run -> !run.disabled()).map(LightSearchResult::outcome))
+        var failures = Stream.concat(receiptOutcomes,
+                        runs.stream().filter(run -> !run.disabled()).map(LightSearchResult::outcome))
                 .map(HybridWebSearchProvider::legacyProviderFailure).filter(Objects::nonNull)
                 .collect(java.util.stream.Collectors.toSet());
         if (failures.contains("EXECUTION_FAILED")) return "EXECUTION_FAILED";
@@ -981,8 +995,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         TraceStore.put("chat.subsystem.codexWebState", codexState);
         TraceStore.put("web.codex.invoked", true);
         TraceStore.put("web.codex.mode", attempt.mode().name().toLowerCase(Locale.ROOT));
-        if (!nativeSnippets.isEmpty() && Set.of("EXECUTION_FAILED", "AUTH_OR_QUOTA_LIMITED",
-                "EXECUTED_NO_EVIDENCE").contains(legacyState)) {
+        if (contributionCount > 0 && Set.of("EXECUTION_FAILED", "AUTH_OR_QUOTA_LIMITED", "EXECUTED_NO_EVIDENCE",
+                "PARTIAL_WITH_RESIDUAL_FAILURE", "BUDGET_EXHAUSTED").contains(legacyState)) {
             TraceStore.put("web.codex.rescuedLegacyFailure", true);
         }
         attempt.trace(outcome, nativeSnippets.size(), contributionCount);
@@ -1491,20 +1505,42 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private static LightSearchResult awaitLightSearch(String provider, Future<LightSearchResult> future, long deadline) {
+        return awaitSearchAttempt(provider, future, deadline, "public_light");
+    }
+
+    private static LightSearchResult awaitSearchAttempt(String provider, Future<LightSearchResult> future, long deadline,
+            String step) {
+        long timeoutMs = remainingMs(deadline);
+        long started = System.nanoTime();
+        String cause = "ok";
         try {
-            LightSearchResult result = future.get(remainingMs(deadline), TimeUnit.MILLISECONDS);
-            return result == null ? absentLightResult(provider, deadline) : result;
+            LightSearchResult result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+            if (result != null) return result;
+            LightSearchResult absent = absentLightResult(provider, deadline);
+            cause = switch (absent.outcome()) {
+                case "TIMEOUT_OR_BUDGET" -> "budget_exhausted";
+                case "CLIENT_CANCELLED" -> "cancelled";
+                default -> "done_null";
+            };
+            return absent;
         } catch (InterruptedException interrupted) {
+            cause = "interrupted";
             Thread.currentThread().interrupt();
             future.cancel(false);
             return LightSearchResult.skipped(provider, "CLIENT_CANCELLED");
         } catch (ExecutionException failed) {
+            cause = "execution";
             return LightSearchResult.skipped(provider, "PROVIDER_ERROR");
         } catch (java.util.concurrent.CancellationException cancelled) {
+            cause = "cancelled";
             return LightSearchResult.skipped(provider, "CLIENT_CANCELLED");
         } catch (TimeoutException exhausted) {
+            cause = "timeout";
             future.cancel(false);
             return LightSearchResult.skipped(provider, "TIMEOUT_OR_BUDGET");
+        } finally {
+            recordAwaitEvent("light", provider.toLowerCase(Locale.ROOT), step, cause, timeoutMs,
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), null);
         }
     }
 
@@ -1625,7 +1661,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         List<String> initial = singleCycle || naverFirst
                 ? searchNaverFirst(originalQuery, topK, initialCycle, adaptivePublic)
-                : searchBraveFirst(originalQuery, topK, initialCycle, searchFallbackChain != null);
+                : searchBraveFirst(originalQuery, topK, initialCycle, searchFallbackChain != null, !adaptivePublic);
         if (initial != null && !initial.isEmpty()) {
             TraceStore.put("search.augment.freshnessChecked", true);
             TraceStore.put("search.augment.queryExpanded", false);
@@ -1955,6 +1991,11 @@ public class HybridWebSearchProvider implements WebSearchProvider {
     }
 
     private List<String> searchBraveFirst(String query, int topK, SearchCycle cycle, boolean checkBraveLaneLimit) {
+        return searchBraveFirst(query, topK, cycle, checkBraveLaneLimit, false);
+    }
+
+    private List<String> searchBraveFirst(String query, int topK, SearchCycle cycle, boolean checkBraveLaneLimit,
+            boolean hedgeAlternate) {
         if (!canStartSearchAttempt()) {
             return Collections.emptyList();
         }
@@ -1994,6 +2035,8 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         int braveRequests = 0, braveResults = 0;
         String braveFailure = "TIMEOUT_OR_BUDGET";
         boolean braveCacheHit = false;
+        Future<LightSearchResult> alternate = null;
+        long alternateDeadline = 0L;
         if (braveUsable) {
             try {
                 // Use BraveSearchService.search() to benefit from cache/single-flight.
@@ -2008,7 +2051,37 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                         if (naverUsable) allowedMs -= Math.min(250L, allowedMs / 2L);
                         braveRequests = allowedMs > 0L ? 1 : 0;
                         if (braveRequests > 0 && cycle.variant) reportPublicSearchExpansion();
-                        BraveSearchResult result = searchBraveWithinBudget(query, topK, allowedMs);
+                        BraveSearchResult result;
+                        if (hedgeAlternate && naverUsable && allowedMs >= 2 * BOUNDED_BRAVE_HEAD_START_MS) {
+                            braveRequests = 0;
+                            long primaryDeadline = requestDeadline(allowedMs);
+                            var primaryStarted = new AtomicLong();
+                            var primary = submitSearchAttempt(() -> {
+                                long remaining = capRequestWait(remainingMs(primaryDeadline));
+                                if (remaining == 0L) return null;
+                                primaryStarted.set(System.nanoTime());
+                                return searchBraveWithinBudget(query, topK, remaining);
+                            });
+                            try {
+                                result = primary.get(BOUNDED_BRAVE_HEAD_START_MS, TimeUnit.MILLISECONDS);
+                            } catch (TimeoutException headStartElapsed) {
+                                // Spend the original request allowance concurrently once an actual primary call stalls.
+                                if (primaryStarted.get() != 0L && !primary.isDone() && canStartSearchAttempt()) {
+                                    alternateDeadline = requestDeadline(Long.MAX_VALUE);
+                                    alternate = submitBoundedNaverAlternate(query, topK, alternateDeadline);
+                                }
+                                result = primary.get(capRequestWait(remainingMs(primaryDeadline)), TimeUnit.MILLISECONDS);
+                            } finally {
+                                long started = primaryStarted.get();
+                                if (started != 0L) {
+                                    braveBegan = started;
+                                    braveRequests = 1;
+                                }
+                                primary.cancel(false);
+                            }
+                        } else {
+                            result = searchBraveWithinBudget(query, topK, allowedMs);
+                        }
                         braveFailure = braveOutcome(result);
                         cycle.observe(braveFailure);
                         brave = result == null ? Collections.emptyList() : result.snippets();
@@ -2021,7 +2094,10 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 if (brave != null && !brave.isEmpty()) {
                     log.info("[Hybrid] Brave primary returned {} snippets", brave.size());
                     if (!dual && (!Boolean.TRUE.equals(TraceStore.get("web.publicAdaptive"))
-                            || hasSufficientPublicWebCoverage(query, brave, topK))) return brave;
+                            || hasSufficientPublicWebCoverage(query, brave, topK))) {
+                        if (alternate != null) alternate.cancel(false);
+                        return brave;
+                    }
                     bravePrimaryHits = brave;
                     try {
                         if (dual) TraceStore.put("web.hybrid.dualProvider.active", true);
@@ -2029,6 +2105,20 @@ public class HybridWebSearchProvider implements WebSearchProvider {
                 } else {
                     log.info("[Hybrid] Brave primary returned empty list.");
                 }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                braveFailure = "CLIENT_CANCELLED";
+                if (cycle != null) cycle.observe(braveFailure, braveRequests > 0);
+                if (alternate != null) alternate.cancel(false);
+                return Collections.emptyList();
+            } catch (java.util.concurrent.CancellationException cancelled) {
+                braveFailure = "CLIENT_CANCELLED";
+                if (cycle != null) cycle.observe(braveFailure, braveRequests > 0);
+                if (alternate != null) alternate.cancel(false);
+                return Collections.emptyList();
+            } catch (TimeoutException exhausted) {
+                braveFailure = "TIMEOUT_OR_BUDGET";
+                if (cycle != null) cycle.observe(braveFailure, braveRequests > 0);
             } catch (Exception e) {
                 braveFailure = "PROVIDER_ERROR";
                 if (cycle != null) cycle.observe(braveFailure);
@@ -2052,7 +2142,13 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         String naverFailure = "TIMEOUT_OR_BUDGET";
         String naverFallback = bravePrimaryHits == null ? "primary_unavailable_or_empty"
                 : dual ? "dual_provider" : "low_relevance_or_coverage";
-        if (naverUsable) {
+        if (alternate != null) {
+            var run = awaitSearchAttempt("NAVER", alternate, alternateDeadline, "bounded_brave_first");
+            cycle.observe(run.outcome(), run.attempted());
+            if (!run.snippets().isEmpty()) {
+                return bravePrimaryHits == null ? run.snippets() : mergeAndLimit(bravePrimaryHits, run.snippets(), topK);
+            }
+        } else if (naverUsable) {
             try {
                 boolean naverEnabled = naverService != null && naverService.isEnabled();
                 if (!naverEnabled || (nightmareBreaker != null
@@ -2112,6 +2208,20 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         }
         log.info("[Hybrid] All search providers failed. Returning empty list.");
         return Collections.emptyList();
+    }
+
+    private Future<LightSearchResult> submitBoundedNaverAlternate(String query, int topK, long deadline) {
+        try {
+            return submitSearchAttempt(() -> {
+                long began = System.nanoTime();
+                var run = lightSearch("NAVER", query, topK, deadline);
+                recordBoundedProviderAttempt("NAVER", run.attempted() ? 1 : 0, run.snippets().size(), began,
+                        "primary_stalled", run.outcome(), false);
+                return run;
+            });
+        } catch (RejectedExecutionException exhausted) {
+            return CompletableFuture.completedFuture(LightSearchResult.skipped("NAVER", "EXECUTOR_SATURATED"));
+        }
     }
 
     /** One provider cycle: explicit schema failure or low evidence may use Brave once. */
@@ -2429,7 +2539,7 @@ public class HybridWebSearchProvider implements WebSearchProvider {
         row.put("failureReason", boundedProviderReason(failure));
         row.put("fallbackReason", java.util.Set.of("none", "provider_failure", "wider_or_fresh_evidence",
                 "insufficient_results", "low_relevance_or_coverage", "rag_evidence_insufficient",
-                "dual_provider", "primary_unavailable_or_empty").contains(fallback) ? fallback : "unknown");
+                "dual_provider", "primary_unavailable_or_empty", "primary_stalled").contains(fallback) ? fallback : "unknown");
         TraceStore.append("BRAVE".equals(provider) ? "web.brave.attempt.runs" : "web.naver.filter.runs", row);
     }
 
@@ -3070,6 +3180,12 @@ public class HybridWebSearchProvider implements WebSearchProvider {
             m.put("hardTimeout", hardTimeout);
             m.put("nonOk", !okish);
             m.put("detail", detail);
+
+            if ("light".equals(stage)) {
+                m.putAll(TraceStore.searchCorrelation(TraceStore.context()));
+                // This identity is allocated for the wait. The client owns any wire attempt IDs.
+                m.put("providerAttemptId", SafeRedactor.hashValue(java.util.UUID.randomUUID().toString()));
+            }
 
             // Correlation breadcrumbs for timeout/cancel debugging.
             // Keep it lightweight: only attach when the event is non-ok or when explicit

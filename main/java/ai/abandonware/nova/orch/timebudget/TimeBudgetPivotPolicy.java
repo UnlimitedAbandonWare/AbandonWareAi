@@ -620,61 +620,87 @@ public final class TimeBudgetPivotPolicy {
         if (observedTrace == null || observedTrace.containsKey("timeBudget.policy.decision")) {
             return;
         }
-        long safeElapsed = Math.max(0L, elapsedMs);
         TimeBudget activeBudget = TimeBudgetContext.get();
-        long remMs = activeBudget != null ? Math.max(0L, activeBudget.remainingMillis()) : 0L;
-        long budMs = activeBudget != null ? Math.max(safeElapsed + remMs, 1L) : Math.max(safeElapsed, 5_000L);
         String overallState = Objects.toString(observedTrace.get("chat.subsystem.overallState"), "");
         String terminalCause = Objects.toString(observedTrace.get("chat.run.terminalCause"), "");
         String primaryFailure = Objects.toString(observedTrace.get("llm.gateway.primaryFailureClass"), "");
-        int fbCount = observedTrace.get("fallbackCount") instanceof Number n ? n.intValue() : 0;
-
-        boolean budgetExhausted = "BUDGET_EXHAUSTED".equals(overallState)
-                || "LOCAL_WAIT_EXPIRED".equals(terminalCause)
-                || (activeBudget != null && activeBudget.expired());
+        Long remaining = activeBudget == null ? null : activeBudget.remainingMillis();
+        boolean canReturnPartial = finalPublicCount > 0 && Boolean.TRUE.equals(observedTrace.get("finalAnswer.releaseAllowed"));
         boolean explicit429 = "PROVIDER_RATE_LIMIT_429".equals(terminalCause)
                 || "RATE_LIMIT_COOLDOWN".equals(primaryFailure);
-        boolean fallbackRecovered = "RECOVERED_BY_FALLBACK".equals(overallState) || fbCount > 0;
-        boolean evidenceGatesOk = finalPublicCount > 0
-                && !Boolean.FALSE.equals(observedTrace.get("rag.evidence.promotion.evidenceGatePassed"))
-                && !Boolean.FALSE.equals(observedTrace.get("rag.evidence.promotion.citationGateMinPassed"))
-                && !Boolean.TRUE.equals(observedTrace.get("selfAsk.conflict.possible"));
+        boolean authOrForbidden = Set.of("AUTH_OR_FORBIDDEN", "PROVIDER_AUTH_401", "PROVIDER_FORBIDDEN_403")
+                .contains(terminalCause)
+                || ("AUTH_OR_QUOTA_LIMITED".equals(overallState) && !explicit429);
+        boolean fallbackRecovered = "RECOVERED_BY_FALLBACK".equals(overallState);
+        String route = ragUsed ? "rag" : "direct";
 
-        observedTrace.put("timeBudget.policy.elapsedMs", safeElapsed);
-        observedTrace.put("timeBudget.policy.budgetMs", budMs);
-        observedTrace.put("timeBudget.policy.remainingMs", remMs);
-        observedTrace.put("timeBudget.policy.reserveMs", DEFAULT_RESERVE_MS);
-        observedTrace.put("timeBudget.policy.cumulativeWorkMs", safeElapsed);
-        observedTrace.put("timeBudget.policy.duplicateRewardSuppressed", false);
-
-        if (budgetExhausted) {
-            observedTrace.put("timeBudget.policy.decision", finalPublicCount > 0 ? "RETURN_PARTIAL" : "STOP");
-            observedTrace.put("timeBudget.policy.causeClass",
-                    "LOCAL_WAIT_EXPIRED".equals(terminalCause) ? "LOCAL_WAIT_EXPIRED" : "PARENT_BUDGET_EXHAUSTED");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    "LOCAL_WAIT_EXPIRED".equals(terminalCause)
-                            ? "local_wait_expired_remote_unconfirmed" : "parent_budget_exhausted");
-            observedTrace.put("timeBudget.policy.userNoticeCode", "BUDGET_REACHED_PARTIAL");
-            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
-        } else if (explicit429) {
-            observedTrace.put("timeBudget.policy.decision", fallbackRecovered ? "PIVOT" : "STOP");
-            observedTrace.put("timeBudget.policy.causeClass", "PROVIDER_RATE_LIMIT_429");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    fallbackRecovered ? "provider_429_pivot_alternate" : "provider_429_no_replay");
-            if (fallbackRecovered) {
-                observedTrace.put("timeBudget.policy.userNoticeCode", "PIVOTED_EFFICIENT_ROUTE");
-            }
-            observedTrace.put("timeBudget.policy.routePath", fallbackRecovered ? "primary:fallback" : (ragUsed ? "rag" : "direct"));
-        } else {
-            observedTrace.put("timeBudget.policy.decision", "STOP");
-            observedTrace.put("timeBudget.policy.causeClass", "NONE");
-            observedTrace.put("timeBudget.policy.pivotReason",
-                    evidenceGatesOk ? "sufficient_verified_evidence" : "direct_verified_answer");
-            if (evidenceGatesOk) {
-                observedTrace.put("timeBudget.policy.userNoticeCode", "EVIDENCE_READY");
-            }
-            observedTrace.put("timeBudget.policy.routePath", ragUsed ? "rag" : "direct");
+        observedTrace.putIfAbsent("timeBudget.policy.elapsedMs", Math.max(0L, elapsedMs));
+        if (remaining != null) {
+            observedTrace.putIfAbsent("timeBudget.policy.remainingMs", remaining);
         }
+
+        Action partialOrStop = canReturnPartial ? Action.RETURN_PARTIAL : Action.STOP;
+        UserNoticeCode budgetNotice = canReturnPartial ? UserNoticeCode.BUDGET_REACHED_PARTIAL : UserNoticeCode.NONE;
+        if ("USER_CANCELLED".equals(terminalCause)) {
+            recordTerminalDecision(observedTrace, Action.STOP, CauseClass.USER_CANCELLED,
+                    "user_cancelled", UserNoticeCode.NONE, route);
+        } else if ("LATE_AFTER_DEADLINE".equals(terminalCause)) {
+            recordTerminalDecision(observedTrace, Action.STOP, CauseClass.LATE_AFTER_DEADLINE,
+                    "late_response_quarantined", UserNoticeCode.NONE, route);
+        } else if ("LOCAL_WAIT_EXPIRED".equals(terminalCause)) {
+            recordTerminalDecision(observedTrace, partialOrStop, CauseClass.LOCAL_WAIT_EXPIRED,
+                    "local_wait_expired_remote_unconfirmed", budgetNotice, route);
+        } else if (authOrForbidden) {
+            recordTerminalDecision(observedTrace, fallbackRecovered ? Action.PIVOT : Action.STOP,
+                    CauseClass.AUTH_OR_FORBIDDEN,
+                    fallbackRecovered ? "auth_or_quota_pivot_alternate" : "auth_or_forbidden_stop",
+                    fallbackRecovered ? UserNoticeCode.PIVOTED_EFFICIENT_ROUTE : UserNoticeCode.NONE,
+                    fallbackRecovered ? "primary:fallback" : route);
+        } else if (explicit429) {
+            recordTerminalDecision(observedTrace, fallbackRecovered ? Action.PIVOT : partialOrStop,
+                    CauseClass.PROVIDER_RATE_LIMIT_429,
+                    fallbackRecovered ? "provider_429_pivot_alternate" : "provider_429_no_replay",
+                    fallbackRecovered ? UserNoticeCode.PIVOTED_EFFICIENT_ROUTE : UserNoticeCode.NONE,
+                    fallbackRecovered ? "primary:fallback" : route);
+        } else if ("BUDGET_EXHAUSTED".equals(overallState)
+                || (Long.valueOf(0L).equals(remaining) && !activeBudget.cancelled())) {
+            recordTerminalDecision(observedTrace, partialOrStop, CauseClass.PARENT_BUDGET_EXHAUSTED,
+                    "parent_budget_exhausted", budgetNotice, route);
+        } else if (fallbackRecovered) {
+            recordTerminalDecision(observedTrace, Action.PIVOT, CauseClass.NONE,
+                    "fallback_route_recovered", UserNoticeCode.PIVOTED_EFFICIENT_ROUTE, "primary:fallback");
+        } else if (verifiedTerminalRelease(observedTrace)) {
+            if (finalPublicCount > 0
+                    && Boolean.TRUE.equals(observedTrace.get("rag.evidence.promotion.evidenceGatePassed"))
+                    && Boolean.TRUE.equals(observedTrace.get("rag.evidence.promotion.citationGateMinPassed"))
+                    && "VERIFIED_END_TO_END".equals(observedTrace.getOrDefault("rag.lineage.status", "VERIFIED_END_TO_END"))
+                    && !Boolean.TRUE.equals(observedTrace.get("selfAsk.conflict.possible"))) {
+                recordTerminalDecision(observedTrace, Action.STOP, CauseClass.NONE,
+                        "sufficient_verified_evidence", UserNoticeCode.EVIDENCE_READY, route);
+            } else if (finalPublicCount == 0 && !ragUsed) {
+                recordTerminalDecision(observedTrace, Action.STOP, CauseClass.NONE,
+                        "direct_verified_answer", UserNoticeCode.NONE, route);
+            }
+        }
+    }
+
+    private static boolean verifiedTerminalRelease(Map<String, Object> facts) {
+        Object status = facts.get("finalAnswer.verificationStatus");
+        return ("pass".equals(status) || "corrected".equals(status))
+                && "APPROVE".equals(facts.get("finalAnswer.releaseStatus"))
+                && Boolean.TRUE.equals(facts.get("finalAnswer.releaseAllowed"))
+                && !Boolean.TRUE.equals(facts.get("finalAnswer.presentationHeld"));
+    }
+
+    private static void recordTerminalDecision(Map<String, Object> facts, Action action, CauseClass cause,
+            String reason, UserNoticeCode notice, String route) {
+        facts.put("timeBudget.policy.decision", action.name());
+        facts.put("timeBudget.policy.causeClass", cause.name());
+        facts.put("timeBudget.policy.pivotReason", reason);
+        if (notice != UserNoticeCode.NONE) {
+            facts.put("timeBudget.policy.userNoticeCode", notice.name());
+        }
+        facts.put("timeBudget.policy.routePath", route);
     }
 
     private static Evaluation buildEval(

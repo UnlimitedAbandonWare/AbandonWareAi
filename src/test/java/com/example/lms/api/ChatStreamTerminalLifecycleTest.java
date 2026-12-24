@@ -11,6 +11,7 @@ import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.service.ChatHistoryService;
 import com.example.lms.service.ChatService;
 import com.example.lms.service.SettingsService;
+import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.chat.ChatRunRegistry;
 import com.example.lms.service.chat.ChatStreamEmitter;
 import com.example.lms.web.ClientOwnerKeyResolver;
@@ -65,6 +66,17 @@ class ChatStreamTerminalLifecycleTest {
     @Test
     void persistedSuccessRetainsOneFinalAndNoError() {
         assertTerminalContract(null);
+    }
+
+    @Test
+    void publicSearchPairsObservedStartAndPartialEndInLiveAndReplay() {
+        assertTerminalContract(null, false, null, null, false, false, false, () -> {
+            ChatRunExecutionContext.reportRagStage("source_search_completed", "web", null);
+            ChatRunExecutionContext.reportRagStage("source_search_started", "web", null);
+            ChatRunExecutionContext.reportRagStage("source_search_started", "vector", null);
+            ChatRunExecutionContext.reportRagStage("source_search_partial", "web", null);
+            ChatRunExecutionContext.reportRagStage("source_search_failed", "web", null);
+        });
     }
 
     @Test
@@ -210,6 +222,12 @@ class ChatStreamTerminalLifecycleTest {
 
     private void assertTerminalContract(Throwable failure, boolean cancelBeforeFailure, String mode,
                                         Boolean verification, boolean visible, boolean sync, boolean recap) {
+        assertTerminalContract(failure, cancelBeforeFailure, mode, verification, visible, sync, recap, null);
+    }
+
+    private void assertTerminalContract(Throwable failure, boolean cancelBeforeFailure, String mode,
+                                        Boolean verification, boolean visible, boolean sync, boolean recap,
+                                        Runnable searchStages) {
         var history = mock(ChatHistoryService.class);
         var chat = mock(ChatService.class);
         var settings = mock(SettingsService.class);
@@ -229,6 +247,7 @@ class ChatStreamTerminalLifecycleTest {
         when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
         var retained = new java.util.concurrent.atomic.AtomicReference<com.example.lms.service.ChatWorkflow.WebEvidenceSupplier>();
         when(chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+            if (searchStages != null) searchStages.run();
             if (recap) {
                 if (com.example.lms.service.ChatWorkflow.isPriorWebEvidenceRequest(call.getArgument(0))
                         && call.getArgument(1) instanceof com.example.lms.service.ChatWorkflow.WebEvidenceSupplier supplier) {
@@ -292,6 +311,10 @@ class ChatStreamTerminalLifecycleTest {
             var token = runs.currentRunToken(SESSION).orElseThrow();
             var replay = runs.attachExact(SESSION, token).orElseThrow()
                     .collectList().block(Duration.ofSeconds(10));
+            if (searchStages != null) {
+                assertSearchPair(live);
+                assertSearchPair(replay);
+            }
             if (failure == null) {
                 assertAll(() -> assertSuccess(live), () -> assertSuccess(replay));
                 verify(history).appendMessageReturningId(eq(SESSION), eq("assistant"), eq(SUCCESS_ANSWER));
@@ -321,6 +344,22 @@ class ChatStreamTerminalLifecycleTest {
         } finally {
             ReflectionTestUtils.invokeMethod(runs, "shutdown");
         }
+    }
+
+    private static void assertSearchPair(List<ServerSentEvent<ChatStreamEvent>> frames) {
+        var events = frames.stream().map(ServerSentEvent::data).filter(Objects::nonNull)
+                .map(ChatStreamEvent::executionEvent).filter(Objects::nonNull)
+                .filter(event -> "retrieval:rag".equals(event.actorId())).toList();
+        assertEquals(List.of("SEARCH_STARTED", "SEARCH_COMPLETED"),
+                events.stream().map(ChatStreamEvent.ExecutionEventSignal::eventType).toList());
+        var start = events.get(0);
+        var end = events.get(1);
+        assertEquals("PARTIAL", end.lifecycleState());
+        assertNotNull(start.taskIdHash());
+        assertNotNull(start.operationIdHash());
+        assertEquals(start.taskIdHash(), end.taskIdHash());
+        assertEquals(start.operationIdHash(), end.operationIdHash());
+        assertTrue(start.seq() < end.seq());
     }
 
     private static void assertRecapOnly(com.example.lms.service.ChatWorkflow.WebEvidenceSupplier supplier) {

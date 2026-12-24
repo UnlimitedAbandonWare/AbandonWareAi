@@ -8,6 +8,11 @@ import java.util.List;
 import java.util.Map;
 
 final class TraceHtmlOrchestrationModeCalloutRenderer {
+    static final List<String> MODE_KEYS = List.of("orch.mode", "orch.modeLabel");
+
+    static boolean isObservedMode(Object value) {
+        return value instanceof String mode && List.of("NORMAL", "BYPASS", "STRIKE", "COMPRESSION").contains(mode);
+    }
 
     private TraceHtmlOrchestrationModeCalloutRenderer() {
     }
@@ -17,10 +22,7 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
             return "";
         }
 
-        String mode = firstNonBlank(getString(extraMeta, "orch.mode"), getString(extraMeta, "orch.modeLabel"));
-        if (!isNonBlank(mode)) {
-            mode = "NORMAL";
-        }
+        String mode = observedMode(extraMeta);
 
         boolean strike = truthy(extraMeta.get("orch.strike"));
         boolean bypass = truthy(extraMeta.get("orch.bypass"));
@@ -70,7 +72,7 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
                 .append("' style='margin:10px 0;padding:10px;border:1px solid #ddd;border-left:6px solid ")
                 .append(accent)
                 .append(";background:#fafafa;'>");
-        sb.append("<div><b>Mode</b>: ").append(escape(mode)).append("</div>");
+        sb.append("<div><b>Mode</b>: ").append(isNonBlank(mode) ? escape(mode) : "미관측").append("</div>");
         sb.append("<div style='margin-top:4px;font-size:12px;opacity:0.9;'>")
                 .append("STRIKE=").append(strike)
                 .append(", COMPRESSION=").append(compression)
@@ -138,6 +140,14 @@ final class TraceHtmlOrchestrationModeCalloutRenderer {
         }
         sb.append("</div>");
         return sb.toString();
+    }
+
+    static String observedMode(Map<String, Object> meta) {
+        for (String key : MODE_KEYS) {
+            Object value = meta.get(key);
+            if (isObservedMode(value)) return (String) value;
+        }
+        return "";
     }
 
     static String extremeZSummary(Map<String, Object> meta) {

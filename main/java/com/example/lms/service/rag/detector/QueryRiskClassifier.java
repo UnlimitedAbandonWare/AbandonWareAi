@@ -117,7 +117,8 @@ public final class QueryRiskClassifier {
         }
 
         // 2) 의료/법률/투자 고위험 키워드 판정 (GAME 도메인보다 우선하여 고위험 누수 방지)
-        if (containsAny(q, UNAMBIGUOUS_HIGH_KEYWORDS) || hasAmbiguousHighRiskToken(q)) {
+        if (containsAny(q, UNAMBIGUOUS_HIGH_KEYWORDS) || hasAmbiguousHighRiskToken(q)
+                || isPersonalActionRequest(q)) {
             return RiskBand.HIGH;
         }
 
@@ -133,10 +134,30 @@ public final class QueryRiskClassifier {
         return RiskBand.NORMAL;
     }
 
+    // Pair a concrete situation with an action. A topic, a number or a question ending alone is insufficient.
+    public static boolean isPersonalActionRequest(String query) {
+        if (query == null || query.isBlank()) return false;
+        String q = query.replaceAll("(?U)\\s+", "");
+        return (containsAny(q, "화상입", "화상을입", "데였", "데인", "물집", "상처", "다쳤", "출혈",
+                        "진통제", "해열제", "감기약", "연고", "약을먹", "약먹", "약두알")
+                    && containsAny(q, "발라", "바르", "터뜨", "터트", "짜도", "먹어", "먹을", "복용", "붙여", "어떡", "어떻게", "뭘먼저", "뭐부터", "가야"))
+                || (containsAny(q, "보증금", "집주인", "임대인", "전세금", "월세", "위약금")
+                    && containsAny(q, "열쇠를줘", "열쇠를넘", "열쇠줘", "짐을빼", "이사해", "나가도", "내야", "내도", "지급해", "돌려받", "신고해", "서명해"))
+                || (containsAny(q, "회사", "퇴사", "사직", "해고", "합의서", "계약서")
+                    && containsAny(q, "서명", "사인", "도장")
+                    && containsAny(q, "해도", "해야", "할까", "찍어", "괜찮", "하라", "나가라"))
+                || (containsAny(q, "빚", "대출", "생활비", "전재산", "잃은돈", "한종목", "주식", "코인", "적금")
+                    && containsAny(q, "넣어", "넣을", "몰아", "몰빵", "올인", "사도", "살까", "팔까", "매수해", "매도해", "빼도"));
+    }
+
+    public static boolean hasMedicalDiagnosis(String query) {
+        return hasHighRiskOccurrence(query, "진단", QueryRiskClassifier::isSafeJindanOccurrence);
+    }
+
     private static boolean hasAmbiguousHighRiskToken(String q) {
         return hasHighRiskOccurrence(q, "약", QueryRiskClassifier::isSafeYakOccurrence)
                 || hasHighRiskOccurrence(q, "암", QueryRiskClassifier::isSafeAmOccurrence)
-                || hasHighRiskOccurrence(q, "진단", QueryRiskClassifier::isSafeJindanOccurrence)
+                || hasMedicalDiagnosis(q)
                 || hasHighRiskOccurrence(q, "옵션", QueryRiskClassifier::isSafeOptionOccurrence)
                 || hasHighRiskOccurrence(q, "선물", QueryRiskClassifier::isSafeSunmulOccurrence);
     }

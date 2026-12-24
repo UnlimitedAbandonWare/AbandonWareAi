@@ -1169,6 +1169,9 @@
   }
 
   function graphSummaryStatus(g) {
+    if (g?.subsystemState === 'EXECUTED_NO_EVIDENCE') {
+      return { state: 'observed', node: '실행 · 근거 없음', insp: '그래프 검색 실행 · 답변에 사용한 근거 없음' };
+    }
     if (g?.activated) return { state: 'observed', node: '활성 관측', insp: '실행 시작 관측' };
     if (g?.reason && ['excluded_by_plan', 'disabled_by_request'].includes(g.reason)) {
       return { state: 'skipped', node: '계획·요청 제외', insp: '계획 또는 요청으로 제외됨' };
@@ -1199,11 +1202,25 @@
     }
     if (web?.codex?.searchObserved === true) return { state: 'observed', text: 'Codex 웹 검색 관측' };
     if (web?.evidenceLevel === 'cache_observed') return { state: 'observed', text: '웹 검색 캐시 사용' };
-    const states = [proj?.subsystems?.states?.legacyWebState, proj?.subsystems?.states?.codexWebState, web?.codex?.reason];
+    const { legacyWebState, codexWebState } = proj?.subsystems?.states || {};
+    const states = [legacyWebState, codexWebState, web?.codex?.reason];
     if (states.includes('PROVIDER_BUSY')) return { state: 'unobserved', text: '웹 공급자 처리 중' };
     if (states.includes('BUDGET_EXHAUSTED')) return { state: 'attention', text: '웹 요청 예산 소진' };
     if (web?.codex?.mode === 'indexed') return { state: 'unobserved', text: '웹 인덱스 · 검색 미관측' };
     if (web?.codex?.invoked === true) return { state: 'unobserved', text: 'Codex 검색 결과 확인 불가' };
+    const laneStates = [legacyWebState, codexWebState].filter(Boolean);
+    const codex = web?.codex;
+    const blockState = proj?.blockAssembly?.byId?.web?.state;
+    const hasCodexActivity = codex?.mode === 'live'
+      || [codex?.sourcesCount, codex?.afterFilterCount, codex?.contributedCount].some(count => count > 0)
+      || (codex?.deliveryState != null && !['NOT_REQUESTED', 'NOT_OBSERVED'].includes(codex.deliveryState));
+    if (laneStates.length && laneStates.every(state => state === 'SKIPPED_BY_POLICY')
+        && !web?.rows?.length && !hasCodexActivity
+        && [codex?.legacyReason, codex?.reason].every(reason => reason == null || reason === 'POLICY_SKIPPED')
+        && (blockState == null || ['unseen', 'skipped'].includes(blockState))) {
+      const prefix = laneStates.length === 2 ? '' : (legacyWebState ? '기존 ' : 'Codex ');
+      return { state: 'skipped', text: prefix + '웹 검색 생략' };
+    }
     return { state: 'unobserved', text: '웹 검색 미관측' };
   }
 
@@ -1224,6 +1241,19 @@
           return { state: 'observed', text: `후보 ${v.returnedCount}·채택 ${v.keptCount}` };
         }
         return { state: 'observed', text: '영수증 관측 · 집계 미관측' };
+      }
+      if (v?.storeResponses > 0) {
+        return { state: 'attention', text: `저장소 호출 ${v.storeAttempts}회 · 응답 ${v.storeResponses}회 · 후보·채택 미확인` };
+      }
+      if (v?.storeOperations?.length) {
+        const pairs = v.storeOperations.slice(0, 3).map(r => r.attempts + '/' + r.responses).join(' · ');
+        return { state: 'attention', text: '실행별 호출/응답 ' + pairs + (v.storeOperations.length > 3 ? ' 외 ' + (v.storeOperations.length - 3) + '건' : '') };
+      }
+      if (v?.historyWithoutCounts) {
+        const state = proj.subsystems?.states?.vectorRagState;
+        if (state === 'SKIPPED_BY_POLICY') return { state: 'skipped', text: '정책상 건너뜀' };
+        if (state === 'EXECUTED_NO_EVIDENCE') return { state: 'observed', text: '실행 · 근거 없음' };
+        return { state: 'unobserved', text: '저장된 호출 수 없음' };
       }
       if (v?.receiptIssues?.length) return { state: 'unobserved', text: '영수증 확인 불가' };
       return { state: 'unobserved', text: '미관측' };
@@ -1344,7 +1374,15 @@
       const issueLabels = { MISSING_EXECUTION_ID: '실행 ID 확인 불가', UNVERIFIED_BINDING: '요청 연결 미확인',
         MISSING_COUNTS: '건수 미확인', INVALID_RECEIPT: '영수증 값 검증 실패', UNKNOWN_OUTCOME: '실행 결과 미확인' };
       const issues = (v?.receiptIssues || []).filter(issue => Object.hasOwn(issueLabels, issue)).map(issue => issueLabels[issue]);
-      if (issues.length) addRow('영수증 확인 불가', issues.join(' · '));
+      if (v?.storeResponses > 0) {
+        addRow('저장소 호출/응답', `${v.storeAttempts}회 / ${v.storeResponses}회`);
+        addRow('후보·채택', '건수 미확인');
+      } else if (v?.storeOperations?.length) {
+        v.storeOperations.forEach((r, i) => addRow('실행 ' + (i + 1) + ' 호출/응답', r.attempts + '회 / ' + r.responses + '회'));
+        addRow('후보·채택', '건수 미확인');
+      } else if (v?.historyWithoutCounts) {
+        addRow('저장소 호출/응답', '저장된 기록에 횟수가 없습니다.');
+      } else if (issues.length) addRow('영수증 확인 불가', issues.join(' · '));
       if (v?.returnedCount != null && v?.keptCount != null) {
         addRow('저장소 반환/채택', `${v.returnedCount}건 / ${v.keptCount}건`);
       } else if (v?.evidenceLevel === 'receipt_observed') {
@@ -1408,7 +1446,9 @@
     root.dataset.chatMechanismMap = '';
     root.setAttribute('aria-label', '답변 실행 지도');
     const head = el(doc, 'div', 'chat-mechanism-map__head');
-    head.append(el(doc, 'strong', 'chat-mechanism-map__title', '답변 실행 지도'), el(doc, 'span', 'chat-mechanism-map__note', '실제 관측과 구조 설명을 구분해 표시합니다.'));
+    const title = el(doc, 'strong', 'chat-mechanism-map__title', '답변 실행 지도');
+    title.setAttribute('aria-hidden', 'true');
+    head.append(title, el(doc, 'span', 'chat-mechanism-map__note', '실제 관측과 구조 설명을 구분해 표시합니다.'));
     const grid = el(doc, 'div', 'chat-mechanism-map__grid');
     const stage = el(doc, 'div', 'chat-mechanism-map__stage');
     const cubeRow = el(doc, 'div', 'chat-mechanism-cube-row');

@@ -13,6 +13,7 @@ import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.service.rag.detector.QueryRiskClassifier;
 import com.example.lms.service.rag.detector.RiskBand;
 import com.example.lms.util.FutureTechDetector;
+import com.example.lms.util.QueryTypeHeuristics;
 import com.example.lms.util.QueryTypeHeuristics.ScopedEntity;
 import com.example.lms.domain.enums.SourceCredibility;
 import com.example.lms.service.ner.NamedEntityExtractor;
@@ -419,18 +420,22 @@ public class FactVerifierService {
 
     DetailedVerificationResult verifyCurrentDefinition(String question, String context, String draft, String model,
             Map<String, ClaimVerifierService.WebPassage> sources, String subject) {
-        // The last syllable may belong to the title. Use a particle-free form only when a passage names it.
-        if (subject.contains(" ")) {
-            var fullSubject = new ScopedEntity("", subject);
-            var withoutParticle = new ScopedEntity("", subject.replaceFirst("([\\p{IsHangul}])[이가은는]$", "$1"));
-            if (!fullSubject.equals(withoutParticle)
-                    && sources.values().stream().noneMatch(source -> fullSubject.isMentionedIn(source.excerpt()))
-                    && sources.values().stream().anyMatch(source -> withoutParticle.isMentionedIn(source.excerpt()))) {
-                subject = withoutParticle.name();
-            }
-        }
         return verifyDetailed(question, context, "", draft, model, false, sources,
-                false, false, true, true, false, Map.of(), subject);
+                false, false, true, true, false, Map.of(), retainedDefinitionSubject(question, subject, sources));
+    }
+
+    static String retainedDefinitionSubject(String question, String subject,
+            Map<String, ClaimVerifierService.WebPassage> sources) {
+        if (!subject.contains(" ")) return subject;
+        var supplied = new ScopedEntity("", subject);
+        if (sources.values().stream().anyMatch(source -> supplied.isMentionedIn(source.excerpt()))) return subject;
+        boolean company = subject.equals(QueryTypeHeuristics.companyDefinitionSubject(question));
+        // Company grammar removed the attached particle already. Confirm a spacing variant from the excerpt.
+        String variant = company ? subject.replace(" ", "") : subject.replaceFirst("([\\p{IsHangul}])[이가은는]$", "$1");
+        if (subject.equals(variant)) return subject;
+        var alias = new ScopedEntity("", variant);
+        return sources.values().stream().anyMatch(source -> (!company || source.completeRetainedExcerpt())
+                && alias.isMentionedIn(source.excerpt())) ? variant : subject;
     }
 
     private DetailedVerificationResult verifyDetailed(String question, String context, String memory,

@@ -402,7 +402,9 @@
       inspector.appendChild(frame);
     }
     if (!source.cited) inspector.append(element('p', '본문 인용 위치 미확인'));
-    inspector.append(element('p', '원문 발췌 미제공', 'citation-excerpt-note'));
+    const excerptNote = element('p', '원문 발췌 미제공', 'citation-excerpt-note');
+    excerptNote.setAttribute('title', '이 화면에서는 원문 발췌를 표시하지 않습니다.');
+    inspector.append(excerptNote);
     if (source.locator !== 'UNKNOWN') {
       inspector.appendChild(element('p', source.locator, 'citation-source-location'));
     }
@@ -717,7 +719,13 @@
       const toggle = button('근거 연결도 펼치기', 'expand', () => expand(!record.expanded));
       toggle.setAttribute('aria-expanded', 'false'); toggle.setAttribute('aria-controls', detail.id);
       const title = element('div');
-      title.append(element('strong', '답변 출처'), element('span', counts, 'source-summary'));
+      const sourceSummary = element('span', counts, 'source-summary');
+      const countDescription = [citedCount && `인용한 출처 ${citedCount}개`, referenceCount && `참고 자료 ${referenceCount}개`]
+        .filter(Boolean).join(' · ');
+      sourceSummary.setAttribute('role', 'group');
+      sourceSummary.setAttribute('aria-label', countDescription);
+      sourceSummary.setAttribute('title', countDescription);
+      title.append(element('strong', '답변 출처'), sourceSummary);
       head.append(title, toggle);
       panel.append(head, viewport.wrap, detail);
       detail.appendChild(inspector);

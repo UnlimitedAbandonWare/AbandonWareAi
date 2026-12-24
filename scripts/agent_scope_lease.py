@@ -1679,6 +1679,7 @@ def cmd_claim(root: Path, args) -> int:
     features = [str(f).strip()[:80] for f in (args.feature or []) if str(f).strip()]
 
     task_id = args.task
+    opened = {}
     if task_id:
         if not (root / BASE / task_id / "journal.json").is_file():
             raise ScopeError("task-journal-missing")
@@ -1810,6 +1811,7 @@ def cmd_claim(root: Path, args) -> int:
                  f"features={','.join(features) or '-'}", [claim_ref(task_id, topic)])
     print(json.dumps({"schemaVersion": SCHEMA, "action": "claim", "acquired": True,
                       "taskId": task_id, "topic": topic,
+                      **({"localMemoryContext": opened["localMemoryContext"]} if opened.get("localMemoryContext") else {}),
                       "leaseName": receipt.get("leaseName"),
                       "fingerprint": receipt.get("fingerprint"),
                       "manifestHash": receipt.get("manifestHash"),

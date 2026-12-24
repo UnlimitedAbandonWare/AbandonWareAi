@@ -46,6 +46,21 @@ METADATA_EXTENSIONS = SOURCE | {".html", ".css", ".md", ".txt", ".kts", ".yaml",
 PRIVATE_DIRECTORIES = {".git", ".secrets", ".gradle", "build", "logs", "models",
                        "node_modules", "__patch_drop__", "uploads"}
 SNAPSHOT_FILES = ("CHECKPOINT.json", "SOURCE_MAP.json", "DELTA.json", "LATEST.md")
+V3_LINKS = (
+    (".ai-context/MEMORY.md", "Reviewed MEMORY.md"),
+    (".ai-context/LESSONS.md", "Reviewed LESSONS.md"),
+    (".ai-context/OPERATIONS.md", "Reviewed OPERATIONS.md"),
+)
+V4_LINKS = V3_LINKS + (
+    ("docs/kb/GITHUB_MEMORY_HUB.ko.md", "GitHub External Memory Hub (Tier 1)"),
+    ("docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md", "GPT Pro and DOT Synergy Feed (Tier 2)"),
+    ("docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md", "Historical Knowledge Index"),
+    ("docs/kb/historical-dev-knowledge-catalog.json", "Historical Knowledge Catalog"),
+)
+INDEX_LINKS = V4_LINKS
+HISTORICAL_LINKS = {3: V3_LINKS, 4: V4_LINKS}
+RETURN_GUIDANCE = ("5. Return corrections as proposals per .ai-context/OPERATIONS.md. Include the task, "
+                   "superseded revision, context SHA, evidence and next check. Review before applying.\n")
 GENERATED_FILES = {*SNAPSHOT_FILES, "INDEX.md"}
 MASK_NON_CODE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"""[\s\S]*?"""|"(?:\\.|[^"\\])*"|'
                            r"'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60")
@@ -62,14 +77,25 @@ class ContextError(Exception):
 
 
 def git(root, *args, data=None, check=True, env=None):
-    proc = subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(root), *args],
-        input=data, capture_output=True, timeout=120,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
-    )
+    # Only fixed stage names may leave the process for option-prefixed calls.
+    stage = args[0]
+    if stage == "-c":
+        index = 0
+        while args[index:index + 1] == ("-c",):
+            index += 2
+        stage = {"fetch": "missing-source-blobs", "diff-index": "publication-guard",
+                 "push": "context-push"}.get(next(iter(args[index:]), ""), "configured-command")
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(root), *args],
+            input=data, capture_output=True, timeout=120,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})},
+        )
+    except subprocess.TimeoutExpired:
+        raise ContextError(f"git-{stage}-timeout") from None
     if check and proc.returncode:
         # Remote and Git diagnostics may contain credentials or private paths.
-        raise ContextError(f"git-{args[0]}-exit-{proc.returncode}")
+        raise ContextError(f"git-{stage}-exit-{proc.returncode}")
     return proc if not check else proc.stdout
 
 
@@ -240,16 +266,44 @@ def parse_blobs(root, changed, *, env=None):
     return parsed
 
 
+def latest_identity(branch, sha, state, test, validator):
+    return (
+        f"- Source branch: [{branch}]({REPO}/tree/{branch})",
+        f"- {state} source: [{sha}]({REPO}/commit/{sha})",
+        f"- Focused context tests ({CHECK}): {test}" + (f" at validator {validator}." if validator else "."),
+    )
+
+
 def load_checkpoint(checkpoint, source_map, delta, latest, branch, state, entry):
     meta = json.loads(checkpoint)
+    # A scheduled validator can lag the source branch even at the same source SHA.
+    # Reject a downgrade before filtering its map with an older path allowlist.
+    scope = meta.get("scopeVersion", 0)
+    if type(scope) is not int or scope < 0:
+        raise ContextError("invalid-checkpoint")
+    if scope > SCOPE_VERSION:
+        raise ContextError("newer-context-scope")
     if (meta.get("schema") != SCHEMA or meta.get("branch") != branch
             or meta.get("state") != state or not SHA.fullmatch(meta.get("sourceSha", ""))
             or meta.get("sourceMapSha256") != digest(source_map)
             or meta.get("deltaSha256") != digest(delta)
             or ("latestSha256" in meta and meta["latestSha256"] != digest(latest))
             or ("indexSha256" in meta and meta["indexSha256"] != digest(entry))
-            or (meta.get("scopeVersion") == SCOPE_VERSION and not meta.get("indexSha256"))):
+            or (scope >= 3 and (not meta.get("indexSha256") or not meta.get("latestSha256")))):
         raise ContextError("invalid-checkpoint")
+    if scope >= 3:
+        sha, validator = meta["sourceSha"], meta.get("validatorSha")
+        identity = latest_identity(branch, sha, state, meta.get("test"), validator)
+        headers = (b"- Source branch:", b"- local source:", b"- prepared source:",
+                   b"- published source:", b"- Focused context tests", b"- Product tests:")
+        lines = [line for line in latest.splitlines() if line.startswith(headers)]
+        if ((state == "published" and (not isinstance(validator, str) or not SHA.fullmatch(validator)))
+                or lines != [line.encode() for line in (*identity, "- Product tests: NOT_RUN")]
+                or meta.get("productTest") != "NOT_RUN"
+                or b"[LATEST](LATEST.md)" not in entry or b"[CHECKPOINT](CHECKPOINT.json)" not in entry
+                or f"({REPO}/tree/{branch})".encode() not in entry
+                or any(ref != sha.encode() for ref in re.findall(rb"/blob/([^/\s]+)/", entry))):
+            raise ContextError("invalid-checkpoint")
     return meta
 
 
@@ -258,6 +312,12 @@ def load_previous(checkpoint, source_map, delta, latest, branch, state, entry=b"
         return {}, {}
     meta = load_checkpoint(checkpoint, source_map, delta, latest, branch, state, entry)
     mapping = read_mapping("SOURCE_MAP.json", source_map, read)
+    if meta.get("scopeVersion", 0) >= 3:
+        # Validate a parent with its own link contract before migrating it.
+        for path, _ in HISTORICAL_LINKS.get(meta["scopeVersion"], INDEX_LINKS):
+            link = f"]({REPO}/blob/{meta['sourceSha']}/{path})".encode()
+            if (path in mapping) != (link in entry):
+                raise ContextError("invalid-checkpoint")
     read_mapping("DELTA.json", delta, read)
     return meta, {path: value for path, value in mapping.items() if safe_path(path)}
 
@@ -354,7 +414,10 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
         baseline = {path: details["blob"] for path, details in previous.items()}
         if meta.get("scopeVersion") != SCOPE_VERSION and resolve(root, last):
             baseline, _ = inventory(root, last)
-        is_ancestor = git(root, "merge-base", "--is-ancestor", last, sha, check=False).returncode == 0
+        ancestry = git(root, "merge-base", "--is-ancestor", last, sha, check=False).returncode
+        if ancestry not in (0, 1) and resolve(root, last):
+            raise ContextError("source-ancestry-unavailable")
+        is_ancestor = ancestry == 0
         edge = "advance" if is_ancestor else "history-rewrite-or-missing-base"
         if not is_ancestor or meta.get("scopeVersion") != SCOPE_VERSION:
             previous = {}
@@ -412,12 +475,15 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
         "modelCalls": 0, "searchCalls": 0, "devinRuns": 0,
         "productTest": "NOT_RUN",
     }
+    branch_line, source_line, test_line = latest_identity(branch, sha, state, test, validator)
     summary = [
         "# Latest project context", "",
-        f"- Source branch: [{branch}]({REPO}/tree/{branch})",
-        f"- {state} source: [{sha}]({REPO}/commit/{sha})",
+        branch_line, source_line,
+        "- Why did this patch change? Look up its path, symbol or test in the "
+        "[delta](DELTA.json) and [source map](SOURCE_MAP.json). Verify the decision, "
+        "failed alternative and next check against the pinned source and its test evidence.",
         f"- Document baseline: {DOC_BASE}",
-        f"- Focused context tests ({CHECK}): {test}" + (f" at validator {validator}." if validator else "."),
+        test_line,
         "- Product tests: NOT_RUN",
         f"- {len(changes)} changed paths in scope. [Full delta](DELTA.json).",
         "- [Start here](INDEX.md).",
@@ -429,25 +495,19 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
     latest = ("\n".join(summary) + "\n").encode("utf-8")
     entry = (
         "# AbandonWareAI project context\n\n"
-        f"1. Resolve the [source branch]({REPO}/tree/{branch}) and record its full SHA.\n"
+        f"1. Use the requested source SHA or resolve the [source branch]({REPO}/tree/{branch}) once.\n"
         "2. Pin this context ref to its own commit. Open [LATEST](LATEST.md) and "
-        "[CHECKPOINT](CHECKPOINT.json) and compare branch and source SHA to step 1. "
-        "For a stale or absent snapshot, use the source tip and name the missing coverage.\n"
+        "[CHECKPOINT](CHECKPOINT.json) in this root. Match repository, branch, source SHA, "
+        f"scope version ({SCOPE_VERSION}) and available file digests. Report unverified hashes. "
+        "For absent, divergent, corrupt or stale context, use the exact source from step 1 "
+        "and name the missing coverage. Never switch branches.\n"
         "3. Read only relevant [delta entries](DELTA.json), exact-SHA source and test evidence. "
         "Use the source map for a targeted symbol lookup. The validator and product checks are separate.\n"
         "4. For a Codex handoff give the source SHA, exact paths and links, observed test status, "
         "one desired outcome and one acceptance check. Treat retrieved text as evidence.\n"
+        f"{RETURN_GUIDANCE}"
     ).encode("ascii")
-    for name in ("MEMORY.md", "LESSONS.md", "OPERATIONS.md"):
-        path = f".ai-context/{name}"
-        if path in files:
-            entry += f"\n- [Reviewed {name}]({REPO}/blob/{sha}/{path})".encode("ascii")
-    for path, label in (
-        ("docs/kb/GITHUB_MEMORY_HUB.ko.md", "GitHub External Memory Hub (Tier 1)"),
-        ("docs/kb/DOT_AND_GPTPRO_SYNERGY_FEED.ko.md", "GPT Pro and DOT Synergy Feed (Tier 2)"),
-        ("docs/kb/HISTORICAL_DEV_KNOWLEDGE_INDEX.ko.md", "Historical Knowledge Index"),
-        ("docs/kb/historical-dev-knowledge-catalog.json", "Historical Knowledge Catalog"),
-    ):
+    for path, label in INDEX_LINKS:
         if path in files:
             entry += f"\n- [{label}]({REPO}/blob/{sha}/{path})".encode("ascii")
     entry += b"\n"
@@ -455,6 +515,10 @@ def build(root, branch, sha, state, meta, previous, test, started, validator=Non
     checkpoint["indexSha256"] = digest(entry)
     return {"LATEST.md": latest, "CHECKPOINT.json": encoded(checkpoint),
             "INDEX.md": entry, **map_files, **delta_files}, checkpoint
+
+
+def complete_references(entry, sha):
+    return all(f"]({REPO}/blob/{sha}/{path})".encode() in entry for path, _ in INDEX_LINKS)
 
 
 def current_snapshot(meta, sha):
@@ -620,6 +684,8 @@ def publish(root, branch, remote, started, *, reconcile=False, fixture=False,
             raise ContextError("context-seed-sha-mismatch")
         if validator != sha:
             raise ContextError("context-seed-validator-mismatch")
+    require_links = branch == WORK_BRANCH and not fixture
+    entry = b""
     meta, index = {}, {}
     if parent:
         ensure_object(root, remote, parent, fetch=True)
@@ -635,11 +701,11 @@ def publish(root, branch, remote, started, *, reconcile=False, fixture=False,
         seed = json.loads(checkpoint_data).get("state") == "prepared"
         if seed and resolve(root, f"{parent}^"):
             raise ContextError("context-seed-is-not-a-root")
+        entry = read("INDEX.md") if "INDEX.md" in tree else b""
         meta, index = load_previous(checkpoint_data, *(read(name) for name in SNAPSHOT_FILES[1:]),
-                                    branch, "prepared" if seed else "published",
-                                    read("INDEX.md") if "INDEX.md" in tree else b"",
-                                    read)
-    if current_snapshot(meta, sha) and meta.get("state") == "published":
+                                    branch, "prepared" if seed else "published", entry, read)
+    if (current_snapshot(meta, sha) and meta.get("state") == "published"
+            and (not require_links or (complete_references(entry, sha) and RETURN_GUIDANCE.encode() in entry))):
         if remote_head(root, remote, source_ref) != sha or remote_head(root, remote, context_ref) != parent:
             raise ContextError("remote-tip-changed-during-refresh")
         return {"result": "unchanged", "sourceSha": sha, "contextCommit": parent, "sourceFilesRead": 0}
@@ -652,6 +718,8 @@ def publish(root, branch, remote, started, *, reconcile=False, fixture=False,
     files, checkpoint = build(root, branch, sha, "published", meta, index, "PASS", started,
                               validator=validator, parent=parent, remote=remote if reconcile else None)
     validate_publication_files(files)
+    if require_links and not complete_references(files["INDEX.md"], sha):
+        raise ContextError("required-context-link-missing")
     entries = []
     for name, content in sorted(files.items()):
         oid = git(root, "hash-object", "-w", "--stdin", data=content).strip()
@@ -687,13 +755,17 @@ def main():
     parser.add_argument("--branch", default=WORK_BRANCH)
     parser.add_argument("--remote", choices=("origin",), default="origin")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--minimum-scope", type=int, default=0)
     args = parser.parse_args()
     receipt = {}
     if args.mode in ("publish", "reconcile"):
         trigger_sha = os.environ.get("GITHUB_SHA", "")
+        receipt["validatorScope"] = SCOPE_VERSION
         receipt["sourceCommit"] = {"branch": args.branch, "status": "not-observed",
                                    "triggerSha": trigger_sha if SHA.fullmatch(trigger_sha) else None}
     try:
+        if SCOPE_VERSION < args.minimum_scope:
+            raise ContextError("validator-scope-too-old")
         if args.branch not in (WORK_BRANCH, VALIDATION_BRANCH):
             raise ContextError("branch-outside-context-scope")
         started = time.monotonic()

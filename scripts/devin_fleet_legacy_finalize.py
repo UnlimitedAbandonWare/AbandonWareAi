@@ -1,7 +1,10 @@
 """Close legacy fleet manifests through the existing orchestration entry points."""
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 
@@ -171,12 +174,16 @@ def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
     store = doc.get("store") or str(fleet.DEFAULT_STORE)
     for w in doc["workers"]:
         s = fleet_status(w, by_id.get(w.get("run_id"), {}))
-        w["state"], w["accepted"] = s.get("state"), s.get("accepted")
-        w["acceptanceStatus"] = s.get("acceptanceStatus")
+        native = by_id.get(w.get("run_id"))
+        if native:
+            w["nativeAcceptance"] = {field: native.get(field) for field in ("state", "accepted", "acceptanceStatus")}
+        w["state"], w["acceptanceStatus"] = s.get("state"), s.get("acceptanceStatus")
         w["terminal"] = s.get("terminal") is True
+        w["accepted"] = (w["terminal"] and s.get("state") == "DONE" and s.get("returned", True) is True
+                         and s.get("accepted") is True and w["acceptanceStatus"] == "PASS")
         if w["access"] != "edit":
             continue
-        binding = _release_binding(w, store, devin_sub, fleet) if w["terminal"] and not unregistered_acceptance(w) else None
+        binding = _release_binding(w, store, devin_sub, fleet) if w["accepted"] and not unregistered_acceptance(w) else None
         if not binding:
             w.update(accepted=False, acceptanceStatus="UNVERIFIED")
             still_open.append(w["worker"])
@@ -246,6 +253,138 @@ def _runtime_verification(edits, ticket_ids, store, target, verify, fleet):
     return verify
 
 
+
+def digest_paths(md_path, manifest_path):
+    md = Path(md_path).resolve()
+    machine = md.with_suffix(".json")
+    if md == machine or Path(manifest_path).resolve() in (md, machine.resolve()):
+        raise ValueError("digest-path-conflict")
+    return md, machine
+
+
+def _replace_digest_part(path, content):
+    try:
+        if path.read_bytes() == content:
+            return False
+    except FileNotFoundError:
+        pass
+    fd, temp_path = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.replace(temp_path, path)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+    return True
+
+
+def publish_final_digest(paths, digest, checkpointed=False):
+    """The JSON commit contains the hash of the Markdown rendered from its decisions."""
+    from central_exec_coordinator import CoordError, Store
+    from devin_orch_router import render_sol_digest_md
+
+    md, machine = paths
+    text = render_sol_digest_md(digest)
+    text += "\n## Finalization decisions\n"
+    text += "- Fleet: %s\n" % digest["finalizationStatus"]
+    text += "- Counts: `%s`\n" % json.dumps(digest["counts"], ensure_ascii=False)
+    for row in digest["decisions"]:
+        text += "- %s (%s) — **%s**\n" % (row["worker"], row.get("run_id") or "unassigned", row["decision"])
+    md_bytes = text.encode("utf-8")
+    md_hash = hashlib.sha256(md_bytes).hexdigest()
+    json_bytes = (json.dumps(dict(digest, mdSha256=md_hash), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    metadata = {"md": str(md), "json": str(machine)}
+    try:
+        with Store(machine.with_name(machine.name + ".lock")).mutex(blocking=False):
+            old_md = md.read_bytes() if md.exists() else None
+            md_updated = _replace_digest_part(md, md_bytes)
+            try:
+                json_updated = _replace_digest_part(machine, json_bytes)
+            except OSError:
+                if md_updated and md.read_bytes() == md_bytes:
+                    md.unlink() if old_md is None else _replace_digest_part(md, old_md)
+                raise
+    except CoordError as exc:
+        if str(exc) != "state-lock-busy":
+            raise
+        return dict(metadata, status="write-busy", reason="digest-lock-busy")
+    except OSError as exc:
+        return dict(metadata, status="write-failed", reason=type(exc).__name__)
+    status = ("recovered" if checkpointed else "written") if md_updated or json_updated else "unchanged"
+    return dict(metadata, status=status, mdBytes=len(md_bytes), mdSha256=md_hash,
+                jsonSha256=hashlib.sha256(json_bytes).hexdigest(),
+                states=digest["states"], reallocation=digest["reallocation"])
+
+
+def _final_statuses(doc, status_by_run, held=()):
+    statuses = {}
+    for worker in doc["workers"]:
+        if not (run_id := worker.get("run_id")):
+            continue
+        status = dict((status_by_run or {}).get(run_id, {}))
+        if worker["worker"] in held and worker.get("terminal") and status.get("accepted") is True:
+            status["reason"] = ("%s lease_finalization_hold" % (status.get("reason") or "")).strip()
+        status.update(state=worker.get("state"), accepted=worker["accepted"],
+                      acceptanceStatus=worker.get("acceptanceStatus"))
+        statuses[run_id] = status
+    return statuses
+
+
+def final_digest(doc, rollup, decisions, counts, ok, statuses=None):
+    from collections import Counter
+    from devin_orch_router import build_fleet_digest
+    from devin_fleet_supervisor_helper import acceptance_flags
+
+    statuses = _final_statuses(doc, None) if statuses is None else statuses
+    flags = acceptance_flags(counts, len(decisions))
+    if rollup is not None:
+        _project_rollup(doc, rollup, decisions, counts)
+        rollup.update(flags)
+    digest = build_fleet_digest(doc, rollup=rollup, by_id=statuses)
+    accepted = {row["worker"] for row in decisions if row["decision"] == "ACCEPTED"}
+    excluded = accepted | {row["worker"] for row in decisions if row["decision"] in {"SKIPPED", "REPAIRED"}}
+    actions = [row for row in digest["nonDoneActions"] if row["worker"] not in excluded]
+    realloc = dict(Counter(row["action"] for row in actions))
+    if accepted:
+        realloc["KEEP_ACCEPTED"] = len(accepted)
+    for bucket in digest["byModel"].values():
+        bucket["accepted"] = 0
+    for worker in doc["workers"]:
+        if worker["worker"] in accepted:
+            status = statuses.get(worker.get("run_id"), {})
+            model = str(status.get("modelArg") or worker.get("model") or "default")
+            digest["byModel"][model]["accepted"] += 1
+    return dict(digest, **flags, decisions=decisions, counts=counts, reallocation=realloc, nonDoneActions=actions,
+                held=[r["worker"] for r in decisions if r["decision"] == "HELD"],
+                finalizationStatus="FINALIZED" if ok else "INCOMPLETE")
+
+
+def worker_decision(worker, decision):
+    return {"worker": worker["worker"], "decision": decision, "usageStatus": "unobserved",
+            "run_id": worker.get("run_id"), "resultSha256": worker.get("resultSha256"),
+            "modelSeen": worker.get("modelSeen"), "reason": worker.get("blockerReason"),
+            **({"toolRoute": worker["toolRoute"]} if "toolRoute" in worker else {})}
+
+
+def _project_rollup(doc, rollup, decisions, counts):
+    rows = {w["worker"]: w for w in doc["workers"]}
+    for row in rollup.get("workers", []):
+        if worker := rows.get(row.get("worker")):
+            row["nativeAcceptance"] = worker.get("nativeAcceptance") or {
+                k: row.get(k) for k in ("state", "accepted", "acceptanceStatus")}
+            row.update(accepted=worker["accepted"], acceptanceStatus=worker["acceptanceStatus"])
+    rollup["counts"] = counts
+    rollup["decisions"] = decisions
+
+
+def _legacy_report(doc, rollup, still_open, statuses, ok):
+    held = set(still_open) | {w["worker"] for w in doc["workers"] if not w["accepted"] and w.get("acceptanceStatus") != "FAIL"}
+    decisions = [worker_decision(w, "ACCEPTED" if w["accepted"] else "HELD" if w["worker"] in held
+                                 else "UNACCEPTED") for w in doc["workers"]]
+    counts = {"accepted": sum(row["decision"] == "ACCEPTED" for row in decisions), "held": len(held)}
+    return final_digest(doc, rollup, decisions, counts, ok, statuses)
+
+
 def finalize(args, fleet):
     doc, err = fleet.load_manifest(args.manifest)
     if err:
@@ -255,12 +394,16 @@ def finalize(args, fleet):
     if len(ids) != len(set(ids)):
         return 1, {"ok": False, "allAccepted": False, "reason": "duplicate_run_binding",
                    "manifest": str(args.manifest)}
+    digest_path = getattr(args, "sol_digest", None)
+    try:
+        paths = digest_paths(digest_path, args.manifest) if digest_path else None
+    except ValueError:
+        return 1, {"ok": False, "reason": "digest-path-conflict"}
     doc["store"] = store = doc.get("store") or args.store or str(fleet.DEFAULT_STORE)
     _, by_id = fleet._status_batch(ids, args.devin_sub) if ids else ({}, {})
     released, still_open = fleet._release_terminal_workers(
         doc, by_id, args.dry_run, args.devin_sub)
     edits = [w for w in doc["workers"] if w["access"] == "edit"]
-    all_edit_terminal = all(w["terminal"] for w in edits)
     all_terminal = bool(doc["workers"]) and all(w["terminal"] for w in doc["workers"])
     all_accepted = all_terminal and all(
         w["accepted"] is True and w.get("acceptanceStatus") == "PASS" for w in doc["workers"])
@@ -274,21 +417,17 @@ def finalize(args, fleet):
         )
     if not args.dry_run:
         fleet.write_manifest(args.manifest, doc)
-    rollup, digest = None, None
-    if getattr(args, "rollup", False) or getattr(args, "sol_digest", None):
-        import devin_fleet_parallel_ext as pext
-        rollup = pext.evidence_rollup(doc["workers"], devin_sub=args.devin_sub, repo_root=str(fleet.REPO_ROOT), out_dir=args.packet_out or None)
-    if getattr(args, "sol_digest", None) and not args.dry_run:
-        import devin_orch_router as router
-        digest = router.write_sol_digest(args.sol_digest, doc, rollup=rollup, by_id=by_id)
     from devin_fleet_supervisor_helper import _verify_chat_ok
     verify_ok = (not args.verify_chat or not edits or args.dry_run or verify.get("reason") == "no_runtime_changes"
                  or _verify_chat_ok(verify, ticket_ids))
     ok = all_accepted and not still_open and verify_ok
-    cap = b.record_fleet_cap(doc, by_id, args, fleet.REPO_ROOT) if (b := fleet._dyn_bridges()) else None
+    statuses = _final_statuses(doc, by_id, still_open)
+    rollup, digest = _legacy_finalize_report(args, doc, statuses, still_open, ok, fleet, paths)
+    ok = ok and (digest is None or digest["status"] in {"written", "unchanged", "dry-run"})
+    cap = b.record_fleet_cap(doc, statuses, args, fleet.REPO_ROOT) if (b := fleet._dyn_bridges()) else None
     out = {
         "ok": ok, "allTerminal": all_terminal, "allAccepted": all_accepted,
-        "allEditTerminal": all_edit_terminal,
+        "allEditTerminal": all(w["terminal"] for w in edits),
         "released": released, "stillOpen": still_open, "rollup": rollup, "solDigest": digest, "verifyChat": verify,
         "manifest": str(args.manifest),
         "workers": [{"worker": w["worker"], "state": w.get("state"), "terminal": w["terminal"],
@@ -297,3 +436,15 @@ def finalize(args, fleet):
     if cap is not None:
         out["capabilityUpdate"] = cap
     return (0 if ok else 1), out
+
+
+def _legacy_finalize_report(args, doc, statuses, still_open, ok, fleet, paths):
+    from devin_fleet_parallel_ext import evidence_rollup
+    if args.dry_run:
+        return None, {"status": "dry-run", "md": str(paths[0]), "json": str(paths[1])} if paths else None
+    if not paths and not getattr(args, "rollup", False):
+        return None, None
+    rollup = evidence_rollup(doc["workers"], devin_sub=args.devin_sub,
+                             repo_root=str(fleet.REPO_ROOT), out_dir=args.packet_out or None)
+    report = _legacy_report(doc, rollup, still_open, statuses, ok)
+    return rollup, publish_final_digest(paths, report) if paths else None

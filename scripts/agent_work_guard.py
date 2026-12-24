@@ -1084,6 +1084,15 @@ def hook(root: Path, event: dict, ledger=None) -> tuple:
         if post:
             out = extract_output(event)
             cause = cause_from_output(out)
+            # 출력에 오류 예문이 있는 것만으로 작업 기억의 실패 신호를 만들지 않는다.
+            if agent == "codex" and tool_name == AGENT_SHELL_TOOL["codex"]:
+                diagnostic = codex_failure_diagnostic(event.get("tool_response"))
+                if diagnostic:
+                    try:
+                        from awx_local_work_memory import observe
+                        observe(root, event, tool=cause_from_output(diagnostic) or "nonzero")
+                    except Exception:
+                        sys.stderr.write("local-memory-tool-hold\n")
             if agent == "codex" and cause == INACCESSIBLE_CAUSE and successful_plain_rg(event, cmd):
                 cause = ""
             failed = bool(cause)

@@ -57,6 +57,9 @@ class ChatHarmonyCitationSentenceTest {
                 ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, question, released + " 세 번째 문장입니다."));
         assertEquals(released, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "설명해 줘", released));
         meta.put("finalAnswer.releaseReason", "evidence_unverified_release");
+        String current = com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO + "\n\n" + body;
+        assertEquals("[일반 지식 · 외부 근거 미확인 · 정보가 틀릴 수 있음] 교내 규정집에서 신청 기한을 찾습니다.",
+                ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "한 문장으로 답해 주세요.", current));
         assertEquals("[일반 지식 · 외부 근거 미확인] 교내 규정집에서 신청 기한을 찾습니다.",
                 ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "한 문장으로 답해 주세요.", released));
         meta.put("finalAnswer.releaseAllowed", false);

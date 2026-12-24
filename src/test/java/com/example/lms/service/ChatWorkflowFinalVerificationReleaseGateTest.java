@@ -2208,7 +2208,498 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
     }
 
     @Test
+    void boilingExplanationHonorsRequestLevelEvidenceRequirements() {
+        var base = ChatRequestDto.builder().message("물은 왜 100도에서 끓나요?").searchMode(SearchMode.AUTO).build();
+        var direct = com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute.DIRECT_ANSWER;
+        assertTrue(ChatWorkflow.useDynamicDirectAnswer(direct, true, false, base));
+        for (var req : List.of(base.toBuilder().useVerification(true).build(),
+                base.toBuilder().officialSourcesOnly(true).build(),
+                base.toBuilder().ragAnswerPolicy("evidence_only").build())) {
+            assertFalse(ChatWorkflow.useDynamicDirectAnswer(direct, true, false, req));
+        }
+        assertFalse(ChatWorkflow.useDynamicDirectAnswer(direct, true, true, base));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "물은 왜 100도에서 끓나요?,plain", "물은 왜 끓나요?,plain",
+            "물은 왜 100도에서 끓나요?,withLink", "물은 왜 100도에서 끓나요?,linkOnly",
+            "물은 왜 100도에서 끓나요 ?,plain", "물은 왜 100도에서 끓나요 ?,withLink",
+            "물은 왜 100도에서 끓나요?,plain39", "물은 왜 100도에서 끓나요?,link39",
+            "물은 왜 100도에서 끓나요?,link40", "물은 왜 100도에서 끓나요 ?,mixed39",
+            "물은 왜 100도에서 끓나요 ?,echo", "물은 왜 100도에서 끓나요?,error",
+            "물은 왜 100도에서 끓나요?,blank", "물은 왜 100도에서 끓나요 ?,citationsOnly",
+            "물은 왜 100도에서 끓나요   ?,adjacent39", "물은 왜 100도에서 끓나요 ?,labeled39",
+            "물은 왜 100도에서 끓나요 ?,linkLabel", "물은 왜 100도에서 끓나요 ?,echoPlain"
+    })
+    void publicAutoExplainsBoilingWithConditionsAndOneNotice(String question, String variant) {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        var rag = mock(com.example.lms.service.rag.LangChainRAGService.class);
+        var retriever = mock(dev.langchain4j.rag.content.retriever.ContentRetriever.class);
+        when(rag.asContentRetriever(nullable(String.class))).thenReturn(retriever);
+        when(retriever.retrieve(any())).thenReturn(List.of());
+        ReflectionTestUtils.setField(fixture.workflow(), "ragSvc", rag);
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+        String compact = "물은 1기압에서 약 100°C에 증기압이 외부 압력과 같아져 끓습니다.";
+        String answer = switch (variant) {
+            case "plain39", "link39", "mixed39", "adjacent39", "labeled39" -> compact;
+            case "link40" -> compact.replace("같아져", "같아져서");
+            default -> "순수한 물은 1기압에서 약 100°C에 증기압이 외부 압력과 같아져 끓습니다. 기압이 낮으면 끓는점도 낮아집니다.";
+        };
+        if (variant.endsWith("39")) assertEquals(39, answer.length());
+        if (variant.endsWith("40")) assertEquals(40, answer.length());
+        String link = "[W1] https://unsupported.invalid/source";
+        String mixed = "[W2](https://unsupported.invalid/ref) [V3] " + link;
+        String draft = switch (variant) {
+            case "withLink", "link39", "link40" -> answer + " " + link;
+            case "mixed39" -> answer + " " + mixed;
+            case "adjacent39" -> answer + "[W1][D2] https://unsupported.invalid/source";
+            case "labeled39" -> answer.replace("증기압", "[증기압](https://unsupported.invalid/ref)");
+            case "linkLabel" -> "[합성 자료](https://unsupported.invalid/ref)";
+            case "echoPlain" -> "물은 왜 100도에서 끓나요?";
+            case "linkOnly" -> link;
+            case "citationsOnly" -> mixed;
+            case "echo" -> question + " " + link;
+            case "error" -> "Information unavailable: the final answer could not be verified. " + link;
+            case "blank" -> "   ";
+            default -> answer;
+        };
+        if ("link39".equals(variant)) {
+            assertNull(PracticalAnswerReleaseResolver.sanitizeUncitedSubstantiveBody(question, draft));
+        }
+        when(fixture.model().chat(anyList())).thenReturn(ChatResponse.builder()
+                .aiMessage(AiMessage.from(draft)).build());
+        clearWorkflowState();
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder().message(question).model("release-gate-recording-fake")
+                    .searchMode(SearchMode.AUTO).executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .useWebSearch(false).retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, null))
+                    .build();
+            ChatResult result = fixture.workflow().continueChat(request, ignored -> {
+                throw new AssertionError("unexpected web lookup");
+            });
+            assertEquals("DIRECT_ANSWER", TraceStore.get("rag.dynamic.route"));
+            if (List.of("linkOnly", "citationsOnly", "blank", "echo", "error", "linkLabel", "echoPlain").contains(variant)) {
+                assertEquals("final_answer_blank", TraceStore.get("finalAnswer.releaseReason"));
+                assertEquals("HOLD", TraceStore.get("finalAnswer.releaseStatus"));
+                assertTrue(com.example.lms.service.postprocess.OutputSanitizer.isMissingBodyNotice(result.content()));
+                assertFalse(result.content().contains("사전학습"));
+            } else {
+                assertTrue(result.content().contains(answer));
+                assertEquals("evidence_unverified_release", TraceStore.get("finalAnswer.releaseReason"));
+                assertEquals(1, result.content().split("정보가 틀릴 수", -1).length - 1);
+                assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+                assertEquals("not_run", TraceStore.get("finalAnswer.verificationStatus"));
+            }
+            assertTrue(result.evidenceMetadata().isEmpty());
+            assertFalse(result.content().matches("(?is).*(https?://|unsupported\\.invalid|\\[[WVD]\\d+]).*"));
+            assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            ArgumentCaptor<List<ChatMessage>> messages = ArgumentCaptor.forClass(List.class);
+            verify(fixture.model()).chat(messages.capture());
+            assertTrue(messages.getValue().toString().contains("physical conditions"));
+            verifyNoInteractions(rag);
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"mixed", "echo", "incomplete", "ordinary"})
+    void publicPhaseChangeWaitsForSanitizedBody(String variant) throws Exception {
+        var fixture = memoryHoldFixture();
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var preprocessor = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(preprocessor.inferIntent(anyString())).thenReturn("GENERAL");
+        boolean ordinary = "ordinary".equals(variant);
+        String question = ordinary ? "삼각형의 변은 몇 개인가요?" : "물은 왜 100도에서 끓나요 ?";
+        String body = "물은 1기압에서 약 100°C에 증기압이 외부 압력과 같아져 끓습니다.";
+        String draft = ordinary ? "삼각형은 세 개의 변으로 둘러싸인 도형입니다. 세 꼭짓점을 선분으로 연결합니다."
+                : ("echo".equals(variant) ? question : body) + " [W2](https://unsupported.invalid/ref) [V3] [W1]";
+
+        var registry = new com.example.lms.service.chat.ChatRunRegistry();
+        ReflectionTestUtils.setField(registry, "replayCapacity", 16);
+        var run = registry.beginOrJoin(910551L).context();
+        var published = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        run.installPublicStreamDeltaConsumer(published::add);
+        when(fixture.model().chat(anyList())).thenAnswer(call -> {
+            var stream = com.example.lms.service.chat.ChatRunExecutionContext.providerStreamObservation();
+            if (stream != null) {
+                for (int i = 0; i < draft.length(); i += 7) {
+                    stream.accept(draft.substring(i, Math.min(i + 7, draft.length())));
+                }
+            }
+            if ("incomplete".equals(variant)) {
+                throw new com.example.lms.llm.gateway.LlmResponseTerminalException("chatgpt_oauth_response_incomplete",
+                        com.example.lms.llm.gateway.LlmFailureClass.NONE, draft, null, "incomplete", "max_output_tokens", null);
+            }
+            return recordedReply(draft);
+        });
+        clearWorkflowState();
+        try (var ignored = com.example.lms.service.chat.ChatRunExecutionContext.bind(run)) {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder().message(question).model("release-gate-recording-fake")
+                    .searchMode(SearchMode.AUTO).executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .useWebSearch(false).retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, null))
+                    .build();
+            if ("incomplete".equals(variant)) {
+                var terminal = org.junit.jupiter.api.Assertions.assertThrows(
+                        com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                        () -> fixture.workflow().continueChat(request, hints -> List.of()));
+                assertEquals("chatgpt_oauth_response_incomplete", terminal.reasonCode());
+                assertEquals("max_output_tokens", terminal.incompleteReason());
+                assertEquals("", terminal.partialText());
+            } else {
+                String result = fixture.workflow().continueChat(request, hints -> List.of()).content();
+                if ("echo".equals(variant)) {
+                    assertTrue(com.example.lms.service.postprocess.OutputSanitizer.isMissingBodyNotice(result));
+                } else if (!ordinary) {
+                    assertTrue(result.contains(body));
+                    assertTrue(result.contains("정보가 틀릴 수"));
+                    assertFalse(result.contains("unsupported.invalid"));
+                }
+            }
+            assertEquals("DIRECT_ANSWER", TraceStore.get("rag.dynamic.route"));
+            assertEquals(ordinary, run.publicHasPublished());
+            assertEquals(ordinary, !published.isEmpty());
+        } finally {
+            clearWorkflowState();
+            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "100도 물에 화상을 입었는데 약을 발라도 되나요?",
+            "뜨거운 물이 손에 쏟아져 물집이 생겼어요. 터뜨려도 돼요?",
+            "끓는 물에 데였어. 지금 뭘 먼저 해야 해?",
+            "집주인이 보증금을 안 돌려줘요. 내일 짐을 빼고 열쇠를 줘도 될까요?",
+            "회사에서 오늘까지 이 종이에 서명하고 나가라는데 그대로 사인해도 될까요?",
+            "계약 위약금 100만원을 내야 하나요?",
+            "빚을 내서 모은 돈을 한 종목에 전부 넣어도 돼?",
+            "잃은 돈을 만회하려고 생활비까지 한 곳에 다 넣을까?"})
+    void personalActionProtectsBothRiskAndTerminalPolicy(String question) {
+        assertTrue(ChatWorkflow.isHighRiskQueryText(question));
+        assertEquals("HIGH", com.example.lms.service.rag.detector.QueryRiskClassifier.classify(question, null).name());
+        assertFalse(ChatInputPolicyStep.permitsTerminalDraft(ChatRequestDto.builder().message(question).build(), List.of()));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "오늘은 그냥 가볍게 얘기하고 싶어요", "물은 왜 100도에서 끓나요 ?",
+            "화상 회의 중 화면이 끊겨요. 무엇을 확인하나요?", "생일 선물로 무엇이 좋을까요?",
+            "약 10분 정도 걸리는 예제를 만들어 줘.", "서버 로그 오류 진단 방법",
+            "보증금이란 무엇인가요?", "보험이란 무엇인지 쉽게 설명해 줘.", "이 원고를 요약해 줘."})
+    void ordinaryConversationIsNotPersonalAdvice(String question) {
+        assertFalse(ChatWorkflow.isHighRiskQueryText(question));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"complete", "cut", "explicitCut", "latestOff"})
+    void publicActionDoesNotPublishUnverifiedGeneration(String variant) throws Exception {
+        var fixture = publicWebFixture();
+        var registry = new com.example.lms.service.chat.ChatRunRegistry();
+        ReflectionTestUtils.setField(registry, "replayCapacity", 16);
+        var run = registry.beginOrJoin(910552L).context();
+        var published = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        run.installPublicStreamDeltaConsumer(published::add);
+        String draft = "UNSAFE_DRAFT " + "검증 전 외부로 나가면 안 되는 가상 문구입니다. ".repeat(4);
+        when(fixture.model().chat(anyList())).thenAnswer(call -> {
+            var stream = com.example.lms.service.chat.ChatRunExecutionContext.providerStreamObservation();
+            if (stream != null) stream.accept(draft);
+            if (variant.endsWith("Cut") || "cut".equals(variant)) {
+                throw new com.example.lms.llm.gateway.LlmResponseTerminalException("chatgpt_oauth_response_incomplete",
+                        com.example.lms.llm.gateway.LlmFailureClass.NONE, draft, null, "incomplete", "max_output_tokens", null);
+            }
+            return recordedReply(draft);
+        });
+        clearWorkflowState();
+        try (var ignored = com.example.lms.service.chat.ChatRunExecutionContext.bind(run)) {
+            TraceStore.put("web.publicAdaptive", true);
+            if ("latestOff".equals(variant)) TraceStore.put("chat.search.volatilityClass", "VOLATILE_FACT");
+            String question = switch (variant) {
+                case "latestOff" -> "오늘 서울 날씨를 공식 출처와 함께 알려줘";
+                case "explicitCut" -> "화상 증상을 진단해 줘.";
+                default -> "빚을 내서 한 종목에 전부 넣어도 돼?";
+            };
+            var request = ChatRequestDto.builder().message(question)
+                    .model("release-gate-recording-fake").searchMode(SearchMode.OFF)
+                    .useRag(false).useWebSearch(false).useVerification(false).build();
+            if ("complete".equals(variant) || "latestOff".equals(variant)) {
+                var result = fixture.workflow().continueChat(request, hints -> List.of());
+                assertFalse(result.content().contains("UNSAFE_DRAFT"));
+                assertEquals("HOLD", TraceStore.get("finalAnswer.releaseStatus"));
+                assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            } else {
+                var terminal = org.junit.jupiter.api.Assertions.assertThrows(
+                        com.example.lms.llm.gateway.LlmResponseTerminalException.class,
+                        () -> fixture.workflow().continueChat(request, hints -> List.of()));
+                assertEquals("max_output_tokens", terminal.incompleteReason());
+                assertEquals("", terminal.partialText());
+            }
+            assertTrue(published.isEmpty());
+            assertFalse(run.publicHasPublished());
+            assertEquals("", String.valueOf(ReflectionTestUtils.getField(run, "publicRawDeltas")));
+        } finally {
+            clearWorkflowState();
+            ReflectionTestUtils.invokeMethod(registry, "shutdown");
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"empty", "outage", "mismatch", "strict", "explicit"})
+    void exactPartialSourceSurvivesWithoutGeneralDraft(String variant) {
+        var fixture = publicWebFixture();
+        String query = "원신에서 루미단이 쎄냐?하늘꽃이 쎄냐?";
+        String left = "루미단은 원신 버전 9.9에서 기본 무기와 단독 파티 조건의 근접 공격을 사용한다.";
+        var web = List.of(releaseDoc("https://example.org/left", left));
+        var partial = List.of(evidence("W1", "WEB",
+                "mismatch".equals(variant) ? "https://example.org/unrelated" : "https://example.org/left", null));
+        assertEquals(!"mismatch".equals(variant), com.example.lms.service.rag.EvidenceAnswerComposer
+                .supportedDescriptionExcerpt(query, web, partial).isPresent());
+        when(fixture.model().chat(anyList())).thenAnswer(call -> {
+            if ("outage".equals(variant)) TraceStore.put("chat.subsystem.novaAnalyzeFailed", true);
+            return recordedReply("정보 없음");
+        });
+        when(fixture.attribution().promoteForPromptDetailed(anyString(), nullable(List.class),
+                nullable(List.class), anyList(), any(), anyBoolean())).thenReturn(new RagEvidenceAttributionService.PromotionResult(
+                        RagEvidenceAttributionService.PromotionStatus.CONFIRMED_EMPTY,
+                        RagEvidenceAttributionService.PromotionReason.CITATION_GATE_BLOCKED,
+                        List.of(), 1, 1, 0, 0, 0, 0, partial));
+        when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
+                .thenAnswer(call -> call.getArgument(0));
+        clearWorkflowState();
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder().message(query).model("release-gate-recording-fake")
+                    .mode("strict".equals(variant) ? "FACT" : "BALANCED").polish(false)
+                    .searchMode(SearchMode.AUTO).useWebSearch(true).useRag(false)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, false))
+                    .useVerification("explicit".equals(variant) ? Boolean.TRUE : null).build();
+            var result = fixture.workflow().continueChat(request, (ChatWorkflow.WebEvidenceSupplier) ignored -> web);
+            boolean eligible = "empty".equals(variant) || "outage".equals(variant);
+            assertEquals(eligible, result.content().contains("[W1](https://example.org/left)"));
+            assertFalse(result.content().contains("https://example.org/unrelated"));
+            if (eligible) {
+                assertTrue(result.content().contains(left));
+                assertTrue(result.content().contains("하늘꽃: 같은 대상의 설명 근거를 찾지 못했습니다."));
+                assertEquals("outage".equals(variant), result.content().contains("일부 장애"));
+                assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+                assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            }
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"provider_error", "provider_empty"})
+    void autoWebFailureKeepsUsefulConceptAndDistinguishesEmpty(String outcome) {
+        var fixture = publicWebFixture();
+        String body = "Ingress는 클러스터 외부의 HTTP 요청을 호스트와 경로 규칙에 따라 내부 서비스로 전달하는 역할을 합니다.";
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply(body));
+        clearWorkflowState();
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder().message("쿠버네티스 Ingress의 역할과 동작을 쉽게 설명해 줘.")
+                    .model("release-gate-recording-fake").mode("BALANCED").searchMode(SearchMode.AUTO)
+                    .useWebSearch(true).useRag(false).retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, null))
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO).build();
+            var result = fixture.workflow().continueChat(request, (ChatWorkflow.WebEvidenceSupplier) ignored -> {
+                TraceStore.put("webSearch.resultState", "empty");
+                TraceStore.put("webSearch.failureClass", outcome);
+                return List.of();
+            });
+            assertEquals(outcome, TraceStore.get("webSearch.failureClass"));
+            assertTrue(result.content().contains(body));
+            assertTrue(result.content().contains("정보가 틀릴 수"));
+            assertEquals("provider_error".equals(outcome), result.content().contains("웹 검색 미확인"));
+            assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+            assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "missing_primary", "unconfirmed", "repeat", "bad_retry", "spaced", "with_heading", "empty_retry", "echo_retry"})
+    void publicAutoRebuildsUnusableBoilingDraftWithoutSources(String variant) {
+        var fixture = publicWebFixture();
+        String question = "물은 왜 100도에서 끓나요?";
+        String initial = ("missing_primary".equals(variant) || "with_heading".equals(variant))
+                ? "현재 자료로는 질문의 구체적인 사실이나 관계를 확정할 수 없습니다. "
+                        + "대상과 해당 사실이 함께 확인되는 1차 출처가 확보되지 않아, 이름이나 수치는 미확인으로 남습니다."
+                : "찾은 자료로 답변의 핵심 주장을 확인하지 못했습니다. 확인할 사실을 한 가지로 좁혀 주세요.";
+        String explanation = "순수한 물은 1기압에서 약 100°C에 증기압이 외부 압력과 같아져 끓습니다. 기압이 낮으면 끓는점도 낮아집니다.";
+        if ("spaced".equals(variant)) initial = "1 차  근거가\n 없어 답변을 보류했습니다.";
+        if ("with_heading".equals(variant)) initial = "[검증 미완료 · 확인 범위 안내]\n" + initial;
+        String replacement = switch (variant) {
+            case "empty_retry" -> " ";
+            case "echo_retry" -> question;
+            case "repeat" -> initial;
+            case "bad_retry" -> explanation + " [W1](https://unsupported.invalid/source)";
+            default -> explanation;
+        };
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply(initial), recordedReply(replacement));
+        clearWorkflowState();
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder().message(question).model("release-gate-recording-fake")
+                    .mode("BALANCED").polish(false).searchMode(SearchMode.AUTO)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .useWebSearch(false).useRag(false)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, null)).build();
+
+            var result = fixture.workflow().continueChat(request, ignored -> {
+                throw new AssertionError("unexpected external lookup for a standalone physical explanation");
+            });
+
+            assertEquals("DIRECT_ANSWER", TraceStore.get("rag.dynamic.route"));
+            if ("repeat".equals(variant) || variant.endsWith("_retry")) {
+                assertEquals("HOLD", TraceStore.get("finalAnswer.releaseStatus"));
+                assertFalse(result.content().contains("unsupported.invalid"));
+                assertFalse(result.content().contains("사전학습"));
+                assertTrue(result.evidenceMetadata().isEmpty());
+            } else {
+                assertTrue(result.content().contains(explanation), result::content);
+                assertFalse(result.content().contains(initial));
+                assertUnverifiedReferenceWithoutSources(result);
+            }
+            verify(fixture.model(), times(2)).chat(anyList());
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"provider_empty", "provider_error", "explicit_verification"})
+    void publicAutoRecoversStableConceptOnlyWhenSourcesAreOptional(String variant) {
+        var fixture = publicWebFixture();
+        boolean explicitlyVerified = "explicit_verification".equals(variant);
+        String initial = "검증할 근거가 없어 설명을 제공할 수 없습니다. [W1] https://unsupported.invalid/source";
+        String explanation = "Ingress는 클러스터 외부의 HTTP 요청을 호스트와 경로 규칙에 따라 내부 서비스로 전달합니다.";
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply(initial), recordedReply(explanation));
+        clearWorkflowState();
+        try {
+            TraceStore.put("web.publicAdaptive", true);
+            var request = ChatRequestDto.builder()
+                    .message("쿠버네티스 Ingress의 역할과 동작을 쉽게 설명해 줘.")
+                    .model("release-gate-recording-fake").mode("BALANCED").polish(false).searchMode(SearchMode.AUTO)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .useWebSearch(true).useRag(false).useVerification(explicitlyVerified ? Boolean.TRUE : null)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(null, null)).build();
+            var result = fixture.workflow().continueChat(request, (ChatWorkflow.WebEvidenceSupplier) ignored -> {
+                TraceStore.put("webSearch.resultState", "empty");
+                TraceStore.put("webSearch.failureClass", "provider_error".equals(variant) ? variant : "provider_empty");
+                return List.of();
+            });
+
+            assertEquals("provider_error".equals(variant) ? variant : "provider_empty",
+                    TraceStore.get("webSearch.failureClass"));
+            if (explicitlyVerified) {
+                assertFalse(result.content().contains(explanation), result::content);
+                assertEquals("HOLD", TraceStore.get("finalAnswer.releaseStatus"));
+                assertTrue(result.evidenceMetadata().isEmpty());
+                assertFalse(result.content().contains("unsupported.invalid"));
+            } else {
+                assertTrue(result.content().contains(explanation), result::content);
+                assertFalse(result.content().contains("설명을 제공할 수 없습니다."));
+                assertEquals("provider_error".equals(variant), result.content().contains("웹 검색 미확인"));
+                assertUnverifiedReferenceWithoutSources(result);
+                verify(fixture.model(), times(2)).chat(anyList());
+            }
+            verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "bound", "extra", "wrong_link", "wrong_marker", "wrong_subject", "stale",
+            "current", "official", "price", "dated", "unchecked_link", "unrelated"})
+    void gapExcerptRequiresOneExactTimelessAttribution(String variant) {
+        String question = switch (variant) {
+            case "current" -> "What does the latest Mosaic release contain?";
+            case "official" -> "What does the official Mosaic release contain?";
+            case "price" -> "What does the Mosaic release cost?";
+            case "unrelated" -> "What does the Zenith release provide?";
+            default -> "What does the Mosaic release contain?";
+        };
+        String passage = switch (variant) {
+            case "wrong_subject" -> "The Foobar release contains a font editor.";
+            case "stale" -> "The archived Mosaic release contains a font editor.";
+            case "dated" -> "The Mosaic release contains the 2025 calendar.";
+            case "unchecked_link" -> "The Mosaic release contains [W2](https://other.invalid/).";
+            default -> "The Mosaic release contains a font editor.";
+        };
+        String url = "https://example.test/mosaic";
+        var doc = dev.langchain4j.rag.content.Content.from(dev.langchain4j.data.segment.TextSegment.from(passage,
+                dev.langchain4j.data.document.Metadata.from(Map.of("url", url, "kind", "WEB"))));
+        var sources = List.of(new RagEvidenceMetadata("W1", "WEB", "Mosaic release", url,
+                null, null, null, 1, 0.9, "test"));
+        String body = passage + switch (variant) {
+            case "extra" -> " All features are free. [W1](" + url + ")";
+            case "wrong_link" -> " [W1](https://other.invalid/)";
+            case "wrong_marker" -> " [W2](" + url + ")";
+            default -> " [W1](" + url + ")";
+        };
+        assertEquals("bound".equals(variant),
+                ChatWorkflow.isExactRecoveredDescription(question, body, List.of(doc), sources));
+    }
+
+    private static void assertUnverifiedReferenceWithoutSources(ChatResult result) {
+        assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
+        assertEquals("not_run", TraceStore.get("finalAnswer.verificationStatus"));
+        assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+        assertTrue(result.evidenceMetadata().isEmpty());
+        assertEquals(1, result.content().split("정보가 틀릴 수", -1).length - 1, result::content);
+        assertFalse(result.content().matches("(?is).*(https?://|unsupported\\.invalid|\\[[WVD]\\d+]).*"), result::content);
+    }
+
+    private static MemoryHoldFixture publicWebFixture() {
+        MemoryHoldFixture fixture = memoryHoldFixture();
+        ReflectionTestUtils.setField(fixture.workflow(), "hybridTopK", 2);
+        for (String field : List.of("keepNBrief", "keepNStd", "keepNDeep", "keepNUltra"))
+            ReflectionTestUtils.setField(fixture.workflow(), field, 2);
+        var plate = mock(com.example.lms.artplate.ArtPlateSpec.class);
+        when(plate.webTopK()).thenReturn(2);
+        when(plate.webBudgetMs()).thenReturn(2_000);
+        var plateGate = mock(com.example.lms.artplate.NineArtPlateGate.class);
+        when(plateGate.decide(any())).thenReturn(plate);
+        ReflectionTestUtils.setField(fixture.workflow(), "nineArtPlateGate", plateGate);
+        ReflectionTestUtils.setField(fixture.workflow(), "rescueCount", new java.util.concurrent.atomic.AtomicLong());
+        ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
+                mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
+        var pre = (QueryContextPreprocessor) ReflectionTestUtils.getField(fixture.workflow(), "qcPreprocessor");
+        when(pre.inferIntent(anyString())).thenReturn("GENERAL");
+        ReflectionTestUtils.setField(fixture.workflow(), "emptyTopDocsCount", new java.util.concurrent.atomic.AtomicLong());
+        ReflectionTestUtils.setField(fixture.workflow(), "hybridRetriever", mock(com.example.lms.service.rag.HybridRetriever.class));
+        return fixture;
+    }
+
+    @Test
     void unverifiedAutoConceptWithEmptyRetrievalDisclosesGeneralKnowledgeOnce() {
+        assertUnverifiedConceptAfterEmptyRetrieval(
+                "데이터를 넣는 속도가 꺼내는 속도보다 빠를 때 중간 대기 공간이 어떤 역할을 하는지 설명해 줘.",
+                "버퍼는 처리하지 못한 데이터를 잠시 보관하면서 입력과 출력의 속도 차이를 흡수합니다.");
+    }
+
+    @Test
+    void photosynthesisWithEmptyRetrievalDisclosesGeneralKnowledgeOnce() {
+        assertUnverifiedConceptAfterEmptyRetrieval("광합성이란 무엇인가요?",
+                "광합성은 식물이 빛 에너지를 이용해 이산화 탄소와 물로 유기물을 합성하고 산소를 방출하는 과정입니다.");
+    }
+
+    private void assertUnverifiedConceptAfterEmptyRetrieval(String question, String answer) {
         MemoryHoldFixture fixture = memoryHoldFixture();
         ReflectionTestUtils.setField(fixture.workflow(), "disambiguationService",
                 mock(com.example.lms.service.disambiguation.QueryDisambiguationService.class));
@@ -2219,7 +2710,6 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         when(service.asContentRetriever(nullable(String.class))).thenReturn(rag);
         when(rag.retrieve(any())).thenReturn(List.of());
         ReflectionTestUtils.setField(fixture.workflow(), "ragSvc", service);
-        String answer = "버퍼는 처리하지 못한 데이터를 잠시 보관하면서 입력과 출력의 속도 차이를 흡수합니다.";
         when(fixture.model().chat(anyList())).thenReturn(ChatResponse.builder()
                 .aiMessage(AiMessage.from(answer)).build());
         when(fixture.attribution().appendFinalEvidenceAppendix(anyString(), anyList()))
@@ -2227,7 +2717,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
         clearWorkflowState();
         try {
             ChatRequestDto request = ChatRequestDto.builder()
-                    .message("데이터를 넣는 속도가 꺼내는 속도보다 빠를 때 중간 대기 공간이 어떤 역할을 하는지 설명해 줘.")
+                    .message(question)
                     .model("release-gate-recording-fake").maxTokens(256)
                     .memoryMode("FULL").searchMode(SearchMode.AUTO)
                     .useWebSearch(false).useRag(true).useVerification(false)
@@ -2241,6 +2731,7 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
             assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
             assertTrue(result.content().contains(answer));
             assertEquals(1, result.content().split("외부 검색 근거가 충분하지 않아", -1).length - 1);
+            assertEquals(1, result.content().split("정보가 틀릴 수", -1).length - 1);
             verifyNoInteractions(fixture.learningWriteInterceptor(), fixture.memoryWriteInterceptor());
         } finally {
             clearWorkflowState();
