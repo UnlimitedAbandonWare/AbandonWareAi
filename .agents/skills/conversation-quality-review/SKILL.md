@@ -19,6 +19,10 @@ Evaluate virtual-user conversation bundles (`scripts/virtual_chat/quality_evalua
 
 ## Grading Policy
 
+Use `awx.virtual-chat-eval.v2` for both arms. Check each requested action against the visible answer. A short acknowledgment can fully answer a greeting. Reject negated results, echoed questions and guidance without the requested substance. Grade justified refusals separately. Verify current-turn binding and observed model.
+
+Count full abstentions over answerable turns and omissions over turns with multiple answerable items. Preserve both release status and reason. Recheck with `python -B scripts/test_virtual_chat_quality_gate.py` after intent, rendering or evidence changes.
+
 - Never require identical wording to a reference model; evaluate meaning, factual accuracy, constraints, and trace grounding.
 - Reference answers can themselves be wrong: `referenceComparison` checks objective required facts independently.
 - Pair this skill with `demo1-test-model-policy` (`check` for `SILENT_FALLBACK` / `LOCAL_BEFORE_CUTOFF`).
