@@ -3620,10 +3620,11 @@ def _uaw_field(root: Path, keys, chosen: Optional[str] = None,
 def _load_positive_stats(root: Path) -> dict:
     """Read cached patternReuse positive stats cleanly without scanning raw traces."""
     try:
-        try:
-            from orch.dyn.adaptive_allocator import load_allocation_strategy
-        except ImportError:
-            from scripts.orch.dyn.adaptive_allocator import load_allocation_strategy  # type: ignore
+        # Direct script execution only adds scripts/ to sys.path. The allocator
+        # package imports scripts.orch before its own path bootstrap runs.
+        if str(DEFAULT_ROOT) not in sys.path:
+            sys.path.insert(0, str(DEFAULT_ROOT))
+        from scripts.orch.dyn.adaptive_allocator import load_allocation_strategy
         strategy = load_allocation_strategy(repo_root=Path(root))
         reuse = strategy.get("patternReuse") if isinstance(strategy, dict) else None
         return reuse if isinstance(reuse, dict) else {}
@@ -3697,7 +3698,8 @@ def _analysis_candidates(root, ask, text, scored):
 def _skydive_pick(root: Path, ask: str) -> Optional[dict]:
     # Drafts and quoted data can mention any static trigger. Never run their body.
     tagged = bool(re.search(r"\[SD[가-힣]+\]", ask))
-    if not tagged and not re.search(r"""[:：]|^\s*[>"'“‘\x60]""", ask):
+    organizing = bool(re.search(r"정리|분류|색인|목록|보관|복원|되돌려|옮겨|\$organize-windows-dev-tools", ask))
+    if not tagged and not organizing and not re.search(r"""[:：]|^\s*[>"'“‘\x60]""", ask):
         return None
     decision = {}
     try:
@@ -3705,10 +3707,16 @@ def _skydive_pick(root: Path, ask: str) -> Optional[dict]:
             import demo1_vibe_skill_router as router
         except ImportError:
             from scripts import demo1_vibe_skill_router as router
-        if not tagged and not router.is_reference_only(ask):
+        if tagged or router.is_reference_only(ask):
+            index = router.load_index(root, router.DEFAULT_INDEX) if tagged else {}
+            decision = router.skydive_recommendation(index, ask, root) or {}
+        elif organizing and (router._TOOLS_TARGET.search(ask) or router._TOOLS_EXPLICIT in ask):
+            index = router.load_index(root, router.DEFAULT_INDEX)
+            decision = router.windows_tools_recommendation(index, ask, root)
+            if decision is None:
+                return None
+        else:
             return None
-        index = router.load_index(root, router.DEFAULT_INDEX) if tagged else {}
-        decision = router.skydive_recommendation(index, ask, root) or {}
     except (ImportError, OSError, ValueError, KeyError, TypeError, RuntimeError):
         decision = {"reason": "skydive-index-unavailable"}
     name = decision.get("primary")
@@ -3721,7 +3729,7 @@ def _skydive_pick(root: Path, ask: str) -> Optional[dict]:
         "readOnly": decision.get("readOnly", True), "executionStatus": "NOT_RUN",
         "preflight": {"status": "no-tool-needed" if ready else "held",
                       "nextCommand": None, "nextAction": "read-skill" if ready else "no-action",
-                      "reason": decision.get("reason") or "skydive-entry"},
+                      "reason": decision.get("reason") or decision.get("via") or "skydive-entry"},
     }
 
 

@@ -582,7 +582,7 @@ _SD_DEVELOP_LIMIT = re.compile(
     re.I,
 )
 _SD_KOREAN_ACTION = re.compile(
-    r"(.+?)\s+(?:(?:개발|수정|변경|구현|개선|확인|검증|조사|점검|테스트|디버깅|리팩터링|분석)\s*해|"
+    r"(.+?)\s+(?:(?:개발|수정|변경|구현|개선|확인|검증|조사|점검|테스트|디버깅|리팩터링|분석|정리)\s*해|"
     r"고쳐|바꿔|살펴봐|추가해|삭제해|이어\s*(?:가|서\s*해))(?:\s*(?:줘|주세요|주십시오))?[.!?]*"
 )
 _SD_ENGLISH_ACTION = re.compile(
@@ -613,6 +613,9 @@ def _skydive_development_request(body):
     request = re.split(r"(?<=[.!?])[^\S\n]+|\n", direct, maxsplit=1)[0].strip()
     action = _SD_KOREAN_ACTION.fullmatch(request) or _SD_ENGLISH_ACTION.fullmatch(request)
     target = action[1].strip() if action else ""
+    if action and re.search(r"정리\s*해", request[action.end(1):]):
+        if not re.search(r"(?:소스|코드|모듈|스크립트|클래스|함수|패키지|\.\w+\b)", target):
+            return False
     return bool(re.search(r"\w", target) and not _SD_VAGUE_TARGET.fullmatch(target))
 
 
@@ -628,6 +631,46 @@ def is_reference_only(user_text):
     if text.startswith(">"):
         return all(line.lstrip().startswith(">") for line in text.splitlines() if line.strip())
     return bool(label and len(text.splitlines()) <= 1)
+
+
+_TOOLS_TARGET = re.compile(
+    r"개발\s*(?:도구|툴)|(?:이|선택한|지정한)\s*폴더(?:의)?\s*도구|mcp\s*서버\s*(?:도구|파일)|"
+    r"(?:powershell|python|파워셸|파워쉘|파이썬|mcp)\s*"
+    r"(?:[·/와과+\s]*(?:powershell|python|파워셸|파워쉘|파이썬))*\s*(?:관련\s*)?"
+    r"(?:스크립트|파일|도구|툴|폴더|scripts?)|\.(?:ps1|psm1|psd1|pyw?)\b", re.I)
+_TOOLS_ACTION = re.compile(r"정리|분류|색인|목록|보관|복원|되돌려|옮겨")
+_TOOLS_EXPLICIT = "$organize-windows-dev-tools"
+
+
+def windows_tools_recommendation(index, user_text, root):
+    """Recommend reading a skill only. No command or file authority here."""
+    raw = user_text.strip()
+    explicit = raw.startswith(_TOOLS_EXPLICIT) or raw.startswith("[" + _TOOLS_EXPLICIT + "](")
+    if not explicit and not (_TOOLS_TARGET.search(raw) and _TOOLS_ACTION.search(raw)):
+        return None
+    if re.search(r"빌드\s*캐시|프로세스\s*(?:종료|정리)|지시서\s*정리", raw):
+        return None
+    result = dict(schemaVersion=SCHEMA, primary=None, optional=None, intent=None,
+                  via="windows-dev-tools", executionStatus="NOT_RUN", score=0,
+                  forbidden_skipped=list(index.get("default_forbid_families") or []),
+                  unlocked_families=[], readOnly=True)
+    direct = _SD_QUOTE.sub(" ", raw)
+    # A preservation constraint can accompany a positive filing request.
+    direct = re.sub(r"(?:삭제|덮어쓰기)\s*(?:없이|금지|하지\s*(?:마세요|마|말고|않고))", " ", direct)
+    if (_SD_STOP.search(direct) or _SD_DEVELOP_LIMIT.search(direct)
+            or re.search(r"문안|초안|지시서|인용|예시|적힌|화면|프롬프트|"
+                         r"(?<!복원 )(?<!되돌리는 )방법|설명해|상태\s*(?:조회|확인)|진행\s*상황|"
+                         r"어디까지|했어|했나요|정리\s*안\s*해|하지\s*않|안\s*(?:정리|옮겨)|"
+                         r"그만|잠깐|멈춰|중단|하지\s*(?:마|말|않)|말아|삭제|지워|"
+                         r"해\s*달라|해\s*줘라|적어\s*줘|작성해", direct)
+            or not _TOOLS_ACTION.search(direct)
+            or not (explicit or _TOOLS_TARGET.search(direct))):
+        return {**result, "reason": "no-direct-organization-request"}
+    for entry in index.get("intents") or []:
+        if isinstance(entry, dict) and entry.get("intent") == "windows-dev-tools":
+            result.update(intent=entry["intent"], primary=entry["primary_skill"], score=1)
+            return _finalize_skill_plan(root, result, index.get("families") or {})
+    return {**result, "reason": "windows-dev-tools-unavailable"}
 
 
 def skydive_recommendation(index, user_text, root):
@@ -966,6 +1009,9 @@ def resolve(index, user_text, root=".", positive_stats=None):
     skydive = skydive_recommendation(index, user_text, root)
     if skydive is not None:
         return skydive
+    tools = windows_tools_recommendation(index, user_text or "", root)
+    if tools is not None:
+        return tools
     text = _norm(_recommendation_text(user_text, index))
     browser_denied = _BROWSER_DENIED.search(user_text or "")
     families = index.get("families") or {}
