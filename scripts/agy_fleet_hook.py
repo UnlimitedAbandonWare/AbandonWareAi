@@ -21,11 +21,11 @@ from agy_native_policy import (  # noqa: E402
     CARBON,
     EXEC_PROFILE_CARBON,
     EXEC_PROFILE_HYDROGEN,
+    EXEC_PROFILE_NEON,
     EXEC_PROFILE_UNIDENTIFIED,
     HYDROGEN,
-    NEON_EXCLUDED_TAG,
+    NEON,
     OBSERVATION_SOURCES,
-    _current_observation,
     capture_current_observation,
     evaluate_native_policy,
     extract_envelope_model_selection,
@@ -70,7 +70,7 @@ SUPPORT_EXCLUSION = re.compile(
     r"database|migrat\w*|(?:product|application)\s+(?:source|code)|repo-wide|cross-service|"
     r"fleet|delegate|dispatch|change\s*challenger)\b|\b(?:rewrite|refactor|rebuild)\b.{0,25}\b(?:all|every|entire|multiple)\b|"
     r"\b(?:main[\\/](?:java|resources)|src[\\/]test[\\/]java)[\\/]|"
-    r"\bSOL\s*6\.[12]\b|(?:Devin|데빈)\s*\d+\s*개?|(?:Carbon|카본)\s*(?:중심|지휘|총괄)|"
+    r"\bSOL\s*6\.[12]\b|(?:Devin|데빈)\s*\d+\s*개?|(?:Neon|네온|Carbon|카본)\s*(?:중심|지휘|총괄)|"
     r"성능\s*증폭|캠페인|오케스트레이터|(?:적재적소에\s*)?배치하고\s*지휘|배정[·,\s]*회수[·,\s]*검증|병렬\s*(?:배치|출격|지휘)|"
     r"운영\s*배포|삭제|비밀|인증|권한\s*확대|(?:제품|애플리케이션)\s*(?:소스|코드)|"
     r"(?:모든|여러).{0,30}(?:재작성|재구현|리팩터링|다시\s*(?:구현|작성))|"
@@ -97,7 +97,7 @@ _RAW_ULTRA_TEXT_HINT = re.compile(
     r"\bAntigravity\b.{0,160}(?:중심.{0,40})?(?:메인\s*(?:오케스트레이터|딜러|엔진)|총괄\s*지휘|연타형\s*메인|"
     r"(?:5\s*개?\s*세션\s*)?(?:병렬|통합)\s*지휘|"
     r"main\s+(?:orchestrator|dealer|engine)|continuous.{0,30}(?:orchestrator|dealer|engine))|"
-    r"\bAntigravity\s+Desktop.{0,180}(?:지휘서|지시서|Carbon\s*(?:지휘|중심)|주력\s*지휘\s*모델|직접\s*(?:연구|설계|적용|검증|지휘))|"
+    r"\bAntigravity\s+Desktop.{0,180}(?:지휘서|지시서|(?:Neon|Carbon)\s*(?:지휘|중심)|주력\s*지휘\s*모델|직접\s*(?:연구|설계|적용|검증|지휘))|"
     r"(?:(?:주력\s*지휘\s*모델\s*)?Carbon\s*(?:중심(?:으로)?\s*|지휘\s*)?.{0,60})?"
     r"\bSOL(?:\b|(?=[-\s]))"
     r"(?:(?:\s*6\.[12])?(?:[-\s]*\d+\s*개?)?(?:\s*[/,+&·]\s*|\s+[^\n.!?]{0,70}?)(?:Devin|데빈)[-\s]*\d+\s*개?(?!\s*(?:계정|토큰|요금|한도))[^\n.!?]{0,40}?(?:출격|배치|배정|지휘|운용)|"
@@ -618,16 +618,14 @@ def _auto_freeze_active_agy_campaigns(
         return []
     now_ts = now or datetime.now(timezone.utc)
     is_one_shot = obs_now
-    if hook_model == NEON_EXCLUDED_TAG:
-        # Keep current hook evidence even when an older usage observation has expired.
-        valid_usage = _current_observation(eval_obs, now_ts, obs_now)
-        eval_obs = {**(valid_usage or {"source": "local-receipt"}), "observedModel": hook_model}
     if isinstance(eval_obs, dict) and eval_obs.get("source") in OBSERVATION_SOURCES:
         obs = dict(eval_obs)
-        if sel_model and "selectedModel" not in obs:
+        if sel_model and not obs.get("selectedModel"):
             obs["selectedModel"] = sel_model
-        if obs_model and "observedModel" not in obs:
+        if obs_model and not obs.get("observedModel"):
             obs["observedModel"] = obs_model
+        if hook_model and not obs.get("selectedModel") and not obs.get("observedModel"):
+            obs["observedModel"] = hook_model
         if "observedAtUtc" not in obs and "validUntilUtc" not in obs:
             obs = capture_current_observation(obs, now=now_ts)
             is_one_shot = True
@@ -637,6 +635,8 @@ def _auto_freeze_active_agy_campaigns(
             picker["selectedModel"] = sel_model
         if obs_model:
             picker["observedModel"] = obs_model
+        elif hook_model:
+            picker["observedModel"] = hook_model
         obs = capture_current_observation(picker, now=now_ts)
         is_one_shot = True
 
@@ -707,12 +707,11 @@ def _auto_freeze_active_agy_campaigns(
 
 
 def _native_policy_hint(policy: dict) -> str:
-    model = {CARBON: "Carbon", HYDROGEN: "Hydrogen"}.get(policy["requestedModel"], "Codex Desktop")
+    model = {NEON: "Neon", CARBON: "Carbon", HYDROGEN: "Hydrogen"}.get(policy["requestedModel"], "Codex Desktop")
     remaining = policy["remainingPct"]
     quota = "unknown" if remaining is None else f"{remaining:g}% observed"
     hydrogen = "" if policy["hydrogenAllowed"] else " Pause new Hydrogen work."
-    neon = " Neon is forbidden across all assignment, fallback and escalation paths." if policy.get("neonExcluded") else ""
-    return f" Native preference: {model} (quota {quota}). Confirm in the official client.{hydrogen}{neon}"
+    return f" Native preference: {model} (quota {quota}). Confirm in the official client.{hydrogen}"
 
 
 def managed_pre(root: Path, event: dict) -> dict:
@@ -784,6 +783,7 @@ def managed_pre(root: Path, event: dict) -> dict:
     )
     exec_profile = str(model_exec.get("executionProfile") or EXEC_PROFILE_UNIDENTIFIED)
     is_hydrogen_orch = exec_profile == EXEC_PROFILE_HYDROGEN
+    is_neon_dev = exec_profile == EXEC_PROFILE_NEON
     is_carbon_dev = exec_profile == EXEC_PROFILE_CARBON
     is_unidentified = exec_profile == EXEC_PROFILE_UNIDENTIFIED
     switched_policy, prev_profile = _track_model_policy_transition(root, event, conv_id, exec_profile)
@@ -885,6 +885,11 @@ def managed_pre(root: Path, event: dict) -> dict:
                     "Minimize Hydrogen direct compute/edits; delegate hard analysis/conflicts to SOL 6.2(<=5), "
                     "impl/test/docs/verify to Devin(<=20), summary packets only."
                 )
+            elif is_neon_dev:
+                note = (
+                    f"[MODEL-POLICY-SWITCH] {prev_profile}->{exec_profile}: supersede prior policy. "
+                    "Use Neon active planning/dev (128KB budget) + parallel SOL 6.2(<=5) & Devin(<=20); avoid redundant calls."
+                )
             elif is_carbon_dev:
                 note = (
                     f"[MODEL-POLICY-SWITCH] {prev_profile}->{exec_profile}: supersede prior Hydrogen policy. "
@@ -940,8 +945,9 @@ def managed_pre(root: Path, event: dict) -> dict:
             or re.search(r"\bsol(?:\s*6\.2)?(?:\s*thinking(?:\s*세션)?)?\s*(?:(?:x|\*)?\s*5\b|5\s*개)|\b5\s*sol\b", user_text or text, re.I)
         )
         sol_alloc = "campaign override: 5 SOL 6.2" if sol_override else "standing default: 2 SOL 6.2 [1 worker + 1 verifier; campaign<=5]"
-        message = (f"Antigravity Main Orchestrator / Carbon Active-Dev ({sol_alloc} + <=20 Devin within 28-unit cap): "
-                   "leverage Carbon deep analysis/design/dev alongside parallel SOL & Devin without artificial truncation; "
+        lead_label = "Neon" if is_neon_dev else "Carbon"
+        message = (f"Antigravity Main Orchestrator / {lead_label} Active-Dev ({sol_alloc} + <=20 Devin within 28-unit cap): "
+                   f"leverage {lead_label} deep analysis/design/dev alongside parallel SOL & Devin without artificial truncation; "
                    "avoid redundant duplicate calls; bind/advance fleets via agy_fleet_launch.")
     elif bounded_work:
         if invocation != 0 or _session_once_reserved(root, event, conv_id, "support-init", prompt_hash):
@@ -955,13 +961,14 @@ def managed_pre(root: Path, event: dict) -> dict:
         hydrogen = ("Use Hydrogen for bounded independent work in the official client when available. "
                     if policy["hydrogenAllowed"] else "")
         unid_note = (
-            " Runtime model unidentified (policy not guessed; set configs/agy-model-policy.json or AWX_AGY_MODEL_POLICY=carbon|hydrogen)."
+            " Runtime model unidentified (policy not guessed; set configs/agy-model-policy.json or AWX_AGY_MODEL_POLICY=neon|carbon|hydrogen)."
             if (is_unidentified and (STRICT_UUID_RE.fullmatch(conv_id) or event.get("strictModelDetection") is True))
             else ""
         )
+        lead_name = "Neon" if (is_neon_dev or policy.get("requestedModel") == NEON) else "Carbon"
         message = (
-            f"Carbon owns new-work coordination. {hydrogen}Before registering work, check campaign:<id> for "
-            "an existing owner or pending handoff. Reuse that wave's manifest. For a new Carbon campaign use "
+            f"{lead_name} owns new-work coordination. {hydrogen}Before registering work, check campaign:<id> for "
+            f"an existing owner or pending handoff. Reuse that wave's manifest. For a new {lead_name} campaign use "
             f"execution_owner=agy, disjoint external assignments and an independent SOL reviewer.{unid_note}"
         )
     elif invocation == yield_invocation:
@@ -1039,12 +1046,15 @@ def build_session_banner(root: Path = ROOT, event: dict | None = None) -> str:
     if prof == EXEC_PROFILE_HYDROGEN:
         header = "[AGY-FLEET] Low-token Hydrogen orchestrator active: use MCP `agy_fleet` + `devin_sub`."
         tail = "Hydrogen policy: delegate hard analysis to SOL 6.2(<=5) & work to Devin(<=20); summary packets only."
+    elif prof == EXEC_PROFILE_NEON:
+        header = "[AGY-FLEET] Neon active-dev orchestrator ready: use MCP `agy_fleet` + `devin_sub`."
+        tail = "Neon policy: active planning/dev + parallel SOL 6.2(<=5) & Devin(<=20); avoid redundant calls."
     elif prof == EXEC_PROFILE_CARBON:
         header = "[AGY-FLEET] Carbon active-dev orchestrator ready: use MCP `agy_fleet` + `devin_sub`."
         tail = "Carbon policy: deep analysis/dev active + parallel SOL 6.2(<=5) & Devin(<=20); avoid redundant calls."
     else:
         header = "[AGY-FLEET] Low-token conductor active: use MCP `agy_fleet` + `devin_sub`."
-        tail = "Model-aware policy (Carbon=active-dev, Hydrogen=orchestrator; set configs/agy-model-policy.json if undetected)."
+        tail = "Model-aware policy (Neon/Carbon=active-dev, Hydrogen=orchestrator; set configs/agy-model-policy.json if undetected)."
 
     parts: list[str] = [header]
     coord_dir = root / "var" / "central-coord"

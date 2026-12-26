@@ -68,8 +68,9 @@ def to_dynamic_rag_row(scenario_id: str, turn_obs: dict[str, Any]) -> dict[str, 
         "facts": facts,
         "metrics": {
             "ttftMs": turn_obs.get("firstTokenMs"),
-            "firstBodyMs": turn_obs.get("firstByteMs"),
+            "firstBodyMs": turn_obs.get("firstBodyMs"),
             "totalLatencyMs": turn_obs.get("totalMs"),
+            "presentationMs": turn_obs.get("presentationMs"),
         },
     }
 

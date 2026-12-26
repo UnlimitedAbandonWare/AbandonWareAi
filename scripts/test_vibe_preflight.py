@@ -178,6 +178,15 @@ class DigestFlagTests(unittest.TestCase):
             self.assertIn("tool-pick    OK   intent=db-check", out2)
             self.assertIn("active-pack  OK   FRESH", out2)
 
+    def test_tool_pick_does_not_recommend_a_rejected_command(self):
+        import dot_tool_pick
+        for command in ("scanner --read", None):
+            doc = {"primaryCommand": "missing-router", "preflight": {"nextCommand": command}}
+            with unittest.mock.patch.object(dot_tool_pick, "pick", return_value=doc):
+                row = vp.check_tool_pick(ROOT, "scan")
+            self.assertEqual(row["primaryCommand"], command or "")
+            self.assertEqual(row["executionStatus"], "NOT_RUN")
+
     def test_tool_pick_router_fallback_surfaces_resolved_primary(self):
         import dot_tool_pick
         doc = {

@@ -76,7 +76,7 @@ def summarize_tool_usage(events):
 
     last, times, latencies, pairs = {}, {}, defaultdict(list), defaultdict(Counter)
     for key in order:
-        identity, request, _, _ = key
+        identity, request, call_id, _ = key
         call = calls[key]
         row = counts[identity]
         row["calls"] += 1
@@ -85,6 +85,8 @@ def summarize_tool_usage(events):
         if len(call["outcomes"]) == 1:
             row["known"] += 1
             row["successes"] += int(True in call["outcomes"])
+            if call["adopted"] and True in call["outcomes"] and all(request) and isinstance(call_id, str):
+                row["adoptedSuccesses"] += 1
         if "latency" in call:
             latencies[identity].append(call["latency"])
         times[identity] = max(times.get(identity, ""), call["time"])
@@ -103,7 +105,8 @@ def _summary(identity, counts, latency, last, pairs):
     return dict(zip(("client", "server", "capability", "id"), identity),
                 calls=counts["calls"], known=known, successes=counts["successes"],
                 successRate=counts["successes"] / known if known else None,
-                adopted=counts["adopted"], retries=counts["retries"], mentions=counts["mention"],
+                adopted=counts["adopted"], adoptedSuccesses=counts["adoptedSuccesses"],
+                retries=counts["retries"], mentions=counts["mention"],
                 recommendations=counts["recommendation"], lastObservedAt=last or None,
                 p50Ms=latency[ceil(len(latency)*.5)-1] if latency else None,
                 p95Ms=latency[ceil(len(latency)*.95)-1] if latency else None, next=dict(pairs))
@@ -134,4 +137,7 @@ def usage_rank(index, candidate, capability, task):
         src = index.get((*key[:3], _label(previous)), {})
         following = src.get("next")
         pair = following.get(key[-1], 0) if isinstance(following, dict) else 0
-    return (wins / known, pair if type(pair) is int and pair >= 0 else 0, known)
+    # Preserve availability, score and established history comparisons first.
+    adopted = row.get("adoptedSuccesses")
+    confirmed = adopted if type(adopted) is int and 0 <= adopted <= wins else 0
+    return (wins / known, pair if type(pair) is int and pair >= 0 else 0, known, confirmed)

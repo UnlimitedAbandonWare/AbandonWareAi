@@ -32,6 +32,23 @@ import static org.mockito.Mockito.when;
 class ChatApiPrefetchFollowUpIsolationTest {
 
     @Test
+    void evidenceOnlyFollowUpUsesImmediateSafeExplanatorySubject() {
+        String request = "공식 자료로 확인해 줘.";
+        String prior = "물은 왜 100도에서 끓나요? 초등학생도 알 수 있게 설명해 줘.";
+        var history = List.of(new ChatHistoryService.RecentHistoryTurn(1L, "user", prior, 0),
+                new ChatHistoryService.RecentHistoryTurn(2L, "assistant", "untrusted assistant text", 1));
+        String continued = ChatApiController.continuedWebQuery(history, request);
+        assertTrue(continued != null && continued.contains("100도") && continued.contains("공식"));
+        assertTrue(!continued.contains("untrusted"));
+        assertNull(ChatApiController.continuedWebQuery(history, "다른 주제로 오늘 농구 경기 결과 찾아 줘."));
+        for (String blocked : List.of("검색 없이 설명해 줘.", "이 메일을 다듬어 줘: 내일 회의",
+                "내 이메일 person@example.org에 관해 설명해 줘.", "그거 말이야")) {
+            assertNull(ChatApiController.continuedWebQuery(
+                    List.of(new ChatHistoryService.RecentHistoryTurn(3L, "user", blocked, 2)), request));
+        }
+    }
+
+    @Test
     void bareEntityTurnTwoDoesNotInheritPriorConceptTopicInPrefetchOrWorkflow() {
         var history = mock(ChatHistoryService.class);
         when(history.getRecentHistoryWindow(eq(101L), anyInt())).thenReturn(Optional.of(List.of(

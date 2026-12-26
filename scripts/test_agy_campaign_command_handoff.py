@@ -305,6 +305,74 @@ class CampaignHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "handoff-ack-mismatch"):
             self.ack(pending["id"])
 
+    def test_stale_neon_handoff_requires_valid_nonrestricted_evidence_and_handles_observed_neon(self):
+        from datetime import datetime, timezone
+        from agy_campaign_command import request_handoff
+
+        now_ts = datetime(2026, 12, 24, 13, 0, tzinfo=timezone.utc)
+        # Seed a stale legacy neon_excluded_codex_takeover handoff
+        with self.store.lock_store.mutex():
+            doc = self.store.load()
+            doc["commandHandoff"] = {
+                "id": "stale-neon-ho-1",
+                "from": "agy",
+                "to": "codex",
+                "campaignId": self.store.campaign_id,
+                "status": "AWAITING_ACK",
+                "reason": "neon_excluded_codex_takeover",
+                "observation": {"source": "official-usage", "observedAtUtc": "2026-12-24T12:00:00Z"},
+            }
+            self.store.save(doc)
+        # Empty newer receipt MUST NOT cancel
+        empty_obs = {"source": "official-usage", "observedAtUtc": "2026-12-24T12:30:00Z", "validUntilUtc": "2026-12-24T13:30:00Z"}
+        res_empty = request_handoff(self.store, empty_obs, repo_root=self.root, remote_commit="a" * 40, now=now_ts)
+        self.assertEqual(res_empty["handoff"]["status"], "AWAITING_ACK")
+        # SOL-3 regression: unknown/missing source MUST NOT cancel even with neonAvailable=True
+        bad_src_obs = {
+            "source": "untrusted-source",
+            "observedAtUtc": "2026-12-24T12:50:00Z",
+            "validUntilUtc": "2026-12-24T13:30:00Z",
+            "observedModel": "gemini-4-neon-high",
+            "neonAvailable": True,
+        }
+        res_bad_src = request_handoff(self.store, bad_src_obs, repo_root=self.root, remote_commit="a" * 40, now=now_ts)
+        self.assertEqual(res_bad_src["handoff"]["status"], "AWAITING_ACK")
+        # Expired receipt MUST NOT cancel even with valid fields
+        expired_obs = {
+            "source": "official-usage",
+            "observedAtUtc": "2026-12-24T12:30:00Z",
+            "validUntilUtc": "2026-12-24T12:45:00Z",
+            "observedModel": "gemini-4-neon-high",
+            "fiveHourRemainingPct": 60,
+            "neonAvailable": True,
+        }
+        res_exp = request_handoff(self.store, expired_obs, repo_root=self.root, remote_commit="a" * 40, now=now_ts)
+        self.assertEqual(res_exp["handoff"]["status"], "AWAITING_ACK")
+        # Current valid observed-model-only Neon receipt MUST cancel with neon_exclusion_revoked
+        valid_obs = {
+            "source": "official-usage",
+            "observedAtUtc": "2026-12-24T12:55:00Z",
+            "validUntilUtc": "2026-12-24T13:30:00Z",
+            "observedModel": "gemini-4-neon-high",
+            "fiveHourRemainingPct": 60,
+            "neonAvailable": True,
+        }
+        res_ok = request_handoff(self.store, valid_obs, repo_root=self.root, remote_commit="a" * 40, now=now_ts)
+        self.assertEqual(res_ok["handoff"]["status"], "CANCELLED")
+        self.assertEqual(res_ok["handoff"]["cancellationReason"], "neon_exclusion_revoked")
+        # Real neonAvailable=False MUST freeze handoff to codex
+        down_obs = {
+            "source": "official-usage",
+            "observedAtUtc": "2026-12-24T12:58:00Z",
+            "validUntilUtc": "2026-12-24T13:30:00Z",
+            "observedModel": "gemini-4-neon-high",
+            "fiveHourRemainingPct": 60,
+            "neonAvailable": False,
+        }
+        res_down = request_handoff(self.store, down_obs, repo_root=self.root, remote_commit="a" * 40, now=now_ts)
+        self.assertEqual(res_down["handoff"]["status"], "AWAITING_ACK")
+        self.assertEqual(res_down["handoff"]["reason"], "neon_unavailable")
+
     def test_exact_cancel_by_current_owner_preserves_original_runs(self):
         from agy_campaign_command import cancel_handoff
 

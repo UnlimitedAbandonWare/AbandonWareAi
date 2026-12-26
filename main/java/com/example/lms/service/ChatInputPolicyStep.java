@@ -46,7 +46,8 @@ public final class ChatInputPolicyStep {
 
     static Result evaluate(ChatRequestDto request) {
         String userQuery = Optional.ofNullable(request.getMessage()).orElse("");
-        boolean explicitNoAdditionalSearch = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(userQuery);
+        boolean explicitNoAdditionalSearch = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(
+                com.example.lms.gptsearch.decision.ConstraintRoutingResolver.routingInstruction(userQuery));
         boolean evidenceReleaseRequired = EvidenceNeededDirectivePolicy.requiresEvidenceNeeded(userQuery);
         String requestedModel = Optional.ofNullable(request.getModel()).orElse("");
         boolean forceLightSearchMode = request.getSearchMode() == SearchMode.FORCE_LIGHT;

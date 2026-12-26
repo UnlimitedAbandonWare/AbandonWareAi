@@ -81,6 +81,126 @@ class RiskTierOracleTests(unittest.TestCase):
         self.assertIsNotNone(conflict)
         self.assertIn("source-target-overlap", conflict)
 
+    def test_own_lease_requires_the_current_generation(self):
+        lease_id = "11" * 16
+        lock_dir = self.root / "__patch_drop__" / "source-edit-locks" / "same.lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "lease.json").write_text(json.dumps({
+            "topic": "same", "leaseId": lease_id, "targetPaths": ["scripts/foo.py"],
+            "expiresAtUtc": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(),
+        }), encoding="utf-8")
+        for topic, identity, allowed in (
+                ("same", lease_id, True), ("", lease_id, True),
+                ("same", "22" * 16, False), ("stale", lease_id, False),
+                ("same", "", False), ("", "", False)):
+            with self.subTest(topic=topic, identity=identity):
+                self.assertEqual(rto.find_foreign_lease_conflict(
+                    self.root, "scripts/foo.py", topic, identity) is None, allowed)
+                self.assertIsNone(rto.find_foreign_lease_conflict(
+                    self.root, "scripts/bar.py", topic, identity))
+
+    def test_desktop_generation_hook_matrix(self):
+        import hashlib
+        import os
+        import subprocess
+        import uuid
+        thread = str(uuid.uuid4())
+        other = str(uuid.uuid4())
+        identity = uuid.uuid4().hex
+        acquisition = uuid.uuid4().hex
+        lock = self.root / "__patch_drop__" / "source-edit-locks" / "lane.lock"
+        lock.mkdir(parents=True)
+        target = "scripts/foo.py"
+        path = self.root / target
+        manifest = self.root / "manifest.json"
+        digest = lambda data: hashlib.sha256(data).hexdigest()
+        manifest.write_text(json.dumps({"targets": [{"path": target, "sha256": digest(path.read_bytes())}]}))
+        doc = {"topic": "lane", "role": "desktop", "mutationAllowed": True, "leaseId": identity,
+               "targetPaths": [target], "targetManifestHash": digest(manifest.read_bytes()),
+               "guardedAcquisitionHash": digest(acquisition.encode()),
+               "expiresAtUtc": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
+        raw = json.dumps(doc).encode()
+        (lock / "lease.json").write_bytes(raw)
+        fingerprint = digest(raw)
+        proof = dpeg._desktop_receipt(thread, fingerprint)
+        self.addCleanup(proof.unlink, missing_ok=True)
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "TEMP", "TMP") if k in os.environ}
+        env.update(DEVIN_PROJECT_DIR=str(self.root), CODEX_THREAD_ID=thread)
+        cmd = [sys.executable, "-B", str(Path(dpeg.__file__))]
+        verify = ["--verified-desktop", "lane", identity, fingerprint, str(manifest)]
+
+        def check(case, rc, stdin, args=(), **extra):
+            result = subprocess.run(cmd + list(args), env={**env, **extra}, input=stdin,
+                                    capture_output=True, text=True, timeout=10)
+            print("guard", case, "expected", rc, "actual", result.returncode, flush=True)
+            self.assertEqual(result.returncode, rc, case)
+            if rc == 2 and not args:
+                self.assertIn("source-target-overlap", result.stderr, case)
+
+        def event(tool="apply_patch", session=thread, name="tool_name", file=target):
+            return json.dumps({name: tool, "session_id": session, "tool_input": {
+                "patch": "*** Begin Patch\n*** Update File: " + file + "\n*** End Patch"}})
+
+        check("acquisition-missing", 2, "", verify)
+        check("acquisition-wrong", 2, uuid.uuid4().hex, verify)
+        self.assertFalse(proof.exists())
+        check("no-receipt", 2, event())
+        check("other-file", 0, event(file="scripts/bar.py"))
+        check("topic-only", 2, event(), AWX_SOURCE_LEASE_TOPIC="lane")
+        check("generation-wrong", 2, event(), AWX_SOURCE_LEASE_TOPIC="lane", AWX_LEASE_ID=uuid.uuid4().hex)
+        check("id-only", 0, event(), AWX_LEASE_ID=identity)
+        check("both", 0, event(), AWX_LEASE_ID=identity, AWX_SOURCE_LEASE_TOPIC="lane")
+        check("verify", 0, acquisition, verify)
+        saved = proof.read_bytes()
+        check("plain", 0, event())
+        check("namespaced", 0, event("functions.apply_patch"))
+        check("camel-case-field", 0, event("functions.apply_patch", name="toolName"))
+        check("lookalike", 2, event("not_apply_patch"))
+        check("other-session", 2, event(session=other))
+        check("other-session-namespace", 2, event("functions.apply_patch", other))
+        check("no-session", 2, event(session=""), CODEX_THREAD_ID="")
+        check("explicit-conflict", 2, event(), AWX_LEASE_ID=uuid.uuid4().hex)
+        second = lock.parent / "foreign.lock"
+        second.mkdir()
+        (second / "lease.json").write_text(json.dumps(dict(doc, leaseId=uuid.uuid4().hex, topic="foreign")))
+        check("second-active-lock", 2, event())
+        (second / "lease.json").unlink()
+        second.rmdir()
+        proof.write_text("{")
+        check("bad-receipt", 2, event())
+        proof.write_text(json.dumps(dict(json.loads(saved), verified=0)))
+        check("stale-receipt", 2, event())
+        proof.write_bytes(saved)
+        before = path.read_bytes()
+        path.write_bytes(before + b"# changed")
+        check("changed-preimage", 2, event())
+        path.write_bytes(before)
+        (lock / "lease.json").write_bytes(raw + b" ")
+        check("changed-fingerprint", 2, event())
+        (lock / "lease.json").write_bytes(raw)
+        check("release", 0, "", ["--release-desktop", fingerprint])
+        self.assertFalse(proof.exists())
+        check("released-receipt", 2, event())
+        if sys.platform == "win32":
+            # A failed native end must revoke local edit authority without removing the lock.
+            check("verify-before-end-failure", 0, acquisition, verify)
+            (self.root / "__patch_drop__" / "source_edit_session.ps1").write_text("exit 3\n")
+            hook = self.root / "scripts" / "devin_pre_edit_guard.py"
+            hook.write_bytes(Path(dpeg.__file__).read_bytes())
+            opt = dict(root=str(self.root), topic="lane", owner="fixture",
+                       manifest=str(manifest), leaseId=identity)
+            js = "const edit=require(process.argv[1]);process.stdout.write(edit.command(" \
+                 "JSON.parse(process.argv[2]),'end',process.argv[3]));"
+            command = subprocess.check_output(["node", "-e", js, str(SCRIPTS / "guarded_source_edit.js"),
+                                               json.dumps(opt), fingerprint], text=True)
+            end = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                 cwd=self.root, capture_output=True, timeout=35,
+                                 env={**env, "PYTHONPATH": str(SCRIPTS)})
+            self.assertEqual(end.returncode, 3)
+            self.assertEqual((lock / "lease.json").read_bytes(), raw)
+            self.assertFalse(proof.exists())
+            check("failed-end-no-authority", 2, event())
+
     def test_disjoint_medium_writers_allow_parallel_coop_verify(self):
         store = self.root / "coop-store"
         cfg = dict(cv.DEFAULTS)
@@ -157,11 +277,13 @@ class RiskTierOracleTests(unittest.TestCase):
 
     def test_classifier_annotates_risk_tier(self):
         low_base = cqc.classify("문서의 라인 번호가 실제 트리와 다른데 어느 쪽을 따를까요?")
-        self.assertEqual(set(low_base.keys()), {"verdict", "rule", "default_answer", "log_line"})
+        self.assertEqual(set(low_base), {"verdict", "rule", "default_answer", "log_line",
+                                         "laneAction", "preAskChecklist"})
         low = cqc.classify_with_risk("문서의 라인 번호가 실제 트리와 다른데 어느 쪽을 따를까요?")
         med = cqc.classify_with_risk("routing.enabled 기본값 true로 바꿀까요?")
         high = cqc.classify_with_risk("git push 할까요?")
         self.assertEqual(low["riskTier"], "LOW")
+        self.assertEqual(low, {**low_base, "riskTier": "LOW"})
         self.assertEqual(med["riskTier"], "MEDIUM")
         self.assertEqual(high["riskTier"], "HIGH")
 

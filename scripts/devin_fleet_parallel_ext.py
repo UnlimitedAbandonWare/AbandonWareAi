@@ -72,7 +72,7 @@ def parallel_claim_edit(norms, store, ttl_sec=3600, dry_run=False,
     return _pool(lambda n: _claim_row(n, store, ttl_sec, dry_run),
                  norms, cap)
 
-def _delegate_row(n, claim, dry_run, force, devin_sub):
+def _delegate_row(n, claim, dry_run, force, devin_sub, on_registration=None):
     """One devin_sub delegate merged into the launch result row."""
     r = {k: n.get(k) for k in ROW_KEYS}
     r.update({"delegated": False, "claimStatus": claim["claimStatus"],
@@ -88,9 +88,9 @@ def _delegate_row(n, claim, dry_run, force, devin_sub):
     except Exception as exc:
         res = {"ok": False,
                "reason": "delegate_exc:%s" % type(exc).__name__}
-    r.update(delegated=bool(res.get("ok")),
-             run_id=res.get("run_id") or res.get("subRunId"),
-             state=res.get("state"), reason=res.get("reason"))
+    r.update(fleet.registration_fields(res))
+    if on_registration:
+        on_registration(r)
     if isinstance(claim.get("claim"), dict) and claim["claim"].get("generation") is not None:
         r["claimGen"] = claim["claim"].get("generation")
     if n["access"] == "edit" and not dry_run and r.get("delegated") and r.get("run_id"):
@@ -99,14 +99,14 @@ def _delegate_row(n, claim, dry_run, force, devin_sub):
     return r
 
 def parallel_delegate(norms, claims=None, dry_run=False, force=False,
-                      devin_sub=None, cap=MAX_PARALLEL):
+                      devin_sub=None, cap=MAX_PARALLEL, *, on_registration=None):
     """Concurrent devin_sub delegate for every worker whose claim row has
     no reason (non-edit, dry-run, or claimed). Result rows in input order,
     same shape as devin_fleet_orchestrate._claim_and_delegate."""
     claims = claims or [{"claimStatus": "n/a", "claim": None,
                          "reason": None} for _ in norms]
     return _pool(lambda nc: _delegate_row(nc[0], nc[1], dry_run, force,
-                                        devin_sub),
+                                        devin_sub, on_registration),
                  zip(norms, claims), cap)
 
 def parallel_claim_and_delegate(norms, args, cap=MAX_PARALLEL):
@@ -117,7 +117,8 @@ def parallel_claim_and_delegate(norms, args, cap=MAX_PARALLEL):
         getattr(args, "ttl_sec", 3600), dry, cap)
     return parallel_delegate(norms, claims, dry,
                              bool(getattr(args, "force", False)),
-                             getattr(args, "devin_sub", None), cap)
+                             getattr(args, "devin_sub", None), cap,
+                             on_registration=getattr(args, "on_legacy_registration", None))
 
 def account_admission_status(bridge_path: Path, checked_at: datetime, models=()) -> dict:
     """Read canonical account/model cooldown plus recovery/ramp without changing admission."""

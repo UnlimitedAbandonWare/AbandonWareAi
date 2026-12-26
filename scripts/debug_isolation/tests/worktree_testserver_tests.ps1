@@ -43,6 +43,41 @@ T 'port 18190 refuse'  (ThrowsMatch { Assert-DbgIsoPortsNotReserved @(18190) } '
 T 'port 18199 refuse'  (ThrowsMatch { Assert-DbgIsoPortsNotReserved @(18199) } 'reserved')
 T 'port 80 refuse'     (Throws { Assert-DbgIsoPortsNotReserved @(80) })
 
+# --- readiness requires an owned listener on each requested port and real health ---
+T 'healthy JSON' (Test-DbgIsoHealthy @{code=200;body='{"status":"UP"}'})
+T '503 cannot be up' (-not (Test-DbgIsoHealthy @{code=503;body='{"status":"UP"}'}))
+T 'DOWN cannot be up' (-not (Test-DbgIsoHealthy @{code=200;body='{"status":"DOWN"}'}))
+T 'invalid JSON cannot be up' (-not (Test-DbgIsoHealthy @{code=200;body='{'}))
+T 'all three owned' (Test-DbgIsoOwners @(81,81,81) @(81,82))
+T 'missing port refused' (-not (Test-DbgIsoOwners @(81,81) @(81,82)))
+T 'foreign port refused' (-not (Test-DbgIsoOwners @(81,81,99) @(81,82)))
+T 'mixed JVM refused' (-not (Test-DbgIsoOwners @(81,81,82) @(81,82)))
+T 'actuator bytes' (Test-DbgIsoHealthy @{code=200;body=[Text.Encoding]::UTF8.GetBytes('{"status":"UP"}')})
+T 'unknown status refused' (-not (Test-DbgIsoHealthy @{code=200;body='{}'}))
+$run = 'dbgiso-a-b-' + ('a' * 32)
+$receipt = @{ worktree = 'C:\AbandonWare\worktrees\wt-a-b'; mode = 'bootRun'; runId = $run
+    startedUtc = '2026-01-01T01:00:00.0000000Z'; ports = @{server=19100;management=19101;netty=19102} }
+$jvm = @{ Name = 'java.exe'; CreationDate = [datetime]::Parse('2026-01-01T01:00:10Z'); ProcessId = 81
+    CommandLine = "java com.example.lms.LmsApplication --awx.runtime.run-id=$run --server.port=19100" }
+T 'bootRun exact launch' (Test-DbgIsoServerJvm $jvm $receipt)
+$other = $jvm.Clone()
+$other.CommandLine = $jvm.CommandLine.Replace($run, "$run-other")
+T 'run id prefix refused' (-not (Test-DbgIsoServerJvm $other $receipt))
+$other.CommandLine = "java -cp $($receipt.worktree)\build com.example.Other"
+T 'unrelated gradle on same path refused' (-not (Test-DbgIsoServerJvm $other $receipt))
+$other = $jvm.Clone()
+$other.CreationDate = $jvm.CreationDate.AddMinutes(-1)
+T 'earlier creation refused' (-not (Test-DbgIsoServerJvm $other $receipt))
+$receipt.mode = 'classes'
+$jvm.CommandLine = 'java @"' + $receipt.worktree + '\var\test-server\' + $run + '.args"'
+T 'classes exact argfile' (Test-DbgIsoServerJvm $jvm $receipt)
+$jvm.CommandLine += ' extra'
+T 'classes extra args refused' (-not (Test-DbgIsoServerJvm $jvm $receipt))
+T 'java argfile preserves Windows paths' ((ConvertTo-DbgIsoClasspathArg 'C:\test one\build;D:\work\res') -ceq '"C:/test one/build;D:/work/res"')
+T 'empty classpath refused' (Throws { ConvertTo-DbgIsoClasspathArg '  ' })
+T 'multiline classpath refused' (Throws { ConvertTo-DbgIsoClasspathArg "a`nb" })
+T 'embedded quote refused' (Throws { ConvertTo-DbgIsoClasspathArg 'a"b' })
+
 # --- worktree path guard ---
 T 'wt path ok'         ((Assert-DbgIsoWorktreePath 'C:\AbandonWare\worktrees\wt-devin-t1') -eq 'C:\AbandonWare\worktrees\wt-devin-t1')
 T 'wt non-wt refuse'   (ThrowsMatch { Assert-DbgIsoWorktreePath 'C:\AbandonWare\worktrees\evil' } 'name-refused')
@@ -59,6 +94,17 @@ T 'lease serverPort'   ($json.serverPort -eq 19130)
 T 'lease mgmtPort'     ($json.managementPort -eq 19131)
 T 'lease nettyPort'    ($json.nettyPort -eq 19132)
 T 'lease agent'        ($json.agent -eq 'devin')
+$meta = @{ agent='devin'; task='t1'; portSlot=3; path=$json.worktree }
+$otherLease = New-DbgIsoLeaseEntry 4 'other' 't1' 'C:\AbandonWare\worktrees\wt-other-t1'
+T 'matching lease with disjoint worktree' ((Get-DbgIsoOwnedPorts $meta @($json,$otherLease) 'devin' 't1' $meta.path).server -eq 19130)
+T 'metadata alone is insufficient' (Throws { Get-DbgIsoOwnedPorts $meta @() 'devin' 't1' $meta.path })
+T 'wrong task refused' (Throws { Get-DbgIsoOwnedPorts $meta @($json) 'devin' 't2' $meta.path })
+T 'duplicate slot refused' (Throws { Get-DbgIsoOwnedPorts $meta @($json,$json) 'devin' 't1' $meta.path })
+$foreign = New-DbgIsoLeaseEntry 3 'other' 't1' $otherLease.worktree
+T 'reallocated slot refused' (Throws { Get-DbgIsoOwnedPorts $meta @($foreign) 'devin' 't1' $meta.path })
+$foreign = New-DbgIsoLeaseEntry 3 'devin' 't1' $meta.path
+$foreign.nettyPort = 19142
+T 'altered port refused' (Throws { Get-DbgIsoOwnedPorts $meta @($foreign) 'devin' 't1' $meta.path })
 T 'lease leasedAt'     (-not [string]::IsNullOrWhiteSpace($json.leasedAt))
 
 # --- free-slot picking (pure; SkipPortCheck keeps it network-free) ---

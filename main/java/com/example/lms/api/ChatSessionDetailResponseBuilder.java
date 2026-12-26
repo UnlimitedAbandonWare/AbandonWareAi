@@ -171,6 +171,7 @@ final class ChatSessionDetailResponseBuilder {
 
         legacyTraceOwners.removeAll(repeatedLegacyOwners);
         legacyTraceOwners.removeAll(snapshotIdsByAssistant.keySet());
+        var traceTurnIds = exposeOwnerTrace ? ownerTraceTurnIds(session, raw, pointers) : Map.<Long, Long>of();
         messages.replaceAll(message -> {
             if (!"assistant".equals(message.role()) || message.turnId() == null) return message;
             Long id = message.turnId();
@@ -179,7 +180,8 @@ final class ChatSessionDetailResponseBuilder {
             return new ChatApiController.MessageDto(id, message.role(), message.content(), message.timestamp(),
                     executionModesByAssistant.get(id), evidenceByAssistant.get(id), planStagesByAssistant.get(id),
                     legacyTraceOwners.contains(id) ? true : null,
-                    exposeOwnerTrace ? executionTraces.get(id) : null);
+                    exposeOwnerTrace ? executionTraces.get(id) : null,
+                    ambiguousTraceOwners.contains(id) ? null : traceTurnIds.get(id));
         });
 
         Map<String, Object> savedSettings = Collections.emptyMap();
@@ -233,6 +235,38 @@ final class ChatSessionDetailResponseBuilder {
         ok.header("X-User", owner);
         ok.header("Access-Control-Expose-Headers", EXPOSE_HEADERS);
         return ok.body(detail);
+    }
+
+    // The final stream identifies the persisted system row. Bind it to an assistant only
+    // through a unique explicit pointer in this owner's session, never by text or order.
+    private static Map<Long, Long> ownerTraceTurnIds(ChatSession session, List<ChatMessage> rows,
+            Map<ChatMessage, ChatTraceMetaMessageRestorer.SnapshotPointer> pointers) {
+        if (session.getId() == null || pointers.isEmpty()) return Map.of();
+        Map<Long, Integer> rowCounts = new LinkedHashMap<>();
+        Map<Long, Integer> targetCounts = new LinkedHashMap<>();
+        Map<String, Integer> snapshotCounts = new LinkedHashMap<>();
+        Set<Long> localAssistants = new HashSet<>();
+        for (ChatMessage row : rows) {
+            if (row.getId() != null) rowCounts.merge(row.getId(), 1, Integer::sum);
+            if ("assistant".equals(row.getRole()) && row.getSession() != null
+                    && session.getId().equals(row.getSession().getId())) localAssistants.add(row.getId());
+            var pointer = pointers.get(row);
+            if (pointer == null) continue;
+            snapshotCounts.merge(pointer.snapshotId(), 1, Integer::sum);
+            if (pointer.assistantMessageId() != null) targetCounts.merge(pointer.assistantMessageId(), 1, Integer::sum);
+        }
+        Map<Long, Long> links = new LinkedHashMap<>();
+        pointers.forEach((row, pointer) -> {
+            Long trace = row.getId();
+            Long target = pointer.assistantMessageId();
+            if (trace == null || trace <= 0 || target == null || target <= 0 || trace.equals(target)
+                    || row.getSession() == null || !session.getId().equals(row.getSession().getId())
+                    || !localAssistants.contains(target) || rowCounts.getOrDefault(target, 0) != 1
+                    || rowCounts.get(trace) != 1 || targetCounts.get(target) != 1
+                    || pointer.snapshotId() == null || snapshotCounts.get(pointer.snapshotId()) != 1) return;
+            links.put(target, trace);
+        });
+        return links;
     }
 
     private static Set<Long> uniqueLegacyCandidates(List<ChatMessage> messages) {

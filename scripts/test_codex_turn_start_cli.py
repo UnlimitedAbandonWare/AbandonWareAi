@@ -28,6 +28,17 @@ def _run_main(argv):
     return rc, buf.getvalue()
 
 
+class EmbeddedPreflightTest(unittest.TestCase):
+    def test_scoped_recall_has_one_owner(self):
+        with patch.object(cli, "_mod") as load:
+            collect = load.return_value.collect
+            collect.return_value = {"checks": {}}
+            cli.check_preflight(ROOT, ROOT, "prior fix", "codex", False, 1)
+        self.assertEqual(collect.call_count, 1)
+        self.assertEqual(collect.call_args.kwargs["tool_pick"], "prior fix")
+        self.assertEqual(collect.call_args.kwargs.get("historical_knowledge"), "")
+
+
 class TurnStartReportTest(unittest.TestCase):
     """One shared live collect keeps the suite fast; checks are fail-soft."""
 

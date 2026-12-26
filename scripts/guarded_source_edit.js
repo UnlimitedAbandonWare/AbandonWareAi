@@ -69,6 +69,17 @@ $p.StartInfo.RedirectStandardOutput=$true
 $p.StartInfo.RedirectStandardError=$true
 $p.StartInfo.EnvironmentVariables.Remove('PSModulePath')
 try {
+  ${action === 'end' && options.leaseId && fingerprint ? `# Revoke this thread's proof even when the native release refuses or times out.
+  $revokeFailed = $false
+  if ($env:CODEX_THREAD_ID) {
+    $guard = Join-Path (Get-Location) 'scripts/devin_pre_edit_guard.py'
+    if (Test-Path -LiteralPath $guard) {
+      try {
+        & python.exe -B $guard --release-desktop ${quote(fingerprint)}
+        $revokeFailed = $LASTEXITCODE -ne 0
+      } catch { $revokeFailed = $true }
+    }
+  }` : ''}
   [void]$p.Start()
   $stdout=$p.StandardOutput.ReadToEndAsync()
   $stderr=$p.StandardError.ReadToEndAsync()
@@ -84,6 +95,14 @@ try {
   }
   $code=$p.ExitCode
   [Console]::Out.Write($stdout.GetAwaiter().GetResult())
+  ${action === 'end' && options.leaseId && fingerprint ? 'if ($revokeFailed -and $code -eq 0) { exit 1 }' : ''}
+  ${action === 'verify' && options.leaseId && fingerprint ? `if ($code -eq 0 -and $env:CODEX_THREAD_ID) {
+    $guard = Join-Path (Get-Location) 'scripts/devin_pre_edit_guard.py'
+    if (Test-Path -LiteralPath $guard) {
+      ${quote(options.acquisitionId)} | & python.exe -B $guard --verified-desktop ${quote(options.topic)} ${quote(options.leaseId)} ${quote(fingerprint)} ${quote(options.manifest)}
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+  }` : ''}
   if($code -ne 0) {
     if($stderr.IsCompleted) { try { $errTail=$stderr.Result } catch { } }
     $errTail=($errTail -replace '[A-Za-z0-9+/_=-]{24,}','<redacted>' -replace '\\r?\\n',' ')
@@ -227,6 +246,7 @@ async function guardedSourceEdit(tools, options) {
       result.reason = 'fresh-acquisition-receipt-missing';
       return result;
     }
+    options.leaseId = receipt.leaseId;
     result.phase = 'scope';
     const allowed = new Set(receipt.writePaths.map(canonical));
     if (paths.some(path => !allowed.has(path))) { result.reason = 'patch-outside-declared-targets'; return result; }

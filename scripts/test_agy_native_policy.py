@@ -36,13 +36,12 @@ def observation(**changes):
 
 
 class NativePolicyTests(unittest.TestCase):
-    def test_current_neon_hook_freezes_only_bound_campaign_with_valid_usage(self):
+    def test_current_neon_hook_preserves_neon_and_does_not_freeze_campaign(self):
         import agy_continuous_engine as ace
 
         cases = {
             "no-usage": (None, None),
-            "expired-usage": (observation(validUntilUtc="2026-12-07T02:15:00Z", weeklyRemainingPct=0), None),
-            "current-usage": (observation(weeklyRemainingPct=44, observedModel="gemini-4-carbon"), 44),
+            "current-usage": (observation(weeklyRemainingPct=44, observedModel="gemini-4-neon"), 44),
         }
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -51,8 +50,8 @@ class NativePolicyTests(unittest.TestCase):
             event = {
                 "workspacePaths": [str(root)],
                 "conversationId": "fixture-neon-hook",
-                "selectedModel": "gemini-4-carbon",
-                "modelName": "gemini-4-neon-high",
+                "selectedModel": "gemini-4-neon",
+                "modelName": "gemini-4-neon-xhigh",
                 "lastUserInput": "Review the campaign",
                 "invocationNum": 0,
             }
@@ -67,25 +66,46 @@ class NativePolicyTests(unittest.TestCase):
                         initial_tasks=[{"worker": "fixture", "access": "read-only", "goal": "Inspect",
                                         "acceptance": ["Receipt examined"]}], repo_root=root,
                     )
-                agy_fleet_hook.managed_pre(root, dict(event, selectedModel=None, modelName="auto"))
-                agy_fleet_hook.managed_pre(root, event)
-                for store in stores.values():
-                    self.assertFalse(store.load().get("commandHandoff"))
-                for name, (usage, expected_pct) in cases.items():
+                for name, (usage, _expected_pct) in cases.items():
                     with self.subTest(name=name):
                         response = agy_fleet_hook.managed_pre(root, dict(
                             event, campaignId=name, conversationId=f"fixture-{name}", nativeUsageObservation=usage,
                         ))
-                        self.assertIn("AWAITING_ACK", response["injectSteps"][0]["ephemeralMessage"])
+                        msg = response["injectSteps"][0]["ephemeralMessage"]
+                        self.assertIn("Neon owns new-work coordination", msg)
+                        self.assertNotIn("AWAITING_ACK", msg)
+                        self.assertNotIn("neon_excluded_codex_takeover", msg)
                         document = stores[name].load()
-                        handoff = document["commandHandoff"]
                         self.assertEqual(document["executionOwner"], "agy")
-                        self.assertEqual(handoff["status"], "AWAITING_ACK")
-                        self.assertEqual(handoff["reason"], "neon_excluded_codex_takeover")
-                        self.assertEqual(handoff["observation"]["selectedModel"], "gemini-4-carbon")
-                        self.assertEqual(handoff["observation"]["observedModel"], "excluded:neon")
-                        self.assertEqual(handoff["observation"].get("weeklyRemainingPct"), expected_pct)
-                self.assertFalse(stores["unrelated"].load().get("commandHandoff"))
+                        self.assertFalse(document.get("commandHandoff"))
+                # Real quota exhaustion/unavailable still triggers handoff for Neon
+                unavail_resp = agy_fleet_hook.managed_pre(root, dict(
+                    event, campaignId="unrelated", conversationId="fixture-neon-unavail",
+                    nativeUsageObservation=observation(weeklyRemainingPct=44, neonAvailable=False),
+                ))
+                unavail_msg = unavail_resp["injectSteps"][0]["ephemeralMessage"]
+                self.assertIn("neon_unavailable", unavail_msg)
+                self.assertEqual(stores["unrelated"].load()["commandHandoff"]["reason"], "neon_unavailable")
+                # SOL-3 regression: explicit None model keys in eval_obs must NOT suppress hook_model
+                hook_only_ev = {
+                    "workspacePaths": [str(root)],
+                    "conversationId": "fixture-neon-null-keys",
+                    "modelName": "gemini-4-neon-xhigh",
+                    "lastUserInput": "Review the campaign",
+                    "invocationNum": 0,
+                    "campaignId": "null-keys-camp",
+                    "nativeUsageObservation": observation(selectedModel=None, observedModel=None, weeklyRemainingPct=44, neonAvailable=False),
+                }
+                nk_store = ace.CampaignStore("null-keys-camp", campaigns_root=root / "data/agent-handoff/agy-campaigns")
+                ace.init_campaign(
+                    nk_store, goal="Null keys test", acceptance=["Inspect"],
+                    initial_tasks=[{"worker": "fixture", "access": "read-only", "goal": "Inspect", "acceptance": ["ok"]}],
+                    repo_root=root,
+                )
+                nk_resp = agy_fleet_hook.managed_pre(root, hook_only_ev)
+                self.assertIn("neon_unavailable", nk_resp["injectSteps"][0]["ephemeralMessage"])
+                self.assertEqual(nk_store.load()["commandHandoff"]["reason"], "neon_unavailable")
+                self.assertEqual(nk_store.load()["commandHandoff"]["observation"]["observedModel"], "gemini-4-neon")
 
     def test_default_carbon_and_scoped_hydrogen(self):
         default = evaluate_native_policy(now=NOW)
@@ -287,14 +307,13 @@ class NativeEntryPointTests(unittest.TestCase):
                     self.assertEqual(second.returncode, 2)
                     self.assertEqual(json.loads(second.stdout)["reason"], "native-continuation-scope-busy")
 
-    def test_short_excluded_model_aliases_cannot_render_as_planner_or_executor(self):
+    def test_neon_model_aliases_allowed_as_planner_or_executor(self):
         for alias in ("Neon", "Neon High", "Neon Extra", "Neon (Extra)", "Gemini 4 Neon (Extra)"):
             for field in ("requestedModel", "requestedExecutorModel"):
                 with self.subTest(alias=alias, field=field):
                     profile = {"role": "coordinate", "requestedModel": "gemini-4-carbon", field: alias}
                     signal = {"from": "codex", "nativeProfile": profile, "files": []}
-                    with self.assertRaisesRegex(ValueError, "native-model-policy-excluded"):
-                        check_native_scope(Path.cwd(), ".", signal)
+                    check_native_scope(Path.cwd(), ".", signal)
         self.assertFalse(native_model_excluded("agy:neon-postgres"))
         self.assertFalse(native_model_excluded("agy:hydrogen-high"))
 
@@ -330,14 +349,14 @@ class NativeEntryPointTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout)["reason"], "native-gemini-policy-hold:hydrogen_unavailable")
             self.assertFalse(list(Path(temp).rglob("*.json")))
 
-    def test_historical_neon_signal_retained_but_does_not_issue_active_brief(self):
+    def test_neon_signal_issues_active_brief_and_preserves_signal_file(self):
         signal = Path(__file__).with_name("orchestra_signal.py")
         with tempfile.TemporaryDirectory() as temp:
             args = ("--store", temp)
             created = subprocess.run(
                 [sys.executable, "-B", str(signal), "new", *args, "--continuation",
-                 "--from", "codex", "--to", "agy", "--from-task", "historical-neon",
-                 "--kind", "codex-brief", "--summary", "Historical fixture", "--notes", "Read evidence",
+                 "--from", "codex", "--to", "agy", "--from-task", "active-neon",
+                 "--kind", "codex-brief", "--summary", "Neon fixture", "--notes", "Read evidence",
                  "--files", "scripts/agy_fleet_hook.py", "--native-role", "coordinate",
                  "--native-mode", "orchestrator", "--native-model", "gemini-4-neon"],
                 capture_output=True, encoding="utf-8", check=True,
@@ -351,14 +370,15 @@ class NativeEntryPointTests(unittest.TestCase):
                  "--outdir", temp, "--continuation"],
                 capture_output=True, encoding="utf-8",
             )
-            self.assertEqual(rendered.returncode, 2)
-            self.assertEqual(json.loads(rendered.stdout)["reason"], "native-model-policy-excluded")
+            self.assertEqual(rendered.returncode, 0, rendered.stdout + rendered.stderr)
             self.assertEqual(old_path.read_bytes(), preimage)
-            self.assertFalse(list(Path(temp).glob("PASTE_*.txt")))
+            paste_files = list(Path(temp).glob("PASTE_*.txt"))
+            self.assertEqual(len(paste_files), 1)
+            self.assertIn("gemini-4-neon", paste_files[0].read_text(encoding="utf-8"))
 
 
 class HistoricalCapabilityTests(unittest.TestCase):
-    def test_excluded_models_removed_only_from_active_recommendations(self):
+    def test_neon_models_retained_in_active_recommendations(self):
         now = datetime.now(timezone.utc).isoformat()
         by_id = TelemetryObservation(
             source_kind="agy", agent_id="agy:gemini-4-neon-extra-high", model="gemini-4-carbon",
@@ -384,22 +404,14 @@ class HistoricalCapabilityTests(unittest.TestCase):
             store.save()
             preimage = path.read_bytes()
             profiles = _load_profiles_map(path, "swe-2-1-max")
+            self.assertIn("agy:gemini-4-neon-xhigh", profiles)
             self.assertIn("agy:gemini-4-carbon-high", profiles)
             self.assertIn("agy:gemini-4-hydrogen-xhigh", profiles)
             self.assertIn(addable.agent_id, profiles)
-            self.assertNotIn(by_id.agent_id, profiles)
-            self.assertNotIn(by_model.agent_id, profiles)
-            stages = enhance_fleet_validation(
-                [{"worker": "fixture", "access": "read-only"}], store_path=path
-            )["party_plans"]
-            self.assertNotIn(by_id.agent_id, json.dumps(stages))
-            self.assertNotIn(by_model.agent_id, json.dumps(stages))
+            self.assertIn(by_id.agent_id, profiles)
+            self.assertIn(by_model.agent_id, profiles)
             self.assertEqual(path.read_bytes(), preimage)
-        history = [by_id, by_model, by_id, addable, addable, addable]
-        note = next(p for p in emit_capability_prescriptions(history) if p["kind"] == "shared_memory_note")
-        self.assertEqual(note["proposal"]["topAgent"], addable.agent_id)
-        self.assertNotIn(by_id.agent_id, json.dumps(note))
-        self.assertFalse(any(
+        self.assertTrue(any(
             p["kind"] == "shared_memory_note" for p in emit_capability_prescriptions([by_id] * 3)
         ))
 
@@ -590,7 +602,7 @@ class HistoricalCapabilityTests(unittest.TestCase):
             hyd_33k = dict(hyd_16k, lastUserInput="Scoped subdealer task. " + ("a" * 33000))
             self.assertIn("yield to Codex", agy_fleet_hook.managed_pre(root, hyd_33k)["injectSteps"][0]["ephemeralMessage"])
 
-            # Full hook flow preserves Neon exclusion without double-normalization loss
+            # Full hook flow preserves Neon selection (revoked exclusion 2026-12-24)
             neon_ev = {
                 "workspacePaths": [str(root)],
                 "conversationId": "synthetic-neon-hook",
@@ -599,36 +611,71 @@ class HistoricalCapabilityTests(unittest.TestCase):
                 "invocationNum": 0,
             }
             neon_note = agy_fleet_hook.managed_pre(root, neon_ev)["injectSteps"][0]["ephemeralMessage"]
-            self.assertIn("neon_excluded_codex_takeover", neon_note)
-            self.assertIn("Neon is forbidden", neon_note)
+            self.assertIn("Neon owns new-work coordination", neon_note)
+            self.assertNotIn("neon_excluded_codex_takeover", neon_note)
+            self.assertNotIn("Neon is forbidden", neon_note)
 
-        # 3. Five-path Neon exclusion (primary, auxiliary/role-routes, party-profile, fallback, escalation) + neon-postgres safe
-        self.assertEqual(normalize_native_model_selection("excluded:neon"), "excluded:neon")
+        # 3. Neon enabled (2026-12-24 revocation): Neon aliases normalize to gemini-4-neon, never excluded
+        self.assertIsNone(normalize_native_model_selection("excluded:neon"))
         for neon_alias in (
-            "Neon", "Neon High", "Neon (Extra)", "gemini-4-neon-high",
+            "Neon", "Neon High", "Neon (Extra)", "Gemini Neon (XHigh)", "gemini-4-neon-high",
             "agy:neon-preview", "antigravity:neon", "antigravity:neon-high",
             "neon-preview", "neon-preview-20261207", "agy:antigravity:neon",
         ):
-            self.assertTrue(native_model_excluded(neon_alias))
-            self.assertEqual(normalize_native_model_selection(neon_alias), "excluded:neon")
+            self.assertFalse(native_model_excluded(neon_alias))
+            self.assertEqual(normalize_native_model_selection(neon_alias), "gemini-4-neon")
             n_pol = evaluate_native_policy(selected_model=neon_alias, bounded_work=True, now=NOW)
-            self.assertTrue(n_pol["neonExcluded"])
-            self.assertEqual(n_pol["recommendedCommander"], "codex")
-            self.assertEqual(n_pol["requestedModel"], "gpt-6.2-sol")
-        for ns_alias in ("agy:neon", "antigravity:neon", "neon-preview-20261207"):
-            with self.assertRaisesRegex(ValueError, "native-model-policy-excluded"):
-                check_native_scope(
-                    Path.cwd(), ".",
-                    {"from": "codex", "nativeProfile": {"role": "coordinate", "requestedModel": ns_alias}, "files": []},
-                )
-        self.assertFalse(native_model_excluded("neon-postgres", "agy:neon-postgres", "antigravity:neon-postgres", "neon_database"))
-
-        # Router candidate with model="neon-preview-20261207" is rejected in both scoring and fallback
-        sc_dated, elig_dated, skip_dated = router.score_candidate_tool(
-            {"id": "provider-native", "model": "neon-preview-20261207", "probe_status": "available"}
+            self.assertFalse(n_pol["neonExcluded"])
+            self.assertEqual(n_pol["recommendedCommander"], "agy")
+            self.assertEqual(n_pol["requestedModel"], "gemini-4-neon")
+            self.assertEqual(n_pol["recommendedExecutorModel"], "gemini-4-hydrogen")
+            self.assertEqual(n_pol["operatingProfile"], "NEON_LEAD")
+        # carbonAvailable=False must NOT strip Neon command
+        neon_no_carbon = evaluate_native_policy(
+            observation=observation(carbonAvailable=False, weeklyRemainingPct=60),
+            selected_model="Gemini Neon (XHigh)",
+            now=NOW,
         )
-        self.assertFalse(elig_dated)
-        self.assertEqual(skip_dated, "neon_policy_excluded")
+        self.assertEqual(neon_no_carbon["recommendedCommander"], "agy")
+        self.assertEqual(neon_no_carbon["requestedModel"], "gemini-4-neon")
+        # neonAvailable=False MUST transfer Neon command to Codex
+        neon_down = evaluate_native_policy(
+            observation=observation(neonAvailable=False, weeklyRemainingPct=60),
+            selected_model="Gemini Neon (XHigh)",
+            now=NOW,
+        )
+        self.assertEqual(neon_down["recommendedCommander"], "codex")
+        self.assertEqual(neon_down["reason"], "neon_unavailable")
+        for ns_alias in ("agy:neon", "antigravity:neon", "neon-preview-20261207"):
+            check_native_scope(
+                Path.cwd(), ".",
+                {"from": "codex", "nativeProfile": {"role": "coordinate", "requestedModel": ns_alias}, "files": []},
+            )
+        self.assertIsNone(normalize_native_model_selection("neon-postgres"))
+        self.assertIsNone(normalize_native_model_selection("gemini-4-neon-postgres"))
+        self.assertIsNone(normalize_native_model_selection("gemini-4-neon-postgres/database"))
+        self.assertIsNone(normalize_native_model_selection("gemini-4-neon-database"))
+        self.assertFalse(native_model_excluded("neon-postgres", "agy:neon-postgres", "antigravity:neon-postgres", "neon_database"))
+        # Model consistency: explicit selected Neon/Carbon wins over conflicting hook label in BOTH dicts
+        sel_c_hook_n = evaluate_native_policy(selected_model="gemini-4-carbon", hook_model_name="gemini-4-neon", now=NOW)
+        self.assertEqual(sel_c_hook_n["requestedModel"], "gemini-4-carbon")
+        self.assertEqual(sel_c_hook_n["modelExecutionPolicy"]["executionProfile"], "CARBON_ACTIVE_DEV")
+        self.assertEqual(sel_c_hook_n["modelExecutionPolicy"]["activeModel"], "gemini-4-carbon")
+        sel_n_hook_c = evaluate_native_policy(selected_model="gemini-4-neon", hook_model_name="gemini-4-carbon", now=NOW)
+        self.assertEqual(sel_n_hook_c["requestedModel"], "gemini-4-neon")
+        self.assertEqual(sel_n_hook_c["modelExecutionPolicy"]["executionProfile"], "NEON_ACTIVE_DEV")
+        self.assertEqual(sel_n_hook_c["modelExecutionPolicy"]["activeModel"], "gemini-4-neon")
+        # Unidentified auto explicitly flags fallback default without guessing
+        unid = evaluate_native_policy(observation={"source": "official-usage"}, now=NOW)
+        self.assertFalse(unid["modelSelectionIdentified"])
+        self.assertTrue(unid["requestedModelIsFallbackDefault"])
+
+        # Router candidate with Neon model is eligible when configured (2026-12-24 revocation)
+        sc_dated, elig_dated, skip_dated = router.score_candidate_tool(
+            {"id": "provider-native", "model": "neon-preview-20261207", "probe_status": "available", "configured": True}
+        )
+        self.assertTrue(elig_dated)
+        self.assertEqual(skip_dated, "")
         fb_dated = router.next_fallback_tool(
             {
                 "primary": {"id": "swe-2-1-max"},
@@ -638,17 +685,16 @@ class HistoricalCapabilityTests(unittest.TestCase):
             failed_tool="swe-2-1-max",
             failure_kind="timeout",
         )
-        self.assertEqual(fb_dated["selected"]["id"], "grok-4.7")
+        self.assertEqual(fb_dated["selected"]["id"], "provider-native")
 
-        # Bridge _default_profiles rejects supplied Neon primary_model
+        # Bridge _default_profiles includes gemini-4-neon-xhigh
         from scripts.orch.dyn.bridges import _default_profiles
-        def_profs = _default_profiles("neon-preview-20261207")
-        self.assertNotIn("neon", json.dumps({k: p.model for k, p in def_profs.items()}).lower())
+        def_profs = _default_profiles("swe-2-1-max")
+        self.assertIn("agy:gemini-4-neon-xhigh", def_profs)
 
-        # Router Path 1 (primary), Path 4 (fallback), Path 5 (escalation)
-        sc, elig, skip = router.score_candidate_tool({"id": "gemini-4-neon-high", "probe_status": "available"})
-        self.assertFalse(elig)
-        self.assertEqual(skip, "neon_policy_excluded")
+        # Router keeps non-retryable 401/403/429 & normal fallback chain intact
+        sc, elig, skip = router.score_candidate_tool({"id": "gemini-4-neon-high", "probe_status": "available", "configured": True})
+        self.assertTrue(elig)
         fb = router.next_fallback_tool(
             {
                 "primary": {"id": "swe-2-1-max"},
@@ -658,18 +704,18 @@ class HistoricalCapabilityTests(unittest.TestCase):
             failed_tool="swe-2-1-max",
             failure_kind="timeout",
         )
-        self.assertEqual(fb["selected"]["id"], "grok-4.7")
+        self.assertEqual(fb["selected"]["id"], "gemini-4-neon-high")
         esc_only = router.next_fallback_tool(
             {
                 "primary": {"id": "swe-2-1-max"},
-                "fallbackChain": [{"id": "gemini-4-neon-high"}],
+                "fallbackChain": [],
                 "solEscalation": {"escalate": True, "model": "gemini-4-neon-high", "role": "sol-architect"},
             },
             failed_tool="swe-2-1-max",
             failure_kind="timeout",
         )
         self.assertEqual(esc_only["action"], "ESCALATE_SOL")
-        self.assertEqual(esc_only["selected"]["id"], "gpt-6.2-sol")
+        self.assertEqual(esc_only["selected"]["id"], "gemini-4-neon-high")
 
         # Forward-only fallback progression (never B -> C -> B cycle) and fallback 429 provider fence
         chain_plan = {
@@ -758,9 +804,10 @@ class HistoricalCapabilityTests(unittest.TestCase):
                 )
             },
         )
-        self.assertEqual(neon_party.rationale, "no_profiles_available")
+        self.assertEqual(neon_party.decision_mode, "SINGLE_AGENT")
+        self.assertEqual(len(neon_party.stages), 1)
 
-        # Bridge Path 2 (_role_routes) & Path 3 (_load_profiles_map with agy:neon-preview)
+        # Bridge Path 2 (_role_routes) & Path 3 (_load_profiles_map) accept Neon profiles
         with tempfile.TemporaryDirectory() as temp:
             cat = Path(temp) / "catalog.json"
             cat.write_text(
@@ -777,7 +824,7 @@ class HistoricalCapabilityTests(unittest.TestCase):
                 ],
                 cat,
             )
-            self.assertNotIn("neon", json.dumps(rr).lower())
+            self.assertIn("neon", json.dumps(rr).lower())
             cpath = Path(temp) / "cap.json"
             cstore = CapabilityStore(cpath)
             cstore.record_outcome(TelemetryObservation(
@@ -786,7 +833,7 @@ class HistoricalCapabilityTests(unittest.TestCase):
                 exec_sec=5, total_tokens=10, observed_at_utc=datetime.now(timezone.utc).isoformat(),
             ))
             profs = _load_profiles_map(cpath, "swe-2-1-max")
-            self.assertNotIn("agy:neon-preview", profs)
+            self.assertIn("agy:neon-preview", profs)
 
 
 if __name__ == "__main__":

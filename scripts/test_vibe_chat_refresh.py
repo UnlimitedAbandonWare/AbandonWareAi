@@ -277,6 +277,51 @@ class RefreshHookTest(unittest.TestCase):
             self.assertEqual(wrapper.read(directory / (self.TURN + '.claimed.json'))['startedAt'],
                              '2026-11-24T12:00:00+00:00')
 
+    def test_refresh_build_owns_cache_and_reads_actual_output_root(self):
+        with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp) / 'state'), \
+                patch.object(wrapper, 'ROOT', Path(temp)), patch.object(wrapper, 'apply') as apply:
+            paths = set()
+            def build_fixture(argv, **kwargs):
+                host = next(s.split('=', 1)[1] for s in argv if s.startswith('-Pawx.buildHostId='))
+                self.assertIn('--project-cache-dir', argv)
+                cache = Path(argv[argv.index('--project-cache-dir') + 1])
+                self.assertEqual(cache, wrapper.STATE / host / 'gradle-project-cache')
+                self.assertNotIn(cache, paths)
+                paths.add(cache)
+                base = os.environ.get('AWX_BUILD_ROOT_DIR', '').strip()
+                output = Path(temp) / 'build' / host
+                if base:
+                    self.assertIn('-Pawx.buildRootDir=' + str(Path(temp) / base), argv)
+                    output = Path(temp) / base / host / 'root'
+                else:
+                    self.assertIn('-Pawx.buildRootDir=', argv)
+                xml = output / 'test-results/test/TEST-example.xml'
+                xml.parent.mkdir(parents=True)
+                xml.write_text('<testsuite name="example" tests="1" failures="0" errors="0"/>')
+                jar = output / 'libs/example.jar'
+                jar.parent.mkdir()
+                jar.write_bytes(b'fixture')
+                return CompletedProcess(argv, 0)
+
+            with patch.object(wrapper.subprocess, 'run', side_effect=build_fixture):
+                for base in ('', 'custom builds', 'custom builds'):
+                    with patch.dict(os.environ, AWX_BUILD_ROOT_DIR=base):
+                        wrapper.build(['example'], False)
+                        receipt = wrapper.read(apply.call_args.args[0])
+                        self.assertEqual(receipt['tests'], 1)
+                        self.assertTrue(Path(receipt['jar']).is_file())
+            self.assertEqual(len(paths), 3)
+
+    def test_unsafe_cmd_root_and_empty_selector_fail_before_gradle(self):
+        with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp)), \
+                patch.object(wrapper.subprocess, 'run') as run:
+            with self.assertRaisesRegex(RuntimeError, 'invalid-test-selector'):
+                wrapper.build([], False)
+            with patch.dict(os.environ, AWX_BUILD_ROOT_DIR='unsafe&root'):
+                with self.assertRaisesRegex(RuntimeError, 'invalid-build-root'):
+                    wrapper.build(['example'], False)
+            run.assert_not_called()
+
     def test_failed_gradle_never_applies_or_queues(self):
         with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp)), \
                 patch.object(wrapper.subprocess, 'run', return_value=CompletedProcess([], 1)), \
@@ -327,7 +372,8 @@ class RefreshHookTest(unittest.TestCase):
 
     def test_apply_prepares_main_without_promoting_through_the_stop_hook(self):
         with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp)), \
-                patch.object(wrapper.subprocess, 'run') as run_mock:
+                patch.object(wrapper.subprocess, 'run') as run_mock, \
+                patch.object(wrapper, 'alert_terminal_failure') as alert:
             build_id = 'restart-verify-vibe-chat-000000000001'
             receipt = Path(temp) / build_id / 'build.json'
             now = datetime.now(timezone.utc).isoformat()
@@ -352,6 +398,9 @@ class RefreshHookTest(unittest.TestCase):
             self.assertIn('main', command)
             self.assertIn('--prepare-only', command)
             self.assertNotIn('promote', command)
+            cache = Path(command[command.index('--project-cache-dir') + 1])
+            self.assertEqual(cache.parent, receipt.parent)
+            self.assertTrue(cache.name.startswith('prepare-cache-'))
             wrapper.save(receipt, {**build, 'target': 'main', 'tests': 0})
             run_mock.reset_mock()
             with self.assertRaisesRegex(RuntimeError, 'focused-tests-unverified'):
@@ -362,6 +411,8 @@ class RefreshHookTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'invalid-refresh-target'):
                 wrapper.apply(receipt)
             run_mock.assert_not_called()
+            self.assertEqual([c.args[0] for c in alert.call_args_list],
+                             ['focused-tests-unverified', 'invalid-refresh-target'])
 
     def test_main_stop_claim_must_match_latest_canonical_build(self):
         with TemporaryDirectory() as temp, patch.object(wrapper, 'STATE', Path(temp)), \

@@ -1,6 +1,6 @@
 {
   "schema": "awx.virtual-chat-scenarios.v1",
-  "version": "2026-12-04",
+  "version": "2026-12-25",
   "safety": {
     "syntheticOnly": true,
     "allowDestructiveProdActions": false,
@@ -22,8 +22,10 @@
           "prompt": "안녕? 17 곱하기 24가 얼마인지 암산 검산용으로 바로 알려줘.",
           "expect": {
             "mustIncludeAny": ["408"],
+            "answerCheck": "arithmetic_result",
+            "arithmeticResult": 408,
             "forbidUnnecessaryWebSearch": true,
-            "expectedRoutes": ["DIRECT_ANSWER", "LITE_RAG"],
+            "expectedRoutes": ["DIRECT_ANSWER"],
             "minDimensions": ["intent", "naturalness", "accuracy", "search_appropriateness"]
           }
         },
@@ -32,8 +34,12 @@
           "prompt": "고마워! 그럼 방금 계산 결과에 92를 더하면 딱 얼마가 되나요?",
           "expect": {
             "mustIncludeAny": ["500"],
+            "answerCheck": "arithmetic_result",
+            "arithmeticResult": 500,
             "forbidUnnecessaryWebSearch": true,
-            "requireContextCarryover": true
+            "expectedRoutes": ["DIRECT_ANSWER"],
+            "requireContextCarryover": true,
+            "minDimensions": ["intent", "naturalness", "accuracy", "search_appropriateness", "context_continuity"]
           }
         }
       ]
@@ -58,9 +64,9 @@
         },
         {
           "turn": 2,
-          "adaptive": true,
-          "fallbackPrompt": "아하, 그럼 중첩 딕셔너리에서 안전하게 값을 꺼낼 때는 어떻게 쓰는 게 좋을까요?",
+          "prompt": "아하, 그럼 중첩 딕셔너리에서 안전하게 값을 꺼낼 때는 어떻게 쓰는 게 좋을까요?",
           "expect": {
+            "answerCheck": "nested_mapping_access",
             "requireContextCarryover": true,
             "minLength": 40
           }

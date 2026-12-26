@@ -228,7 +228,11 @@ class AgyFleetMcpAndHookTests(unittest.TestCase):
                 self.assertEqual(first["executionOwner"], "agy")
                 self.assertEqual(first["jobs"]["w1"]["run_id"], run_id)
                 original = manifest.read_bytes()
-                self.assertEqual(progress.tick(manifest, args, fleet), first)
+                second = progress.tick(manifest, args, fleet)
+                self.assertEqual(
+                    {k: v for k, v in second.items() if k != "tickTimingMs"},
+                    {k: v for k, v in first.items() if k != "tickTimingMs"},
+                )
                 self.assertEqual(manifest.read_bytes(), original)
                 self.assertEqual(queue.call_count, 2)
                 self.assertEqual(collect.call_count, 2)

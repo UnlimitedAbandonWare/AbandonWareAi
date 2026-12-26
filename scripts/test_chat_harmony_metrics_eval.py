@@ -262,6 +262,40 @@ class TestChatHarmonyMetricsEval(unittest.TestCase):
         stats = evaluator.timing_stats(values)
         self.assertEqual((stats["p50Ms"], stats["p95Ms"], stats["n"]), (10, 19, 20))
 
+    def test_attempt_rates_count_missing_results_without_fabricating_rows(self):
+        path = self.baselines["B1"]
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["requestsAttempted"] = 20
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        arm = evaluator.load_arm("B1", path, self.traces["B1"])
+        completion = evaluator.metric_valid_completion(arm)
+        self.assertEqual(len(arm.rows), 16)
+        self.assertEqual(completion["attemptedDenominator"], 20)
+        # The first 13 rows include one mandatory high-risk HOLD (Q02).
+        self.assertEqual(completion["validAnswerProxyCount"], 12)
+        self.assertEqual(completion["validAnswerProxyRateAttempted"], 12 / 20)
+        self.assertEqual(arm.coverage["attemptsWithoutRows"], 4)
+        citations = evaluator.metric_citations(arm)
+        self.assertEqual(citations["citationCountMeanAttempted"], citations["citationCountTotal"] / 20)
+        proxy = evaluator.metric_withholding(arm)["observableProxy"]
+        self.assertEqual(proxy["nonHighRiskWithheldRateAttempted"], proxy["nonHighRiskWithheldCount"] / 20)
+
+    def test_partial_input_never_turns_invalid_attempt_counts_into_success_rates(self):
+        path = self.baselines["B0"]
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        for count in (0, -1, 15, 20.5, True, "20"):
+            with self.subTest(attempted=count):
+                payload["requestsAttempted"] = count
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                arm = evaluator.load_arm("B0", path, self.traces["B0"])
+                self.assertIsNone(evaluator.metric_valid_completion(arm)["validAnswerProxyRateAttempted"])
+                self.assertTrue(arm.coverage["partial"])
+        del payload["requestsAttempted"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        arm = evaluator.load_arm("B0", path, self.traces["B0"])
+        self.assertEqual(arm.coverage["attempted"], 20)
+        self.assertEqual(arm.coverage["attemptedSource"], "rows")
+
     def test_synthetic_all_arms_preserve_b1_partial_and_compute_eleven_metrics(self):
         code, out_json, out_md = self.run_eval()
         self.assertEqual(code, 0)

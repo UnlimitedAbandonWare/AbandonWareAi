@@ -16,7 +16,13 @@ for _s in (sys.stdout, sys.stderr):
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 if str(SCRIPT_DIR) not in sys.path: sys.path.insert(0, str(SCRIPT_DIR))
+if str(REPO_ROOT) not in sys.path: sys.path.insert(1, str(REPO_ROOT))
+from scripts.orch.dyn import resilience_governor as gov
 import devin_offload_cli as offload  # noqa: E402
+from devin_fleet_legacy_manifest import (
+    deferred_worker, load_manifest, pending_receipt_writer, pending_status, publish_launch,
+    reserve_manifest, status_rows, write_manifest,
+)
 from devin_plan_tools import PlanTools
 import devin_fleet_progress as progress  # noqa: E402
 from central_exec_coordinator import DEFAULT_STORE, apply_delegated_run_bind, shared_vision_decisions  # noqa: E402
@@ -125,15 +131,6 @@ def coord_argv(action, store, worker=None, paths=None, extra=None):
     if worker: argv += ["--worker", worker]
     for p in paths or []: argv += ["--path", p]
     return argv + list(extra or [])
-def write_manifest(path, doc):
-    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return str(p)
-def load_manifest(path):
-    try: doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as exc: return None, "manifest_unreadable: %s" % exc
-    if not isinstance(doc.get("workers"), list) or not doc["workers"]: return None, "manifest has no workers"
-    return doc, None
 def _dyn_bridges():
     if str(REPO_ROOT) not in sys.path: sys.path.insert(0, str(REPO_ROOT))
     try: from scripts.orch.dyn import bridges; return bridges
@@ -178,6 +175,9 @@ def cmd_validate(args):
         out["dependencies"] = dependencies
     if (b := _dyn_bridges()): b.attach_fleet_party_opt(out, norms or tasks, args)
     return (0 if ok else 1), out
+def registration_fields(res):
+    return dict(delegated=bool(res.get("ok")), run_id=res.get("run_id") or res.get("subRunId"),
+                state=res.get("state"), reason=res.get("reason"), **gov.provider_fields(res))
 def _claim_and_delegate(n, args):
     r = {"worker": n["worker"], "index": n["index"], "title": n["title"],
          "access": n["access"], "allowed_paths": n["allowed_paths"],
@@ -209,9 +209,9 @@ def _claim_and_delegate(n, args):
                 return r
     res = invoke("nativeRegistrationCall", run_devin_sub, offload._delegate_argv(
         n, dry_run=args.dry_run, force=args.force), args.devin_sub, timeout=getattr(args, "operation_timeout", 180))
-    r.update(delegated=bool(res.get("ok")),
-             run_id=res.get("run_id") or res.get("subRunId"),
-             state=res.get("state"), reason=res.get("reason"))
+    r.update(registration_fields(res))
+    if remember := getattr(args, "on_legacy_registration", None):
+        remember(r)
     if isinstance(r.get("claim"), dict) and r["claim"].get("generation") is not None:
         r["claimGen"] = r["claim"].get("generation")
     if n["access"] == "edit" and not args.dry_run and r.get("delegated") and r.get("run_id"):
@@ -219,13 +219,25 @@ def _claim_and_delegate(n, args):
         invoke("centralBindingRoundTrip", apply_delegated_run_bind,
                r, args.store, n["worker"], n["allowed_paths"], r.get("claim"), **binding_args)
     return r
-def admission_clock(): return time.time()
+def admission_clock(): return time.monotonic()
 def admission_sleep(seconds): return time.sleep(seconds)
 def rolling_parallel_launch(norms, args):
     import devin_orch_router as router
     return router.rolling_parallel_launch(
         norms, args, clock=admission_clock, sleep=admission_sleep,
         primary_model=managed_model_id())
+def _sequential_launch(norms, args):
+    results = []
+    for n in norms:
+        results.append(row := _claim_and_delegate(n, args))
+        if row.get("httpStatus") in (401, 403, 429):
+            row["failureClass"] = gov.classify_failure(row)["failureClass"]
+            for rest in norms[len(results):]:
+                results.append(dict({k: rest[k] for k in ("index", "worker", "access", "title", "allowed_paths")},
+                                    delegated=False, claimStatus="skipped", state="DEFERRED_CIRCUIT_OPEN",
+                                    run_id=None, reason="circuit_open", failureClass=row["failureClass"]))
+            break
+    return results
 def cmd_launch(args):
     plan, err = load_plan(args.plan, document=True)
     if err:
@@ -256,8 +268,12 @@ def cmd_launch(args):
         except (ValueError, RuntimeError) as exc: return 1, {"ok": False, "reason": str(exc)}
     elif getattr(args, "preflight_reuse", False):
         return 1, {"ok": False, "reason": "preflight_unavailable"}
+    mpath = args.manifest or str(MANIFEST_DIR / ("%s.json" % fleet_id))
+    if reason := reserve_manifest(mpath, fleet_id, args.plan, norms, deferred, dry_run=bool(args.dry_run)):
+        return 1, {"ok": False, "reason": reason, "manifest": str(mpath)}
+    args.on_legacy_registration = None if args.dry_run else pending_receipt_writer(mpath, progress.RUN_ID)
     if not norms or getattr(args, "sequential", False):
-        results = [_claim_and_delegate(n, args) for n in norms]
+        results = _sequential_launch(norms, args)
     elif getattr(args, "no_rolling_stagger", False):
         import devin_fleet_parallel_ext as pext
         results = pext.parallel_claim_and_delegate(norms, args)
@@ -277,12 +293,11 @@ def cmd_launch(args):
                 "workers": [dict(r, terminal=False, accepted=None,
                                  released=False) for r in results]}
     if "preflightReuse" in pre_opt: manifest["preflightReuse"] = pre_opt["preflightReuse"]
-    mpath = args.manifest or str(MANIFEST_DIR / ("%s.json" % fleet_id))
     ok = all(r["delegated"] for r in results)
     out = {"ok": ok, "dryRun": bool(args.dry_run), "fleetId": fleet_id,
-           "manifest": write_manifest(mpath, manifest), "delegated": results,
+           "manifest": str(mpath), "delegated": results,
            "worktreeIsolation": iso, "admissionPacing": pacing, **pre_opt}
-    return (0 if ok else 1), out
+    return publish_launch(mpath, manifest, out)
 def _status_batch(run_ids, devin_sub):
     requested = list(dict.fromkeys(run_ids))
     argv = ["status"] + [x for r in requested for x in ("--run-id", r)]
@@ -293,24 +308,7 @@ def _status_batch(run_ids, devin_sub):
             by_id[rid] = {**row, "terminal": False}
     return res, by_id
 def _status_rows(doc, by_id):
-    req_keys = ("worker", "run_id", "state", "terminal", "accepted", "acceptanceStatus", "modelArg", "modelSeen", "modelSwitches")
-    rows = []
-    for w in doc["workers"]:
-        s = progress.fleet_status(w, by_id.get(w.get("run_id"), {}))
-        reason = s.get("reason") if s else "exact_status_unobserved"
-        row = {"worker": w["worker"], "run_id": w.get("run_id"), "state": s.get("state"), "terminal": s.get("terminal"),
-               "accepted": s.get("accepted"), "acceptanceStatus": s.get("acceptanceStatus"), "modelArg": s.get("modelArg"),
-               "started": s.get("started"), "returned": s.get("returned"),
-               "awaitingLatePublication": s.get("awaitingLatePublication"),
-               "dispatchRunId": s.get("dispatchRunId") or None, "fallbackProvider": s.get("fallbackProvider"),
-               "startedAt": s.get("startedAt") or None, "endedAt": s.get("endedAt") or None,
-               "reasonCode": reason if isinstance(reason, str) and re.fullmatch("[a-zA-Z0-9_:-]{1,80}", reason) else None,
-               "requestedModel": s.get("requestedModel") or w.get("model"), "modelSeen": s.get("modelSeen"),
-               "reasoningEffort": s.get("reasoningEffort"), "agentId": s.get("agentId") or w.get("run_id"),
-               "sessionId": s.get("sessionId"), "usage": s.get("usage"), "billing": s.get("billing"),
-               "modelSwitches": s.get("modelSwitches", 0)}
-        rows.append({k: v for k, v in row.items() if v is not None or k in req_keys})
-    return rows
+    return status_rows(doc, by_id, progress.fleet_status)
 def cmd_status(args):
     decision = getattr(args, "decision", None)
     if Path(args.manifest).name.endswith(".fleet-progress.json"):
@@ -319,18 +317,20 @@ def cmd_status(args):
         return (0 if res.get("ok") else 1), res
     if decision is not None:
         return 1, {"ok": False, "reason": "decision-requires-progress-manifest"}
-    doc, err = load_manifest(args.manifest)
+    doc, err = load_manifest(args.manifest, allow_pending=True)
     if err:
         return 1, {"ok": False, "reason": err}
+    if doc.get("launchState") == "SUBMITTING":
+        return pending_status(doc, _status_batch, args.devin_sub, progress.RUN_ID)
     ids = [w["run_id"] for w in doc["workers"] if w.get("run_id")]
-    if not ids:
+    if not ids and not any(deferred_worker(worker) for worker in doc["workers"]):
         return 1, {"ok": False, "reason": "manifest has no run_ids"}
     deadline = time.time() + max(0, int(args.timeout or 0))
     while True:
-        res, by_id = _status_batch(ids, args.devin_sub)
+        res, by_id = _status_batch(ids, args.devin_sub) if ids else ({"ok": True}, {})
         rows = _status_rows(doc, by_id)
         all_term = all(r["terminal"] for r in rows)
-        if not args.watch or all_term or time.time() >= deadline:
+        if not ids or not args.watch or all_term or time.time() >= deadline:
             out = {"ok": bool(res.get("ok")), "allTerminal": all_term, "watched": bool(args.watch),
                    "counts": res.get("counts"), "runs": rows, "reason": res.get("reason")}
             if isinstance(out["counts"], dict) and "accepted" in out["counts"]:

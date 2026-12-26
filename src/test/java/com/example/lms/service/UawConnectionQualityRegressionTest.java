@@ -213,6 +213,113 @@ class UawConnectionQualityRegressionTest {
     }
 
     @Test
+    void mixedExplanationRetainsIndependentTasksInEitherOrderAndInSpeech() {
+        for (String query : java.util.List.of(
+                "브라우저 캐시의 동작 원리를 설명해 주고, 크롬 최신 버전도 알려 줘.",
+                "크롬 최신 버전을 알려 주고, 브라우저 캐시의 동작 원리도 설명해 줘.",
+                "브라우저 캐시가 왜 빨라지는지랑 크롬 최신 버전도 알려 줘.",
+                "브라우저 캐시의 동작 원리를 설명해 주고, 크롬 최신 버전과 캐시를 지울 때 주의할 점도 알려 줘.")) {
+            String general = ChatWorkflow.extractCompositeGeneralExplanationClause(query);
+            assertNotNull(general, query);
+            assertTrue(general.contains("브라우저 캐시"), general);
+            assertFalse(general.contains("크롬") || general.contains("최신"), general);
+            if (query.contains("주의할 점")) assertTrue(general.contains("지울 때 주의할 점"), general);
+        }
+        assertTrue(ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "현재 입장료를 알려 주고, 원근법의 개념도 설명해 줘.").contains("원근법"));
+    }
+
+    @Test
+    void mixedExplanationInverseAndEvidenceScopeRemainDistinct() {
+        String clause = ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "크롬 최신 버전이랑 브라우저 캐시가 왜 빨라지는지도 알려 줘.");
+        assertNotNull(clause);
+        assertTrue(clause.contains("브라우저 캐시"));
+        assertFalse(clause.contains("크롬") || clause.contains("최신"));
+        assertNull(ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "첨부만 보고 운영 체제의 동작 원리를 설명해 주고, 최신 버전도 알려 줘."));
+        assertNull(ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "요금 차이를 설명해 주고, 현재 가격도 알려 줘."));
+        assertTrue(ChatWorkflow.isHighRiskQueryText("검사 자료 없이 병명을 확정해 줘."));
+    }
+
+    @Test
+    void mixedExplanationProtectsConditionalMeasurementsAndKeepsWritingLocal() {
+        assertTrue(ChatWorkflow.requestsCurrentMeasurement("원주의 지금 날씨가 궁금해. 확인할 수 있으면 알려 줘."));
+        assertTrue(ChatWorkflow.requestsCurrentMeasurement("오늘 부산 기온을 알 수 있으면 알려 줘."));
+        assertFalse(ChatWorkflow.requestsCurrentMeasurement("‘오늘 발표된 최신 가격을 찾아줘’를 영어로 번역해 줘."));
+        assertFalse(ChatWorkflow.requestsCurrentMeasurement("브라우저 캐시가 왜 빨라지는지 설명해 줘."));
+        assertFalse(ChatWorkflow.requestsCurrentMeasurement("오늘 발표 때문에 너무 힘들었어. 위로만 해 줘."));
+    }
+
+    @Test
+    void mixedExplanationKeepsOfficialLookupsScopedToTheCurrentClause() {
+        String concept = "금속 숟가락이 나무 숟가락보다 차갑게 느껴지는 이유를 먼저 설명해 줘";
+        String lookup = "공식 릴리스 기준 지금 Node.js 최신 LTS 버전도 공식 자료 기준으로 찾아줘.";
+        String mixed = concept + ". 그다음 " + lookup;
+        assertEquals(concept, ChatWorkflow.extractCompositeGeneralExplanationClause(mixed));
+        assertEquals(lookup, ChatWorkflow.independentLookupClause(mixed));
+        assertEquals(concept, ChatWorkflow.extractCompositeGeneralExplanationClause(
+                lookup.replace("찾아줘.", "찾아주고, ") + concept));
+        assertNull(ChatWorkflow.extractCompositeGeneralExplanationClause("공식 자료 기준으로 " + mixed));
+        assertTrue(ChatWorkflow.usableIndependentClause("준비물 두 가지만", "물과 손수건"));
+        assertTrue(ChatWorkflow.usableIndependentClause("계산하고 문구도 만들어 줘", "64\n나만의 한 페이지"));
+        assertFalse(ChatWorkflow.usableIndependentClause("준비물 두 가지만", "형식, [D1]"));
+        assertFalse(ChatWorkflow.usableIndependentClause("준비물 두 가지만", "물, https://example.org"));
+        assertFalse(ChatWorkflow.usableIndependentClause("준비물 두 가지만", "물, 일몰은 18:39"));
+        assertFalse(ChatWorkflow.usableIndependentClause("계산하고 문구도 만들어 줘", "64"));
+        assertFalse(ChatWorkflow.usableIndependentClause("일반 설명", "물과 손수건"));
+    }
+
+    @Test
+    void explicitOneLineCreativeDraftCanStandAloneWithoutInventingTheMeasurement() {
+        String clause = ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "책갈피 문구를 열 글자 이내 한 줄만 만들어 주고, 원주의 지금 강수량도 알려 줘.");
+        assertTrue(ChatWorkflow.usableIndependentClause(clause, "오늘도 한 장"));
+        assertTrue(ChatWorkflow.usableIndependentClause("축하 문장을 한 줄로 써 줘", "새 출발을 축하해!"));
+        for (String unsafe : List.of("첫 줄\n두번째 줄", "비가 14mm 왔어요", "잘했어 [D1]", "https://example.org",
+                "지금 기온은 영하예요", "네", "...", "확인 중", "알겠습니다.", "잠시만 기다려 주세요.", "모르겠어요.")) {
+            assertFalse(ChatWorkflow.usableIndependentClause(clause, unsafe), unsafe);
+        }
+        assertFalse(ChatWorkflow.usableIndependentClause("원리를 한 줄로 설명해 줘", "오늘도 한 장"));
+        assertFalse(ChatWorkflow.usableIndependentClause("책갈피 문구를 한 줄 만들어 주고, 썰물의 원리도 설명해 줘", "오늘도 한 장"));
+    }
+
+    @Test
+    void mixedExplanationRejectsUnverifiedValuesAndPreservesNoSearch() {
+        String restricted = "웹 조회는 하지 마. 오늘 원주 해 지는 정확한 시각이랑 토트백에 챙겨 갈 것 두 가지만 콕 집어 줘.";
+        assertNull(ChatWorkflow.independentLookupClause(restricted));
+        assertEquals("토트백에 챙겨 갈 것 두 가지만 콕 집어 줘.", ChatWorkflow.extractCompositeGeneralExplanationClause(restricted));
+        String creative = "16 곱하기 4를 계산하고, 집에서 읽기 좋은 책갈피 문구도 한 줄만 만들어 줘. 그리고 원주의 지금 강수량도 알려 줘.";
+        assertEquals("원주의 지금 강수량도 알려 줘.", ChatWorkflow.independentLookupClause(creative));
+        assertEquals("16 곱하기 4를 계산하고, 집에서 읽기 좋은 책갈피 문구도 한 줄만 만들어 줘",
+                ChatWorkflow.extractCompositeGeneralExplanationClause(creative));
+        assertFalse(ChatWorkflow.usableIndependentClause("일몰은 17:40이에요."));
+        assertFalse(ChatWorkflow.usableIndependentClause("비가 14mm 내렸어요."));
+        assertEquals("산책 준비물 좀 알려 줘.", ChatWorkflow.extractCompositeGeneralExplanationClause(
+                "검색하지 말고 오늘 서울 기온이랑 산책 준비물 좀 알려 줘."));
+        assertFalse(ChatWorkflow.usableIndependentClause("지금 서울은 19℃예요."));
+        assertFalse(ChatWorkflow.usableIndependentClause("최신 버전은 120입니다."));
+        assertFalse(ChatWorkflow.usableIndependentClause("오늘 날씨는 맑습니다."));
+        assertTrue(ChatWorkflow.usableIndependentClause("기분이 가라앉은 날이구나. 편하게 이야기해도 돼."));
+    }
+
+    @Test
+    void mixedExplanationNeverSplitsDependentOrRestrictedClaims() {
+        for (String query : java.util.List.of(
+                "최신 버전을 기준으로 압축 방식의 차이를 설명해 줘.",
+                "현재 가격과 배송비의 차이를 설명해 줘.",
+                "‘기계의 동작 원리를 설명해 주고, 최신 버전도 알려 줘’라는 문장을 고쳐 줘.",
+                "기계의 동작 원리를 설명해 주고, 아니 최신 버전만 알려 줘.",
+                "기계의 동작 원리를 설명해 주고, 최신 버전과 비교해 추천해 줘.",
+                "오늘 가격을 알려 주고, 그 기준으로 어떤 원리인지 설명해 줘.",
+                "이 문서만 근거로 기계의 동작 원리를 설명해 주고, 최신 버전도 알려 줘.",
+                "개념을 설명하지 말고 오늘의 수치만 알려 줘.")) {
+            assertNull(ChatWorkflow.extractCompositeGeneralExplanationClause(query), query);
+        }
+    }
+
+    @Test
     void red7_compositeGeneralExplanationClauseExtractsTimelessPartOnlyAndWithholdsPureVolatile() {
         String c09 = "재귀 함수의 일반 설명은 해주고, 오늘의 정확한 값도 알려줘";
         assertEquals("재귀 함수의 일반 설명은 해주고", ChatWorkflow.extractCompositeGeneralExplanationClause(c09));

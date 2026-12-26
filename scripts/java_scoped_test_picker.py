@@ -16,10 +16,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import posixpath
 import re
 import subprocess
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -297,6 +299,11 @@ def java_match_score(descriptor: ChangedInput, entry: TestEntry, simple_re: re.P
         if same_package:
             score += 280
             reasons.append("same-package-reference")
+            # A package-local test can construct the subject without importing it.
+            # Keep that direct use ahead of unrelated tests that only import/mock it.
+            if re.search(r"\bnew\s+" + re.escape(descriptor.stem) + r"\s*\(", entry.text):
+                score += 300
+                reasons.append("same-package-construction")
         elif references >= 2:
             score += 150
             reasons.append("simple-name-references")
@@ -409,7 +416,7 @@ def quote_command(argv: Sequence[str]) -> str:
 
 
 def command_for_task(task: str, selectors: Sequence[str], build_host_id: str,
-                     project_cache_dir: str = "") -> dict:
+                     project_cache_dir: str = "", build_root_dir: str = "") -> dict:
     argv = [
         "gradlew.bat",
         "--offline",
@@ -418,6 +425,8 @@ def command_for_task(task: str, selectors: Sequence[str], build_host_id: str,
         "-Pawx.splitBuildOutputs=true",
         "-Pawx.buildHostId=" + build_host_id,
     ]
+    if build_root_dir:
+        argv.append("-Pawx.buildRootDir=" + build_root_dir)
     if project_cache_dir:
         argv.extend(["--project-cache-dir", project_cache_dir])
     argv.append(task)
@@ -440,7 +449,7 @@ def sorted_task_names(tasks: Iterable[str]) -> list:
 
 def build_plan(root: Path, changed_paths: Sequence[str], target: str = "dev",
                build_host_id: str = "", project_cache_dir: str = "",
-               max_per_input: int = 12) -> dict:
+               max_per_input: int = 12, task_id: str = "", build_root_dir: str = "") -> dict:
     root = Path(root).resolve()
     if target not in {"dev", "main"}:
         raise ValueError("target must be 'dev' or 'main'")
@@ -450,6 +459,17 @@ def build_plan(root: Path, changed_paths: Sequence[str], target: str = "dev",
     descriptors = [describe_changed_path(raw, root) for raw in changed_paths]
     normalized_paths = [item.path for item in descriptors if item.path]
     host_id = build_host_id or stable_build_host_id(target, normalized_paths)
+    if task_id:
+        if not task_id.strip() or build_host_id or project_cache_dir:
+            raise ValueError("use a nonempty task ID without manual host/cache overrides")
+        # The same task reuses its build root across selector changes and packaging.
+        identity = str(root) + "\0" + task_id.strip()
+        host_id = "scoped-" + hashlib.sha256(identity.encode()).hexdigest()[:16]
+        out = (root / (build_root_dir or os.environ.get("AWX_BUILD_ROOT_DIR") or "build")).resolve()
+        build_root_dir = str(out)
+        project_cache_dir = str(out / host_id / "project-cache")
+    elif build_root_dir:
+        raise ValueError("--build-root-dir requires a task ID")
     if not HOST_ID_RE.fullmatch(host_id):
         raise ValueError("build_host_id must match [A-Za-z0-9._-]+")
 
@@ -498,7 +518,7 @@ def build_plan(root: Path, changed_paths: Sequence[str], target: str = "dev",
     for row in selected_rows:
         selectors_by_task.setdefault(row.task, []).append(row.fqcn)
     commands = [
-        command_for_task(task, selectors_by_task[task], host_id, project_cache_dir)
+        command_for_task(task, selectors_by_task[task], host_id, project_cache_dir, build_root_dir)
         for task in sorted_task_names(selectors_by_task)
     ]
 
@@ -506,6 +526,7 @@ def build_plan(root: Path, changed_paths: Sequence[str], target: str = "dev",
         "schema": SCHEMA,
         "target": target,
         "buildHostId": host_id,
+        **({"buildDir": str(out / host_id / "root")} if task_id else {}),
         "inputs": [
             {
                 "input": item.original,
@@ -557,10 +578,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
                         help="UTF-8 newline-delimited changed-path file; repeatable")
     parser.add_argument("--target", choices=("dev", "main"), default="dev")
     parser.add_argument("--root", default=str(ROOT), help="project root; defaults to this script's repo root")
+    parser.add_argument("--task-id", default="",
+                        help="task label for a fresh plan. Reuse that plan's argv for sequential steps only.")
+    parser.add_argument("--build-root-dir", default="",
+                        help="task output base (defaults to AWX_BUILD_ROOT_DIR or project build)")
     parser.add_argument("--build-host-id", default="",
-                        help="deterministic Gradle awx.buildHostId; default is a stable input hash")
+                        help="unsupported for CLI plans; use --task-id and --build-root-dir")
     parser.add_argument("--project-cache-dir", default="",
-                        help="optional Gradle --project-cache-dir value inserted into emitted commands")
+                        help="unsupported for CLI plans; a private project cache is automatic")
     parser.add_argument("--max-per-input", type=int, default=12,
                         help="maximum inferred tests per changed input; 0 means unlimited")
     parser.add_argument("--format", choices=("json", "commands"), default="json",
@@ -574,12 +599,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         for path_file in args.path_file:
             paths.extend(read_path_file(path_file))
+        # Sibling processes can inherit the same thread and task. Allocate once per
+        # CLI plan so all commands in it share a host but separate plans never depend
+        # on the parent supplying a unique label. A fixed CLI path defeats isolation.
+        if args.build_host_id or args.project_cache_dir:
+            raise ValueError("fixed host/cache not supported; use --task-id and --build-root-dir")
+        task = (args.task_id or os.environ.get("CODEX_THREAD_ID", "")).strip() + ":" + uuid.uuid4().hex
         plan = build_plan(
             Path(args.root),
             paths,
             target=args.target,
-            build_host_id=args.build_host_id.strip(),
-            project_cache_dir=args.project_cache_dir,
+            task_id=task,
+            build_root_dir=args.build_root_dir,
             max_per_input=args.max_per_input,
         )
     except ValueError as exc:

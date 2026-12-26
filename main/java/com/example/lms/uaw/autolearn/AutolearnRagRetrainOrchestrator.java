@@ -47,20 +47,13 @@ public class AutolearnRagRetrainOrchestrator {
         // - acceptedCount >= minAcceptedToTrain : ingest this verified batch.
         // - acceptedCount == 0 : occasionally probe ingest (cooldown) in case
         //   there are un-ingested samples written by other workers or delayed I/O.
-        // - 0 < acceptedCount < minAcceptedToTrain : keep accumulating; do not
-        //   retrain on tiny batches.
+        // 소량 채택 시에는 마지막 저장 확인 위치 이후의 완결된 표본만 합산한다.
         int minAcceptedToTrain = props.getRetrain().getMinAcceptedToTrain();
         int maxRunsPerDay = props.getRetrain().getMaxRunsPerDay();
         String datasetName = props.getDataset().getName();
         traceCheck(jsonl, acceptedCount, minAcceptedToTrain, maxRunsPerDay, datasetName);
 
         boolean hasNewAccepted = acceptedCount > 0;
-        if (hasNewAccepted && acceptedCount < minAcceptedToTrain) {
-            log.info("[UAW] retrain skipped: acceptedCount={} minAcceptedToTrain={}",
-                    acceptedCount, minAcceptedToTrain);
-            traceSkip("below_min_accepted");
-            return 0;
-        }
         if (!hasNewAccepted) {
             long now = System.currentTimeMillis();
             long cooldownMs = 10L * 60L * 1000L; // 10 minutes
@@ -79,6 +72,12 @@ public class AutolearnRagRetrainOrchestrator {
         if (todayTrainCount.get() >= maxRunsPerDay) {
             log.info("[UAW] reached retrain daily cap={}", maxRunsPerDay);
             traceSkip("daily_cap");
+            return 0;
+        }
+
+        if (hasNewAccepted && acceptedCount < minAcceptedToTrain
+                && !ingestService.hasPendingBatch(jsonl, minAcceptedToTrain, token)) {
+            traceSkip("below_min_accepted");
             return 0;
         }
 

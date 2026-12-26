@@ -21,7 +21,9 @@ temporary server on a leased port block, so verification never touches productio
   - Prints a JSON summary on stdout. Exit 0 ok / 2 usage / 3 lease-or-exists / 4 git / 5 snapshot.
 
 - `Start-TestServer.ps1 -Agent <a> -Task <t> [-Mode bootRun|classes] [-TimeoutSec 600]`
-  - Ports come from the lease (`.awx-worktree.json` `portSlot` is the fallback).
+  - The worktree owner and slot must match one current lease. Stale metadata cannot reserve ports.
+    An exclusive handle on `var/test-server/start.lock` blocks concurrent starts in the same worktree.
+    The handle closes on exit. The file can remain in place.
     Any port in 18180-18199 is refused; busy ports refuse too.
   - Child env: `AWX_WORKTREE=wt-<a>-<t>`, `AWX_AGENT`, `AWX_SPLIT_BUILD_OUTPUTS=1`,
     `AWX_BUILD_HOST_ID=wt-<a>-<t>`, `GRADLE_USER_HOME=C:\Users\nninn\.gradle-awx-rag-launcher`.
@@ -34,7 +36,7 @@ temporary server on a leased port block, so verification never touches productio
     `gradlew.bat ... classes` then `awxWriteRuntimeCp` (an ad-hoc init-script task
     in `var\test-server\print-runtime-cp.init.gradle`) writes the resolved runtime
     classpath to `runtime-cp.txt`; the server then runs detached via
-    `java @java-args.txt` (argfile keeps the classpath under the cmd 8191-char limit).
+    `java @<runId>.args` using only the Gradle runtime classpath for that build.
   - App args (both modes): `--spring.profiles.active=local,meta-display
     --local-llm.enabled=false --local-llm.autostart=false --awx.runtime.no-gpu=true
     --awx.runtime.role=dev --awx.runtime.run-id=dbgiso-<a>-<t> --server.port=<p>

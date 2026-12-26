@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from devin_fleet_legacy_manifest import partition_workers, worker_decision
 
 
 def observe_verified_tickets(store, ticket_ids):
@@ -170,9 +171,10 @@ def _release_binding(worker, store, devin_sub, fleet):
 def release_terminal_workers(doc, by_id, dry_run, devin_sub, fleet):
     import devin_fleet_parallel_ext as pext
     from devin_fleet_progress import fleet_status, unregistered_acceptance
-    released, still_open = [], []
+    workers, deferred = partition_workers(doc["workers"])
+    released, still_open = [], [worker["worker"] for worker in deferred]
     store = doc.get("store") or str(fleet.DEFAULT_STORE)
-    for w in doc["workers"]:
+    for w in workers:
         s = fleet_status(w, by_id.get(w.get("run_id"), {}))
         native = by_id.get(w.get("run_id"))
         if native:
@@ -357,13 +359,6 @@ def final_digest(doc, rollup, decisions, counts, ok, statuses=None):
     return dict(digest, **flags, decisions=decisions, counts=counts, reallocation=realloc, nonDoneActions=actions,
                 held=[r["worker"] for r in decisions if r["decision"] == "HELD"],
                 finalizationStatus="FINALIZED" if ok else "INCOMPLETE")
-
-
-def worker_decision(worker, decision):
-    return {"worker": worker["worker"], "decision": decision, "usageStatus": "unobserved",
-            "run_id": worker.get("run_id"), "resultSha256": worker.get("resultSha256"),
-            "modelSeen": worker.get("modelSeen"), "reason": worker.get("blockerReason"),
-            **({"toolRoute": worker["toolRoute"]} if "toolRoute" in worker else {})}
 
 
 def _project_rollup(doc, rollup, decisions, counts):

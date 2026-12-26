@@ -79,12 +79,12 @@ def _current_role_models(path: Path) -> tuple[str, set[str]]:
 
 def _role_routes(tasks: list[dict[str, Any]], catalog_path: Path) -> dict[str, Any]:
     catalog_status, raw_available = _current_role_models(catalog_path)
-    available = {m for m in raw_available if not native_model_excluded(m, f"agy:{m}")}
+    available = set(raw_available)
     rows = []
     for index, raw in enumerate(tasks):
         task = TaskDescriptor.normalize(raw, index)
         managed = raw.get("model") or managed_model_id()
-        if managed in ("auto", "default") or native_model_excluded(str(managed), f"agy:{managed}"):
+        if managed in ("auto", "default"):
             managed = managed_model_id()
         triage = next((model for model in _TRIAGE_MODELS if model in available), managed)
         needs_architect = task.difficulty == "high" or task.repeated_failures > 0
@@ -108,7 +108,7 @@ def _sha16(obj: Any) -> str:
 
 
 def _default_profiles(primary_model: str) -> dict[str, AgentCapabilityProfile]:
-    if not primary_model or native_model_excluded(str(primary_model), f"agy:{primary_model}"):
+    if not primary_model:
         primary_model = managed_model_id()
     return {
         f"devin:{primary_model}": AgentCapabilityProfile(
@@ -122,6 +122,12 @@ def _default_profiles(primary_model: str) -> dict[str, AgentCapabilityProfile]:
             role_archetype="judge", alpha=4.0, beta=1.0, cooldown_alpha=5.0, cooldown_beta=1.0,
             dur_p50_sec=360.0, dur_p90_sec=750.0, tokens_mean=850_000.0, effective_n=3.0,
             stats={"attack": 86.0, "burst": 82.0, "defense": 88.0, "synergy": 72.0, "support": 65.0},
+        ),
+        "agy:gemini-4-neon-xhigh": AgentCapabilityProfile(
+            agent_id="agy:gemini-4-neon-xhigh", agent_family="agy", model="gemini-4-neon-xhigh",
+            role_archetype="commander", alpha=4.5, beta=1.0, cooldown_alpha=5.5, cooldown_beta=1.0,
+            dur_p50_sec=170.0, dur_p90_sec=340.0, tokens_mean=240_000.0, effective_n=3.0,
+            stats={"attack": 85.0, "support": 82.0, "attack_speed": 74.0, "synergy": 88.0, "defense": 84.0},
         ),
         "agy:gemini-4-carbon-high": AgentCapabilityProfile(
             agent_id="agy:gemini-4-carbon-high", agent_family="agy", model="gemini-4-carbon-high",
@@ -144,10 +150,7 @@ def _load_profiles_map(store_path: Path | None, primary_model: str) -> dict[str,
         store = CapabilityStore(store_path=Path(store_path))
         for profile in store.all_profiles():
             if (profile.task_class == "all"
-                    and not adaptive_allocator.is_placeholder_model(profile.model)
-                    and not native_model_excluded(
-                        profile.agent_id, profile.model, f"agy:{profile.model}", f"{profile.agent_family}:{profile.model}"
-                    )):
+                    and not adaptive_allocator.is_placeholder_model(profile.model)):
                 profs[profile.agent_id] = profile
     return profs
 
@@ -553,10 +556,7 @@ def emit_capability_prescriptions(obs: list[TelemetryObservation]) -> list[dict[
             "evidenceIds": ev_ids, "sessionIds": sess_ids, "controlHash": ctrl_h, "canaryHash": can_h,
             "primaryMetric": "token_efficiency", "explicitCorrection": explicit, "score": round(1.8 + loop_rate, 3),
         })
-    eligible = [
-        o for o in obs
-        if not native_model_excluded(o.agent_id, o.model, f"agy:{o.model}", f"{o.source_kind}:{o.model}")
-    ]
+    eligible = list(obs)
     if len(eligible) >= 3:
         proposals.append(_capability_memory_note(eligible))
     return proposals

@@ -14,27 +14,29 @@ import stat
 from typing import Any
 
 COMMANDER_THRESHOLD_PCT = 30
+NEON = "gemini-4-neon"
 CARBON = "gemini-4-carbon"
 HYDROGEN = "gemini-4-hydrogen"
 CODEX_SOL = "gpt-6.2-sol"
-NEON_EXCLUDED_TAG = "excluded:neon"
+NEON_EXCLUDED_TAG = "excluded:neon"  # Legacy export only; Neon is no longer excluded as of 2026-12-24.
 HYDROGEN_SOFT_BUDGET_RATIO = 0.25
 STANDING_DEFAULT_SOL = 2
 STANDING_RESERVED_VERIFIER = 1
 CAMPAIGN_MAX_SOL = 5
 STANDING_MAX_DEVIN = 20
 OBSERVATION_SOURCES = ("official-usage", "official-picker", "local-receipt")
+EXEC_PROFILE_NEON = "NEON_ACTIVE_DEV"
 EXEC_PROFILE_CARBON = "CARBON_ACTIVE_DEV"
 EXEC_PROFILE_HYDROGEN = "HYDROGEN_ORCHESTRATOR"
 EXEC_PROFILE_UNIDENTIFIED = "UNIDENTIFIED_EXPLICIT_REQUIRED"
-EXEC_PROFILE_NEON_BLOCKED = "NEON_EXCLUDED"
+EXEC_PROFILE_NEON_BLOCKED = "NEON_EXCLUDED"  # Legacy export only.
 DEFAULT_MODEL_POLICY_CONFIG = Path("configs/agy-model-policy.json")
-_VALID_EXPLICIT_FALLBACKS = frozenset({"auto", "carbon", "hydrogen"})
+_VALID_EXPLICIT_FALLBACKS = frozenset({"auto", "neon", "carbon", "hydrogen"})
 _NEON_NON_MODEL_SUFFIX = r"postgres|postgresql|db|database|sql|serverless|pool|branch|tech|driver|storage"
-_EXCLUDED_NATIVE_MODEL = re.compile(
-    r"(?:^|[:/\s])gemini[-_ ]4[-_ ]neon(?:$|[-_ .(\s])"
+_NEON_MODEL_RE = re.compile(
+    rf"(?:^|[:/\s])gemini[-_ ]4[-_ ]neon(?![-_ .:/](?:{_NEON_NON_MODEL_SUFFIX})(?:$|[-_ ./)\s]))(?:$|[-_ .(\s])"
     rf"|(?:^|[:/\s])(?:(?:agy|antigravity|google|gemini):)*neon"
-    rf"(?![-_ .:/](?:{_NEON_NON_MODEL_SUFFIX})(?:$|[-_ .)\s]))"
+    rf"(?![-_ .:/](?:{_NEON_NON_MODEL_SUFFIX})(?:$|[-_ ./)\s]))"
     r"(?:$|[-_ .(\s])",
     re.IGNORECASE,
 )
@@ -48,19 +50,22 @@ _MODEL_SELECTION_RE = re.compile(
 
 
 def native_model_excluded(*identifiers: str) -> bool:
-    """Match retired native Gemini Neon model IDs across all 5 paths without matching neon-postgres."""
-    return any(_EXCLUDED_NATIVE_MODEL.search(str(value or "").strip()) for value in identifiers)
+    """Neon exclusion was revoked on 2026-12-24 KST; no native Gemini model is policy-excluded."""
+    return False
+
+
+def is_neon_model_identifier(*identifiers: str) -> bool:
+    """Match native Gemini Neon model IDs/labels without matching neon-postgres."""
+    return any(_NEON_MODEL_RE.search(str(value or "").strip()) for value in identifiers)
 
 
 def normalize_native_model_selection(raw: Any) -> str | None:
-    """Normalize an observed native model selection to CARBON, HYDROGEN, NEON_EXCLUDED_TAG, or None."""
+    """Normalize an observed native model selection to NEON, CARBON, HYDROGEN, or None."""
     text = str(raw or "").strip()
-    if not text or text.lower() in {"none", "auto", "default", "unknown"}:
+    if not text or text.lower() in {"none", "auto", "default", "unknown", NEON_EXCLUDED_TAG}:
         return None
-    if text.lower() == NEON_EXCLUDED_TAG:
-        return NEON_EXCLUDED_TAG
-    if native_model_excluded(text, f"agy:{text}"):
-        return NEON_EXCLUDED_TAG
+    if _NEON_MODEL_RE.search(text):
+        return NEON
     if _CARBON_MODEL_RE.search(text):
         return CARBON
     if _HYDROGEN_MODEL_RE.search(text):
@@ -258,7 +263,7 @@ def load_explicit_model_policy_config(
 
 
 def _policy_matrix_fields(exec_profile: str) -> dict[str, Any]:
-    if exec_profile == EXEC_PROFILE_CARBON:
+    if exec_profile in (EXEC_PROFILE_NEON, EXEC_PROFILE_CARBON):
         return {
             "coreRole": "direct_analysis_dev_and_command",
             "selfCompute": "active",
@@ -339,54 +344,50 @@ def resolve_model_execution_policy(
     repo_root: Path | None = None,
     explicit_policy: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve model-specific execution policy (Carbon active-dev vs Hydrogen orchestrator) without mutating user model."""
+    """Resolve model-specific execution policy (Neon/Carbon active-dev vs Hydrogen orchestrator) without mutating user model."""
     sel_norm = normalize_native_model_selection(selected_model)
     obs_norm = normalize_native_model_selection(observed_model)
     hook_norm = normalize_native_model_selection(hook_model_name)
 
-    neon_blocked = (
-        sel_norm == NEON_EXCLUDED_TAG
-        or obs_norm == NEON_EXCLUDED_TAG
-        or hook_norm == NEON_EXCLUDED_TAG
-        or native_model_excluded(str(selected_model or ""), str(observed_model or ""), str(hook_model_name or ""))
-    )
+    turn_obs = hook_norm or obs_norm
+    is_orchestrator_pair = (sel_norm in (NEON, CARBON) and turn_obs == HYDROGEN)
 
-    eff_sel = None if sel_norm == NEON_EXCLUDED_TAG else sel_norm
-    eff_obs = None if obs_norm == NEON_EXCLUDED_TAG else obs_norm
-    eff_hook = None if hook_norm == NEON_EXCLUDED_TAG else hook_norm
-    turn_obs = eff_hook or eff_obs
-    is_orchestrator_pair = (eff_sel == CARBON and turn_obs == HYDROGEN)
-
-    if neon_blocked:
-        exec_profile = EXEC_PROFILE_NEON_BLOCKED
-        active_model = NEON_EXCLUDED_TAG
-        model_identified = True
-        policy_source = "runtime_neon_excluded"
-        requires_explicit = False
-        explicit_used = False
-    elif turn_obs == HYDROGEN or (eff_hook is None and eff_sel == HYDROGEN):
+    if turn_obs == HYDROGEN or (hook_norm is None and sel_norm == HYDROGEN):
         exec_profile = EXEC_PROFILE_HYDROGEN
         active_model = HYDROGEN
         model_identified = True
         policy_source = (
             "runtime_orchestrator_hydrogen_turn"
             if is_orchestrator_pair
-            else ("runtime_hook_modelName" if eff_hook == HYDROGEN and eff_sel is None else "runtime_selected_or_observed")
+            else ("runtime_hook_modelName" if hook_norm == HYDROGEN and sel_norm is None else "runtime_selected_or_observed")
         )
         requires_explicit = False
         explicit_used = False
-    elif eff_sel == CARBON or turn_obs == CARBON:
-        exec_profile = EXEC_PROFILE_CARBON
-        active_model = CARBON
+    elif sel_norm in (NEON, CARBON):
+        exec_profile = EXEC_PROFILE_NEON if sel_norm == NEON else EXEC_PROFILE_CARBON
+        active_model = sel_norm
         model_identified = True
-        policy_source = "runtime_hook_modelName" if eff_hook == CARBON else "runtime_selected_or_observed"
+        policy_source = "runtime_hook_modelName" if hook_norm == sel_norm else "runtime_selected_or_observed"
+        requires_explicit = False
+        explicit_used = False
+    elif turn_obs in (NEON, CARBON):
+        exec_profile = EXEC_PROFILE_NEON if turn_obs == NEON else EXEC_PROFILE_CARBON
+        active_model = turn_obs
+        model_identified = True
+        policy_source = "runtime_hook_modelName" if hook_norm == turn_obs else "runtime_selected_or_observed"
         requires_explicit = False
         explicit_used = False
     else:
         cfg = load_explicit_model_policy_config(repo_root, explicit_policy=explicit_policy)
         fb = cfg["fallbackPolicy"]
         model_identified = False
-        if fb == "carbon":
+        if fb == "neon":
+            exec_profile = EXEC_PROFILE_NEON
+            active_model = NEON
+            policy_source = f"explicit_config:{cfg['source']}"
+            requires_explicit = False
+            explicit_used = True
+        elif fb == "carbon":
             exec_profile = EXEC_PROFILE_CARBON
             active_model = CARBON
             policy_source = f"explicit_config:{cfg['source']}"
@@ -408,9 +409,9 @@ def resolve_model_execution_policy(
     return {
         "executionProfile": exec_profile,
         "activeModel": active_model,
-        "plannerModel": eff_sel,
-        "observedModel": eff_obs,
-        "hookModel": eff_hook,
+        "plannerModel": sel_norm,
+        "observedModel": obs_norm,
+        "hookModel": hook_norm,
         "isOrchestratorPair": is_orchestrator_pair,
         "modelIdentified": model_identified,
         "policySource": policy_source,
@@ -430,7 +431,7 @@ def evaluate_native_policy(
     explicit_policy: str | None = None,
     now: datetime | None = None, observed_now: bool = False,
 ) -> dict[str, Any]:
-    """Resolve model selection, observed remaining quota, hysteresis, and 5-path Neon exclusion."""
+    """Resolve model selection, observed remaining quota, and hysteresis (Neon allowed since 2026-12-24)."""
     if current_commander not in ("agy", "codex"):
         raise ValueError("unknown-native-commander")
     obs = _current_observation(observation, now or datetime.now(timezone.utc), observed_now)
@@ -445,15 +446,17 @@ def evaluate_native_policy(
     )
     sel_norm = normalize_native_model_selection(raw_sel)
     obs_norm = normalize_native_model_selection(raw_obs)
-    neon_blocked = model_exec["executionProfile"] == EXEC_PROFILE_NEON_BLOCKED
-    eff_selected = None if sel_norm == NEON_EXCLUDED_TAG else sel_norm
-    eff_observed = None if obs_norm == NEON_EXCLUDED_TAG else obs_norm
-    # A Hydrogen execution hook alone does not transfer campaign custody.
-    # A current Carbon turn supersedes a prior Hydrogen selection. Without a
-    # hook the picker may be newer than the last recorded planner response.
-    active_native = CARBON if model_exec["hookModel"] == CARBON else eff_selected or eff_observed
+    # Explicit user Neon/Carbon selection wins over a conflicting hook label.
+    # A current Neon/Carbon turn supersedes a prior Hydrogen selection.
+    if sel_norm in (NEON, CARBON):
+        active_native = sel_norm
+    elif model_exec["hookModel"] in (NEON, CARBON):
+        active_native = model_exec["hookModel"]
+    else:
+        active_native = sel_norm or obs_norm
 
     remaining = _remaining_pct(obs)
+    neon_avail = obs.get("neonAvailable")
     carbon = obs.get("carbonAvailable")
     hydrogen = obs.get("hydrogenAvailable")
     exhausted = obs.get("sharedGeminiExhausted") is True or remaining == 0
@@ -462,9 +465,9 @@ def evaluate_native_policy(
     owner = current_commander
     if exhausted:
         owner, reason = "codex", "shared_gemini_exhausted"
-    elif neon_blocked:
-        owner, reason = "codex", "neon_excluded_codex_takeover"
-    elif carbon is False:
+    elif active_native == NEON and neon_avail is False:
+        owner, reason = "codex", "neon_unavailable"
+    elif active_native != NEON and carbon is False:
         owner, reason = "codex", "carbon_unavailable"
     elif active_native == HYDROGEN:
         owner = "codex"
@@ -474,31 +477,35 @@ def evaluate_native_policy(
     elif remaining < COMMANDER_THRESHOLD_PCT:
         owner, reason = "codex", "quota_below_threshold"
     elif owner == "codex":
-        if safe_boundary and carbon is True and active_native != HYDROGEN:
+        lead_available = (neon_avail is True) if active_native == NEON else (carbon is True)
+        if safe_boundary and lead_available and active_native != HYDROGEN:
             owner, reason = "agy", "quota_recovered_safe_boundary"
         else:
             reason = "retain_codex_until_safe_recovery"
     else:
         reason = "quota_above_or_at_threshold"
 
-    model = CARBON if owner == "agy" else CODEX_SOL
+    primary_native = NEON if active_native == NEON else CARBON
+    model = primary_native if owner == "agy" else CODEX_SOL
     if (
         bounded_work
         and hydrogen_allowed
-        and not neon_blocked
-        and active_native != CARBON
+        and active_native not in (NEON, CARBON)
         and (owner == "agy" or hydrogen is True or active_native == HYDROGEN)
     ):
         model = HYDROGEN
     executor_model = (
-        HYDROGEN if (bounded_work and hydrogen_allowed and not neon_blocked) else model
+        HYDROGEN if (bounded_work and hydrogen_allowed) else model
     )
     if owner == "agy":
-        operating_profile = "CARBON_LEAD"
+        operating_profile = "NEON_LEAD" if active_native == NEON else "CARBON_LEAD"
         soft_budget_ratio = 1.0
-    elif hydrogen_allowed and not neon_blocked and (
-        active_native == HYDROGEN or carbon is False
-        or (remaining is not None and 0 < remaining < COMMANDER_THRESHOLD_PCT) or bounded_work
+    elif hydrogen_allowed and (
+        active_native == HYDROGEN
+        or (active_native == NEON and neon_avail is False)
+        or (active_native != NEON and carbon is False)
+        or (remaining is not None and 0 < remaining < COMMANDER_THRESHOLD_PCT)
+        or bounded_work
     ):
         operating_profile = "HYDROGEN_SUBDEALER"
         soft_budget_ratio = HYDROGEN_SOFT_BUDGET_RATIO
@@ -513,9 +520,11 @@ def evaluate_native_policy(
         "hydrogenAllowed": hydrogen_allowed,
         "reason": reason,
         "operatingProfile": operating_profile,
-        "selectedModel": eff_selected,
-        "observedModel": eff_observed,
-        "neonExcluded": neon_blocked,
+        "selectedModel": sel_norm,
+        "observedModel": obs_norm,
+        "neonExcluded": False,
+        "modelSelectionIdentified": bool(model_exec.get("modelIdentified")),
+        "requestedModelIsFallbackDefault": bool(owner == "agy" and active_native is None and not model_exec.get("modelIdentified")),
         "agySoftBudgetRatio": soft_budget_ratio,
         "budgetAssumptionKind": "conservative_soft_estimate_observed_usage_first",
         "standingAllocation": _build_standing_allocation(owner, operating_profile, hydrogen_allowed),

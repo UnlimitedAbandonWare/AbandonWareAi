@@ -304,10 +304,7 @@ def compose_party(
     history_roi: dict[str, dict[str, float]] | None = None,
 ) -> PartyComposition:
     """Compose SINGLE_AGENT vs MULTI_STAGE_PARTY protecting burst agents from raw exploration."""
-    profiles = {
-        k: p for k, p in (profiles or {}).items()
-        if not native_model_excluded(k, p.agent_id, p.model, f"agy:{p.model}", f"{p.agent_family}:{p.model}")
-    }
+    profiles = dict(profiles or {})
     if not profiles:
         return PartyComposition(worker=task.worker, decision_mode="SINGLE_AGENT", rationale="no_profiles_available")
     qs, jprobs = queue_state or {}, jev_probs or {}

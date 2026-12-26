@@ -158,3 +158,32 @@ def test_metadata_coverage_distinguishes_marks_turns_and_unregistered_upper_boun
     assert counts["unregisteredRecentTranscriptsUpperBound"] == 1
     assert counts["projectRelevantUnregistered"] == "unknown-not-inspected"
     assert counts["read"] == 2
+
+
+def test_neon_session_model_profile_buckets(registered_sample):
+    marks, register = registered_sample
+    register(10, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-neon-xhigh",
+         "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 500, "tool_calls": []},
+    ])
+    register(11, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-neon-high",
+         "input_tokens": 80, "output_tokens": 10, "cache_read_tokens": 300, "tool_calls": []},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-hydrogen-high",
+         "input_tokens": 40, "output_tokens": 5, "cache_read_tokens": 100, "tool_calls": []},
+    ])
+    register(12, [
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-neon-high",
+         "input_tokens": 50, "output_tokens": 5, "cache_read_tokens": 100, "tool_calls": []},
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-carbon-high",
+         "input_tokens": 50, "output_tokens": 5, "cache_read_tokens": 100, "tool_calls": []},
+    ])
+    counts = analyzer.aggregate(marks, 7, 24, 524288)
+    profs = counts["session_model_profiles"]
+    assert profs["neon_only"]["sessions"] == 1
+    assert profs["mixed_neon_hydrogen"]["sessions"] == 1
+    assert profs["mixed_multi_planner"]["sessions"] == 1
+    assert profs["other"]["sessions"] == 0
+    assert profs["hydrogen_only"]["sessions"] == 0
+    assert sum(b["sessions"] for b in profs.values()) == 3
+

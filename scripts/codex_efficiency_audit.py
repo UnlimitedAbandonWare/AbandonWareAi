@@ -89,7 +89,55 @@ def _fresh_accumulator():
     }
 
 
-def select_files(sessions_dir, days, max_files):
+def _normalize_project_cwd(path_like):
+    raw = str(path_like or "").strip()
+    if not raw:
+        return ""
+    if (len(raw) >= 2 and raw[1] == ":") or "\\" in raw:
+        import ntpath
+        normed = ntpath.normpath(raw.replace("/", "\\")).replace("\\", "/")
+    else:
+        import posixpath
+        normed = posixpath.normpath(raw)
+    return normed.rstrip("/").lower()
+
+
+def _session_header_cwd(path, max_lines=16):
+    """Read ONLY session_meta.payload.cwd from rollout header without trusting turn_context or scanning bodies."""
+    try:
+        with open(path, "rb") as fh:
+            for _ in range(max_lines):
+                raw = fh.readline(65536)
+                if not raw:
+                    break
+                if not raw.strip().startswith(b"{"):
+                    continue
+                try:
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") != "session_meta":
+                    continue
+                payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+                cwd = payload.get("cwd")
+                if isinstance(cwd, str) and cwd.strip():
+                    return cwd.strip()
+    except OSError:
+        return None
+    return None
+
+
+def _matches_project_cwd(path, project_cwd_norm):
+    if not project_cwd_norm:
+        return True
+    cwd = _session_header_cwd(path)
+    if not cwd:
+        return False
+    cwd_norm = _normalize_project_cwd(cwd)
+    return cwd_norm == project_cwd_norm or cwd_norm.startswith(project_cwd_norm + "/")
+
+
+def select_files(sessions_dir, days, max_files, project_cwd=None):
     """파일명 날짜 창 안 *.jsonl 을 최신 mtime 순 --max-files 개로 자른다."""
     root = Path(sessions_dir)
     if not root.is_dir():
@@ -107,6 +155,9 @@ def select_files(sessions_dir, days, max_files):
             return 0
 
     matched.sort(key=_mtime, reverse=True)
+    if project_cwd:
+        proj_norm = _normalize_project_cwd(project_cwd)
+        matched = [p for p in matched if _matches_project_cwd(p, proj_norm)]
     return matched[:max_files], len(matched)
 
 
@@ -436,7 +487,7 @@ def _ms(seconds):
     return round(seconds * 1000, 1)
 
 
-def _read_stats_selected(sessions_dir, days, max_files):
+def _read_stats_selected(sessions_dir, days, max_files, project_cwd=None):
     """read_stats.scan(...) 의 파일 선택만 재현(내용은 읽지 않는다).
 
     -> (selected_paths, since, eligible_count, selected_count).
@@ -448,13 +499,22 @@ def _read_stats_selected(sessions_dir, days, max_files):
                          read_stats.expand_sessions([str(sessions_dir)])),
                         reverse=True)
     eligible = [(ts, path) for ts, path in candidates if since <= ts <= until]
+    if project_cwd:
+        proj_norm = _normalize_project_cwd(project_cwd)
+        eligible = [(ts, path) for ts, path in eligible if _matches_project_cwd(path, proj_norm)]
     selected = eligible[:max_files]
     return ([path for _, path in selected], since,
             len(eligible), len(selected))
 
 
-def _uaw_selected(sessions_dir, days, max_sessions):
-    return uaw._select_rollouts(uaw._observation_context(sessions_dir, days), max_sessions)
+def _uaw_selected(sessions_dir, days, max_sessions, project_cwd=None):
+    ctx = uaw._observation_context(sessions_dir, days)
+    if project_cwd:
+        proj_norm = _normalize_project_cwd(project_cwd)
+        obs, selected = uaw._select_rollouts(ctx, max_sessions=10_000)
+        selected = [(mt, p) for mt, p in selected if _matches_project_cwd(p, proj_norm)][:max_sessions]
+        return obs, selected
+    return uaw._select_rollouts(ctx, max_sessions)
 
 
 def _friction_session(path_name):
@@ -562,12 +622,14 @@ class _SinglePassCollector:
     재현한다 — 파일 내용 읽기(오픈+라인 순회)만 1회로 합친다.
     """
 
-    def __init__(self, sessions_dir, days, max_files, files, top, tail_kib):
+    def __init__(self, sessions_dir, days, max_files, files, top, tail_kib,
+                 project_cwd=None):
         self.sessions_dir = Path(sessions_dir)
         self.days = days
         self.max_files = max_files
         self.files = list(files)
         self.top = top
+        self.project_cwd = _normalize_project_cwd(project_cwd) if project_cwd else None
         self.out = _fresh_accumulator()
         self.tw = _tool_wait_state()
         self.reuse = _ExperienceReuse()
@@ -632,7 +694,8 @@ class _SinglePassCollector:
         try:
             (self.rs_paths, self.rs_since, self.rs_eligible,
              self.rs_selected_n) = _read_stats_selected(
-                self.sessions_dir, self.days, self.max_files)
+                self.sessions_dir, self.days, self.max_files,
+                project_cwd=self.project_cwd)
         except Exception as exc:
             friction._nmb_warn("read_doc_stats", exc)
             self.rs_dead = True
@@ -643,7 +706,8 @@ class _SinglePassCollector:
         # uaw selection+discovery — uaw_skill_friction 의 try/except -> degraded
         try:
             self.uaw_obs, self.uaw_selected = _uaw_selected(
-                self.sessions_dir, self.days, self.max_files)
+                self.sessions_dir, self.days, self.max_files,
+                project_cwd=self.project_cwd)
             self.uaw_skill_re, self.uaw_token_map = uaw._rollout_scan_plan(
                 self.uaw_obs["skillNames"])
         except Exception as exc:
@@ -997,7 +1061,7 @@ class _SinglePassCollector:
 
 
 def collect_single_pass(sessions_dir, days, max_files, files=None, top=10,
-                        tail_kib=DEFAULT_TAIL_KIB):
+                        tail_kib=DEFAULT_TAIL_KIB, project_cwd=None):
     """rollout JSONL 을 파일당 1회 읽어 네 집계를 동시에 산출한 ctx 반환.
 
     ctx keys: out(friction accumulator+sessions), stats(read_stats.scan 동등
@@ -1006,9 +1070,10 @@ def collect_single_pass(sessions_dir, days, max_files, files=None, top=10,
     """
     sessions_dir = Path(sessions_dir)
     if files is None:
-        files, _ = select_files(sessions_dir, days, max_files)
+        files, _ = select_files(sessions_dir, days, max_files, project_cwd=project_cwd)
     return _SinglePassCollector(sessions_dir, days, max_files,
-                                files, top, tail_kib).run()
+                                files, top, tail_kib,
+                                project_cwd=project_cwd).run()
 
 
 def collect_multi_pass(sessions_dir, days, max_files, files=None, top=10):
@@ -1042,20 +1107,31 @@ def collect_multi_pass(sessions_dir, days, max_files, files=None, top=10):
 
 
 def build_report(sessions_dir, days, max_files, top, repo_root=None,
-                 tail_kib=DEFAULT_TAIL_KIB):
+                 tail_kib=DEFAULT_TAIL_KIB, project_cwd=None):
     started = time.perf_counter()
     sessions_dir = Path(sessions_dir)
     source_id = hashlib.sha256(os.fsencode(sessions_dir.resolve())).hexdigest()[:16]
+    proj_norm = _normalize_project_cwd(project_cwd) if project_cwd else None
     report = {"schemaVersion": SCHEMA,
               "generatedAtUtc": datetime.now(timezone.utc).isoformat(),
               "sessionsDir": f"sha256:{source_id}",
-              "window": {"days": days, "maxFiles": max_files}, "errors": []}
-    files, matched = select_files(sessions_dir, days, max_files)
+              "window": {"days": days, "maxFiles": max_files},
+              "scopeIsolation": {
+                  "enabled": bool(proj_norm),
+                  "mode": "header_session_meta_cwd" if proj_norm else "disabled",
+                  "projectHash": (
+                      f"sha256:{hashlib.sha256(proj_norm.encode('utf-8')).hexdigest()[:16]}"
+                      if proj_norm else None
+                  ),
+              },
+              "errors": []}
+    files, matched = select_files(sessions_dir, days, max_files, project_cwd=proj_norm)
     report["window"]["filesMatched"] = matched
     report["window"]["filesSelected"] = len(files)
     if not sessions_dir.is_dir():
         report["errors"].append("sessions-dir-missing")
-    ctx = collect_single_pass(sessions_dir, days, max_files, files, top, tail_kib)
+    ctx = collect_single_pass(sessions_dir, days, max_files, files, top, tail_kib,
+                              project_cwd=proj_norm)
     report["coverage"] = {**ctx["coverage"], "eligible_audit_files": matched}
     out = ctx["out"]
     if ctx.get("script_refs"):
@@ -1155,6 +1231,10 @@ def main(argv=None):
                     help="per-file scan window in KiB (0 scans the whole file)")
     ap.add_argument("--top", type=int, default=10)
     ap.add_argument("--repo-root", default=str(REPO_ROOT))
+    ap.add_argument("--project-cwd", default=None,
+                    help="Keep only sessions whose header session_meta.cwd matches this directory across all collectors.")
+    ap.add_argument("--isolate-repo-root", action="store_true",
+                    help="Isolate all collectors to --repo-root via header session_meta.cwd filtering.")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--md", action="store_true")
     ap.add_argument("--out", default=None)
@@ -1168,8 +1248,10 @@ def main(argv=None):
         ap.error("--top must be 1-50")
     if args.tail_kib < 0:
         ap.error("--tail-kib must be non-negative")
+    effective_cwd = args.project_cwd or (args.repo_root if args.isolate_repo_root else None)
     report = build_report(args.sessions_dir, args.days, args.max_files,
-                          args.top, args.repo_root, args.tail_kib)
+                          args.top, args.repo_root, args.tail_kib,
+                          project_cwd=effective_cwd)
     if args.md:
         text = render_md(report)
     else:

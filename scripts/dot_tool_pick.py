@@ -539,15 +539,66 @@ TRIGGERS = [
         "id": "journal-resume",
         "keywords": ["work journal", "journal", "work_journal",
                      "journal resume", "resume journal", "저널",
-                     "journal list"],
+                     "journal list",
+                     "아까 하던 거 이어서", "하던 거 이어서", "이어서 고치고 확인해",
+                     "이어서 고쳐"],
         "intent": "journal-resume",
-        "skill": "demo1-work-ledger",
-        "primary": "python -B scripts/work_journal.py list --active",
+        "skill": "demo1-swe21-sol-orchestrator",
+        "primary": "python -X utf8 -B scripts/work_journal.py list --active",
         "fallbacks": [
-            "python -B scripts/work_journal.py status --task <id>",
+            "python -X utf8 -B scripts/work_journal.py resume --task <id>",
+            "python -X utf8 -B scripts/work_journal.py status --task <id>",
         ],
         "check": ["scripts/work_journal.py"],
-        "syntax": "work_journal.py list --active | status --task <id>  (재개 전 활성 저널 확인)",
+        "syntax": "work_journal.py list --active | resume --task <id> | status --task <id>  (재개 전 활성 저널·유효 검사 확인; 커밋 금지)",
+    },
+    {
+        "id": "readonly-progress-status",
+        "keywords": ["지금 어디까지 됐는지만 알려", "어디까지 됐는지만", "진행 상황만 알려",
+                     "상태만 알려"],
+        "intent": "readonly-progress-status",
+        "skill": "session-evidence-analysis",
+        "primary": "python -B scripts/codex_turn_start_cli.py --compact",
+        "fallbacks": [
+            "python -X utf8 -B scripts/work_journal.py list --active",
+        ],
+        "check": ["scripts/codex_turn_start_cli.py", "scripts/work_journal.py"],
+        "syntax": "codex_turn_start_cli.py --compact  (읽기 전용 진행 조회; 큐 진행·재등록 없음)",
+    },
+    {
+        "id": "vibe-delegate-execute",
+        "keywords": ["솔이랑 데빈한테 나눠서 직접 고쳐", "알아서 나눠서 고쳐", "나눠서 직접 고쳐"],
+        "intent": "vibe-delegate-execute",
+        "skill": "demo1-swe21-sol-orchestrator",
+        "primary": "python -B scripts/devin_fleet_orchestrate.py validate --plan <plan.json> --auto-route",
+        "fallbacks": [
+            "python -B scripts/agent_obs_cli.py admission",
+            "python -B scripts/agy_challenger_engine.py plan --goal \"<goal>\" --model auto",
+        ],
+        "check": ["scripts/devin_fleet_orchestrate.py", "scripts/agent_obs_cli.py"],
+        "syntax": "devin_fleet_orchestrate.py validate --plan <plan.json> --auto-route  (독립 과제 배정·회수·통합; 지시서 작성만 요청 시 devin-brief-draft)",
+    },
+    {
+        "id": "vibe-stalled-recovery",
+        "keywords": ["작업이 멈췄어", "작업 멈췄어", "결과 회수가 안 돼"],
+        "intent": "vibe-stalled-recovery",
+        "skill": "scoped-blocker-recovery",
+        "primary": "python -B scripts/agent_obs_cli.py summary",
+        "fallbacks": [
+            "python -X utf8 -B scripts/work_journal.py list --active",
+        ],
+        "check": ["scripts/agent_obs_cli.py", "scripts/work_journal.py"],
+        "syntax": "agent_obs_cli.py summary  (등록 대기·실행 중·로컬 대기 만료·제공자 거절·완료 후 미수신 구분)",
+    },
+    {
+        "id": "vibe-stop-halt",
+        "keywords": ["re:^\\s*그만[.!\\s]*$", "re:(?:^|[.!?…;\\n,])\\s*(?:아니(?:요)?,?\\s*)?그만[.!\\s]*$", "새 배정 중단", "작업 중단"],
+        "intent": "vibe-stop-halt",
+        "skill": "demo1-goal-complete-stop",
+        "primary": "",
+        "fallbacks": [],
+        "check": [],
+        "syntax": "새 배정·편집 중단 (중지 요청과 실제 취소 완료를 구분해 보고)",
     },
     {
         "id": "oauth-check",
@@ -940,7 +991,8 @@ TRIGGERS = [
     {
         "id": "skill-doctor",
         "keywords": ["skill doctor", "antigravity skill", "스킬 감사",
-                     "skill audit", "antigravity_skill_doctor", "스킬 점검"],
+                     "skill audit", "antigravity_skill_doctor", "스킬 점검",
+                     "도구가 있는데 안 불러와져", "안 불러와져", "스킬 인식이 안 돼"],
         "intent": "skill-doctor",
         "skill": None,
         "primary": "python -B scripts/antigravity_skill_doctor.py --json",
@@ -948,7 +1000,7 @@ TRIGGERS = [
             "python -B scripts/antigravity_skill_doctor.py --scope workspace",
         ],
         "check": ["scripts/antigravity_skill_doctor.py"],
-        "syntax": "antigravity_skill_doctor.py [--scope all|workspace|global] [--json]  (SKILL.md frontmatter/이름 규격 감사, --json은 exit 0 고정)",
+        "syntax": "antigravity_skill_doctor.py [--scope all|workspace|global] [--json] [--strict]  (저장 위치·발견·동명 우선순위 감사)",
     },
     {
         "id": "dot-trace",
@@ -1356,6 +1408,7 @@ TRIGGERS = [
         "intent": "session-friction-audit",
         "skill": "demo1-session-friction-audit",
         "primary": ("python -B scripts/codex_efficiency_audit.py "
+                    "--sessions-dir \"<project-session-dir>\" --isolate-repo-root "
                     "--days <N> --json"),
         "fallbacks": [
             "python -B scripts/codex_session_friction.py --days <N> --tool-summary --incremental --pretty",
@@ -1364,9 +1417,8 @@ TRIGGERS = [
         "check": ["scripts/codex_efficiency_audit.py",
                   "scripts/codex_session_friction.py",
                   "scripts/codex_session_read_stats.py"],
-        "syntax": ("codex_efficiency_audit.py [--days N] [--json --out f] "
-                   "(세션 마찰·효율·읽기 지표 1회 bounded 감사 — 반복 루프·폴링 "
-                   "금지, 집계 수치만 보고)"),
+        "syntax": ("codex_efficiency_audit.py --sessions-dir <dir> --isolate-repo-root [--days N] [--json --out f] "
+                   "(프로젝트 격리 1회 bounded 감사 — 반복 루프·폴링 금지, 집계 수치만 보고)"),
     },
     {
         "id": "git-readonly-safe",
@@ -1590,7 +1642,9 @@ RECIPES = {
                     "var/verified/<label> -- <command>"),
         "why": "검증 명령 1개 + 신선 JUnit 증거 보존 — exit code 그대로 통과",
         "fallbacks": ["python -B scripts/run_verified_command.py status "
-                      "--output var/verified/<label>"],
+                      "--output var/verified/<label>",
+                      "python -B scripts/run_verified_command.py reference --output var/verified/<label> "
+                      "--evidence-context <current-inputs.json> --receipt-sha256 <original-sha256>"],
     },
     "brief-check": {
         "aliases": ["brief", "brief-lint", "lint-brief", "devin-lint",
@@ -3504,6 +3558,33 @@ def _uaw_reweight(root: Path, scored, cached_only: bool = False):
         return scored, None
 
 
+_VIBE_KOREAN_ARBITER_RANK = {
+    "vibe-stop-halt": 500,
+    "readonly-progress-status": 400,
+    "brief-check": 300,
+    "vibe-delegate-execute": 200,
+    "journal-resume": 100,
+}
+
+
+_DIRECTIVE_ONLY_RE = re.compile(r"지시서\s*만|지시서(?:만|를)?\s*(?:써\s*(?:주|줘)|작성)")
+
+
+def _vibe_korean_arbiter(scored, text: str = ""):
+    """Apply stop > readonly-status > directive-only > delegate-execute > resume when competing Korean intents co-match."""
+    ids = {e["id"] for _, _, e in scored}
+    if text and _DIRECTIVE_ONLY_RE.search(text) and not (ids & {"vibe-stop-halt", "readonly-progress-status"}):
+        scored = [item for item in scored if item[2]["id"] not in {"vibe-delegate-execute", "journal-resume"}]
+    ranks = [_VIBE_KOREAN_ARBITER_RANK[e["id"]] for _, _, e in scored if e["id"] in _VIBE_KOREAN_ARBITER_RANK]
+    if len(ranks) < 2:
+        return scored
+    top = max(ranks)
+    return [
+        item for item in scored
+        if item[2]["id"] not in _VIBE_KOREAN_ARBITER_RANK or _VIBE_KOREAN_ARBITER_RANK[item[2]["id"]] == top
+    ]
+
+
 def _git_candidates(scored, text: str, commit_denied: bool):
     ids = {entry["id"] for _, _, entry in scored}
     if commit_denied:
@@ -3702,6 +3783,7 @@ def pick(root: Path, ask: str, for_agent: Optional[str] = None,
             scored.append((-score, order, entry))
     scored = _git_candidates(scored, text, commit_denied)
     scored, audit_route = _analysis_candidates(root, ask, text, scored)
+    scored = _vibe_korean_arbiter(scored, text)
     scored.sort(key=lambda item: (item[0], item[1]))
     if not scored:
         # [WHY 2026-11-10] Zero-Miss Fallback: agent_tool_find 2차 탐색으로

@@ -163,6 +163,37 @@ public class TrainRagIngestService {
         }
     }
 
+    /** 처리 위치는 변경하지 않고 이번 적재 범위에서 완결된 표본만 센다. */
+    public boolean hasPendingBatch(Path jsonl, int minimum, PreemptionToken token) {
+        if (jsonl == null || !Files.isRegularFile(jsonl) || (token != null && token.shouldAbort())) return false;
+        int limit = Math.max(1, props.getRetrain().getMaxIngestLinesPerRun());
+        if (minimum <= 0 || minimum > limit) return false;
+        try (var input = Files.newByteChannel(jsonl)) {
+            long offset = loadState(Path.of(props.getRetrain().getIngestStatePath()), jsonl).offset;
+            if (offset < 0) return false;
+            input.position(offset > input.size() ? 0 : offset);
+            // 미완성 장문이 있어도 사전 점검은 1 MiB 안에서 끝낸다.
+            byte[] bytes = java.nio.channels.Channels.newInputStream(input).readNBytes(1024 * 1024);
+            int pending = 0, lines = 0, start = 0;
+            for (int i = 0; i < bytes.length && lines < limit; i++) {
+                if (bytes[i] != '\n') continue;
+                if (token != null && token.shouldAbort()) return false;
+                String line = new String(bytes, start, i - start, StandardCharsets.UTF_8);
+                start = i + 1;
+                lines++;
+                if (line.isBlank()) continue;
+                Map<String, Object> sample = parseJson(line);
+                if (sample == null || !(sample.get("answer") instanceof String answer) || answer.isBlank()
+                        || "false".equalsIgnoreCase(String.valueOf(sample.get("finalGate")).trim())
+                        || (sample.get("validation") instanceof Map<?, ?> v && !acceptedFromValidation(v))) continue;
+                if (++pending >= minimum) return true;
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            log.debug("[UAW] pending batch check unavailable");
+        }
+        return false;
+    }
+
     public IngestOutcome ingestNewSamplesDetailed(Path jsonlPath, String datasetName, PreemptionToken token) {
         IngestCounters counters = new IngestCounters();
         if (jsonlPath == null || !Files.exists(jsonlPath)) {
@@ -231,7 +262,7 @@ public class TrainRagIngestService {
                 }
 
                 Map<String, Object> m = parseJson(line);
-                if (m.isEmpty()) {
+                if (m == null || m.isEmpty()) {
                     counters.skippedInvalidLines++;
                     continue;
                 }

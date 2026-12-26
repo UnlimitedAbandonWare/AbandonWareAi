@@ -16,6 +16,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -583,6 +584,10 @@ def execute_plan(plan: dict, *, runner: Callable | None = None,
             statuses[action_id] = "failed"
             failed += 1
             continue
+        if action_id == "chat-patch-verify-cycle-main":
+            # Plans can be executed more than once. Allocate the cache at dispatch.
+            cache = root / "var/chat-vibe-refresh/project-caches" / uuid.uuid4().hex
+            command.extend(("--project-cache-dir", str(cache)))
         if action.get("inputFrom") and selectors:
             flag = str(action["inputFrom"].get("argvFlag") or "--test")
             for selector in selectors:

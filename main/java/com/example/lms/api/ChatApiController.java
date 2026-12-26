@@ -392,9 +392,15 @@ public class ChatApiController {
         return false;
     }
 
+    // Only a subjectless request can inherit the previous user's explanatory question.
+    private static final java.util.regex.Pattern EVIDENCE_ONLY_FOLLOW_UP = java.util.regex.Pattern.compile(
+            "^(?:(?:그거|그걸|그 내용)(?:을|를)?\\s*)?(?:공식|1차|일차)\\s*(?:자료|문서|원문|출처|근거)"
+                    + "(?:로|에서|를|도)?\\s*(?:확인해|검증해|찾아|보여|알려)\\s*(?:줘|주세요)[.!?]*$");
+
     private static boolean isResearchFollowUp(String query) {
         return query != null && query.length() <= 240
-                && (RESEARCH_FOLLOW_UP_ACTION.matcher(query).find()
+                && (EVIDENCE_ONLY_FOLLOW_UP.matcher(query.strip()).matches()
+                        || RESEARCH_FOLLOW_UP_ACTION.matcher(query).find()
                         || RESEARCH_SUBSET_COUNT.matcher(query.strip()).matches()
                         || RESEARCH_SOURCE_COMPARISON.matcher(query.strip()).matches())
                 && !FollowUpTopicCarryoverHelper.startsNewTopic(query)
@@ -450,6 +456,13 @@ public class ChatApiController {
             String prior = turn.content();
             if (prior == null || prior.isBlank() || prior.strip().equals(query.strip())) continue;
             if (FollowUpTopicCarryoverHelper.startsNewTopic(prior)) return null;
+            if (EVIDENCE_ONLY_FOLLOW_UP.matcher(current).matches()) {
+                if (prior.length() > 180 || RequestedSourceUrl.fromQuery(prior) != null
+                        || SensitiveTopicDetector.isSensitiveText(prior)
+                        || com.example.lms.service.guard.PIISanitizer.containsPrivateData(prior)
+                        || !SearchDecisionService.isStableExplanationSeed(prior)) return null;
+                return prior.strip().split("(?<=[?？])\\s+", 2)[0] + " " + current;
+            }
             if (isResearchSeed(prior)) {
                 return followUps.stream().allMatch(message -> researchRefersTo(message, prior))
                         ? continuedResearchScope(prior.strip(), followUps) : null;
@@ -660,6 +673,10 @@ public class ChatApiController {
         String raw = query == null ? "" : query;
         TraceStore.put("chat.search.providerQuery.identityLookup", null);
         TraceStore.putInternal("web.publicLight.identityAnchor", null);
+        String weather = com.example.lms.gptsearch.decision.ConstraintRoutingResolver.mixedWeatherRetrievalQuery(raw);
+        if (weather != null) return weather;
+        String lookup = ChatWorkflow.independentLookupClause(raw);
+        if (lookup != null) return lookup;
         java.util.regex.Matcher prefix = SEARCH_PROBE_PREFIX.matcher(raw);
         if (!prefix.find()) {
             var correction = com.example.lms.util.QueryTypeHeuristics.explicitSubjectCorrection(raw);
@@ -8758,7 +8775,16 @@ public class ChatApiController {
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
             Boolean legacyTrace,
             @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
-            com.example.lms.dto.AnswerExecutionTrace executionTrace) {
+            com.example.lms.dto.AnswerExecutionTrace executionTrace,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+            Long traceTurnId) {
+        public MessageDto(Long turnId, String role, String content, LocalDateTime timestamp,
+                          ChatStreamEvent.ExecutionModeSnapshot executionMode,
+                          List<com.example.lms.dto.RagEvidenceMetadata> evidence,
+                          List<ChatStreamEvent.PlanStageSnapshot> planStages, Boolean legacyTrace,
+                          com.example.lms.dto.AnswerExecutionTrace executionTrace) {
+            this(turnId, role, content, timestamp, executionMode, evidence, planStages, legacyTrace, executionTrace, null);
+        }
         public MessageDto(Long turnId, String role, String content, LocalDateTime timestamp,
                           ChatStreamEvent.ExecutionModeSnapshot executionMode,
                           List<com.example.lms.dto.RagEvidenceMetadata> evidence,

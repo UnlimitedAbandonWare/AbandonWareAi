@@ -178,7 +178,8 @@ def check_preflight(root, codex_home, ask, for_agent, check_live, timeout,
                           live_url=LIVE_URL if check_live else None,
                           live_timeout=timeout, tool_pick=ask,
                           for_agent=for_agent,
-                          uaw_cached_only=uaw_cached_only)
+                          # Scoped history is collected by check_git_experience.
+                          historical_knowledge="", uaw_cached_only=uaw_cached_only)
     except Exception as exc:
         return {"status": "warn", "reason": type(exc).__name__}
     checks = rep.get("checks") or {}

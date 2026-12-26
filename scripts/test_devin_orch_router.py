@@ -8,6 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -15,7 +16,102 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import devin_fleet_orchestrate as fleet  # noqa: E402
+import devin_fleet_parallel_ext as parallel  # noqa: E402
 import devin_orch_router as router  # noqa: E402
+
+
+class RollingSubmissionTests(unittest.TestCase):
+    def _run_batches(self, *, count=20, first_duration=50.0, wall_shift=0.0,
+                     failure=None, backoff=0.0):
+        elapsed, wall_offset = 0.0, 1000.0
+        starts, sizes, submitted = [], [], []
+        tasks = [{"index": i, "worker": f"w{i}"} for i in range(count)]
+
+        def sleep(seconds):
+            nonlocal elapsed
+            self.assertGreater(seconds, 0)
+            elapsed += seconds
+
+        def delegate(group, args, cap):
+            nonlocal elapsed, wall_offset
+            starts.append(elapsed)
+            sizes.append(len(group))
+            submitted.extend(row["index"] for row in group)
+            rows = [dict(row, delegated=True, run_id=f"r{row['index']}", state="PENDING") for row in group]
+            if len(starts) == 1:
+                elapsed += first_duration
+                wall_offset += wall_shift
+                rows[0].update(failure or {})
+            return rows
+
+        governor = router._governor_mod()
+        with (mock.patch("time.monotonic", side_effect=lambda: elapsed),
+              mock.patch("time.time", side_effect=lambda: wall_offset + elapsed),
+              mock.patch.object(router, "managed_primary_model", return_value="swe-2-1-max"),
+              mock.patch.object(router, "assign_free_pool_models", side_effect=lambda group, *a, **k: (group, {})),
+              mock.patch.object(parallel, "parallel_claim_and_delegate", side_effect=delegate),
+              mock.patch.object(governor, "compute_backoff_delay", return_value={"delaySec": backoff})):
+            rows = router.rolling_parallel_launch(
+                tasks, SimpleNamespace(rolling_max_starts=8, rolling_window_sec=24.0,
+                                       queue_state={"free_ram_gb": 32.0}),
+                sleep=sleep)
+        return starts, sizes, submitted, rows
+
+    def test_late_response_does_not_collapse_next_window(self):
+        starts, sizes, submitted, rows = self._run_batches()
+        self.assertEqual(starts, [0.0, 50.0, 74.0])
+        self.assertEqual(sizes, [8, 8, 4])
+        self.assertEqual(submitted, list(range(20)))
+        self.assertEqual([row["run_id"] for row in rows], [f"r{i}" for i in range(20)])
+
+    def test_transient_backoff_begins_when_response_is_observed(self):
+        failure = {"delegated": False, "state": "FAILED", "reason": "command_timeout"}
+        starts, _, submitted, rows = self._run_batches(failure=failure, backoff=11.0)
+        self.assertEqual(starts, [0.0, 61.0, 85.0])
+        self.assertEqual(submitted, list(range(20)))
+        self.assertEqual(rows[0]["failureClass"], "LOCAL_TIMEOUT")
+        self.assertEqual(rows[0]["run_id"], "r0")
+
+    def test_short_backoff_cannot_shorten_submission_window(self):
+        failure = {"delegated": False, "state": "FAILED", "reason": "connectionreset"}
+        starts, _, _, rows = self._run_batches(first_duration=2.0, failure=failure, backoff=11.0)
+        self.assertEqual(starts, [0.0, 24.0, 48.0])
+        self.assertEqual(rows[0]["failureClass"], "NETWORK_ERROR")
+
+    def test_wall_clock_change_does_not_affect_submission_windows(self):
+        for shift in (-120.0, 120.0):
+            with self.subTest(shift=shift):
+                starts, _, _, _ = self._run_batches(first_duration=2.0, wall_shift=shift)
+                self.assertEqual(starts, [0.0, 24.0, 48.0])
+
+    def test_small_plans_submit_each_worker_once(self):
+        for count, expected_sizes in ((1, [1]), (5, [5]), (10, [8, 2])):
+            with self.subTest(count=count):
+                _, sizes, submitted, rows = self._run_batches(count=count)
+                self.assertEqual(sizes, expected_sizes)
+                self.assertEqual(submitted, list(range(count)))
+                self.assertTrue(all(row["state"] == "PENDING" for row in rows))
+
+    def test_uncertain_registration_keeps_existing_id_without_replay(self):
+        failure = {"delegated": False, "state": "DELIVERY_UNKNOWN", "reason": "registration_unknown"}
+        starts, _, submitted, rows = self._run_batches(failure=failure)
+        self.assertEqual(starts, [0.0, 50.0, 74.0])
+        self.assertEqual(submitted, list(range(20)))
+        self.assertEqual(rows[0]["run_id"], "r0")
+        self.assertEqual(rows[0]["failureClass"], "AMBIGUOUS_DELIVERY")
+        self.assertTrue(all(row["state"] == "PENDING" for row in rows[1:]))
+
+    def test_confirmed_http_stop_keeps_registered_id_and_defers_later_batches(self):
+        for status, expected in ((401, "AUTH_ERROR"), (403, "AUTH_ERROR"), (429, "RATE_LIMIT")):
+            with self.subTest(status=status):
+                failure = {"httpStatus": status, "reason": "dispatch_receipt"}
+                starts, _, submitted, rows = self._run_batches(failure=failure)
+                self.assertEqual(starts, [0.0])
+                self.assertEqual(submitted, list(range(8)))
+                self.assertEqual(rows[0]["failureClass"], expected)
+                self.assertEqual(rows[0]["run_id"], "r0")
+                self.assertTrue(rows[0]["delegated"])
+                self.assertTrue(all(row["state"] == "DEFERRED_CIRCUIT_OPEN" for row in rows[8:]))
 
 
 class RouterUnitTests(unittest.TestCase):
@@ -339,6 +435,24 @@ class PositiveToolReuseTests(unittest.TestCase):
         self.assertIsNone(by_key["other", "build_error_mine"]["successRate"])
         self.assertEqual(r["next"], {"rg": 1})
         self.assertNotIn("callId", json.dumps(rows))
+
+    def test_adopted_success_breaks_an_otherwise_identical_history_tie(self):
+        task = dict(capability="search_local", access="read-only")
+        tools = [self.candidate(id=name) for name in ("a", "b")]
+        events = [dict(toolName=t["id"], capability="search_local", event="call",
+                       sessionId="s", requestId="r", callId=str(i), ok=i < 3)
+                  for t in tools for i in range(4)]
+
+        def pick(*extra):
+            return router.resolve_tool_route(task, registry=lambda *a, **k: tools,
+                                             history={"toolEvents": events + list(extra)})["primary"]["id"]
+
+        adopted = dict(events[4], event="adopted", accepted=True)
+        self.assertEqual(pick(dict(adopted, event="recommendation")), "a")
+        self.assertEqual(pick(dict(adopted, requestId="other")), "a")
+        self.assertEqual(pick(dict(adopted, callId="3")), "a")
+        self.assertEqual(pick(adopted, adopted), "b")
+        self.assertEqual(pick(adopted, adopted, dict(adopted, toolName="a")), "a")
 
     def test_usage_is_a_tie_breaker_only_for_available_eligible_tools(self):
         tools = [self.candidate(id="a"), self.candidate(id="b")]

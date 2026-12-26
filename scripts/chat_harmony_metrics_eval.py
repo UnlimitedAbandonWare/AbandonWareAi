@@ -53,7 +53,7 @@ def norm_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.lower())
 
 
-def rate(numerator: int | float, denominator: int | float) -> float | None:
+def rate(numerator: int | float, denominator: int | float | None) -> float | None:
     if not denominator:
         return None
     return round(numerator / denominator, 4)
@@ -238,8 +238,14 @@ def load_arm(
         if total > 0:
             expected = int(total)
     attempted = arm.data.get("requestsAttempted")
-    if not finite_number(attempted):
+    # Legacy inputs omit the count. Never treat a contradictory count as a valid rate.
+    attempted_source = "requestsAttempted"
+    if "requestsAttempted" not in arm.data:
         attempted = len(rows)
+        attempted_source = "rows"
+    elif type(attempted) is not int or attempted < len(rows):
+        attempted = None
+        attempted_source = "invalid"
     status = arm.data.get("status")
     if not isinstance(status, str):
         finished = arm.data.get("finished")
@@ -249,12 +255,15 @@ def load_arm(
     if 0 < expected <= 99 and all(re.fullmatch(r"Q[0-9]{2}", value or "") for value in query_ids):
         observed = set(query_ids)
         missing = [f"Q{index:02}" for index in range(1, expected + 1) if f"Q{index:02}" not in observed]
-    partial = len(rows) < expected or status == "PARTIAL" or arm.data.get("finished") is False
+    partial = (len(rows) < expected or status == "PARTIAL" or arm.data.get("finished") is False
+               or attempted is None or attempted > len(rows))
     arm.coverage = {
         "present": True,
         "status": status,
         "rows": len(rows),
-        "attempted": int(attempted),
+        "attempted": attempted,
+        "attemptedSource": attempted_source,
+        "attemptsWithoutRows": None if attempted is None else attempted - len(rows),
         "expected": expected,
         "partial": partial,
         "missingQueryIds": missing,
@@ -567,7 +576,7 @@ def summarize_resources(path: Path | None) -> dict[str, Any]:
 def metric_valid_completion(arm: ArmData) -> dict[str, Any]:
     rows = arm.rows
     expected = arm.coverage.get("expected", EXPECTED_Q20)
-    attempted = len(rows)
+    attempted = arm.coverage["attempted"]
     answer_count = sum(1 for row in rows if answer_like(row))
     return {
         "measurementStatus": "PROXY_ONLY; pre-registered useful-claim and evidence labels are 미측정",
@@ -603,7 +612,7 @@ def metric_withholding(arm: ArmData) -> dict[str, Any]:
             "withheldWithEvidenceSignalCount": len(supported_withheld),
             "withheldWithEvidenceSignalRate": rate(len(supported_withheld), len(supported_signals)),
             "nonHighRiskWithheldCount": len(non_high_risk_withheld),
-            "nonHighRiskWithheldRateAttempted": rate(len(non_high_risk_withheld), len(arm.rows)),
+            "nonHighRiskWithheldRateAttempted": rate(len(non_high_risk_withheld), arm.coverage["attempted"]),
             "nonAnswerStateCounts": counter_dict(Counter(
                 str(signal["row"].get("releaseState")) for signal in non_high_risk_withheld
             )),
@@ -643,7 +652,7 @@ def metric_citations(arm: ArmData) -> dict[str, Any]:
     return {
         "measurementStatus": "PROXY_ONLY; URI/version/page/body/lineage verification is 미측정",
         "citationCountTotal": total,
-        "citationCountMeanAttempted": round(total / len(arm.rows), 4) if arm.rows else None,
+        "citationCountMeanAttempted": rate(total, arm.coverage["attempted"]),
         "requestsWithCitationOrPublicEvidence": present,
         "locatorPresenceProxyRate": rate(present, len(arm.rows)),
         "publicEvidenceCountTotal": public_evidence_total if public_evidence_seen else None,

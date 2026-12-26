@@ -1,6 +1,5 @@
 # Stop-TestServer.ps1 - stop only the test server recorded in <wt>\var\test-server\server.json.
-# Kills the recorded cmd wrapper, its descendant processes, and any JVM whose command line
-# carries this worktree's run-id or path. Never touches 18180-18199 or foreign processes.
+# Only this launch's wrapper and application JVM qualify. A shared path proves no ownership.
 # Exit codes: 0 ok/not-running | 2 usage/validation | 3 owner-mismatch refused | 4 still-listening
 [CmdletBinding()]
 param(
@@ -43,7 +42,7 @@ function Assert-DbgIsoPortsNotReserved([int[]]$Ports) {
     }
 }
 function Test-DbgIsoPortFree([int]$Port) {
-    return -not [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    return $Port -notin [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
 }
 function Write-DbgIsoJsonFile([string]$Path, $Value) {
     $dir = Split-Path $Path -Parent
@@ -51,29 +50,18 @@ function Write-DbgIsoJsonFile([string]$Path, $Value) {
     [IO.File]::WriteAllText($Path, ($Value | ConvertTo-Json -Depth 8), $script:DbgIsoUtf8)
 }
 function Get-DbgIsoServerStatePath([string]$Worktree) { Join-Path $Worktree 'var\test-server\server.json' }
-function Get-DbgIsoOwnedTargets([int]$RootPid, [string]$Worktree, [string]$RunId) {
-    # descendants of the recorded pid + any process whose command line names this worktree/run-id.
-    $all = @(Get-CimInstance Win32_Process)
-    $byParent = @{}
-    foreach ($p in $all) { $ppk = [int]$p.ParentProcessId; if ($byParent.ContainsKey($ppk)) { $byParent[$ppk] = @($byParent[$ppk]) + $p } else { $byParent[$ppk] = @($p) } }
-    $targets = @{}
-    $queue = @($RootPid)
-    while ($queue.Count -gt 0) {
-        $cur = $queue[0]; $queue = @($queue | Select-Object -Skip 1)
-        if (-not $byParent.ContainsKey($cur)) { continue }
-        foreach ($child in @($byParent[$cur])) {
-            $cid = [int]$child.ProcessId
-            if (-not $targets.ContainsKey($cid)) { $targets[$cid] = $child; $queue += $cid }
-        }
+function Test-DbgIsoServerJvm($Process, $Receipt) {
+    if (-not $Process -or $Process.Name -ne 'java.exe' -or -not $Receipt.runId) { return $false }
+    $started = [DateTimeOffset]::Parse($Receipt.startedUtc).UtcDateTime
+    if ($Process.CreationDate.ToUniversalTime() -lt $started) { return $false }
+    $line = [string]$Process.CommandLine
+    if ($Receipt.mode -eq 'classes') {
+        $name = if ($Receipt.runId -match '-[a-f0-9]{32}$') { "$($Receipt.runId).args" } else { 'java-args.txt' }
+        $argPath = Join-Path $Receipt.worktree "var\test-server\$name"
+        return ($line -match ('\s@"?' + [regex]::Escape($argPath) + '"?\s*$'))
     }
-    $wtMark = [regex]::Escape($Worktree)
-    $idMark = if ($RunId) { [regex]::Escape($RunId) } else { 'a^' }
-    foreach ($p in $all) {
-        $cl = [string]$p.CommandLine
-        if ($cl -and ($cl -match $wtMark -or $cl -match $idMark)) { $targets[[int]$p.ProcessId] = $p }
-    }
-    # deepest children first so the tree dies bottom-up.
-    return @($targets.Values | Sort-Object { [int]$_.ProcessId } -Descending)
+    return ($line -match ('(?:^|\s)"?--awx\.runtime\.run-id=' + [regex]::Escape($Receipt.runId) + '"?(?:\s|$)') -and
+            $line -match '\scom\.example\.lms\.LmsApplication\s')
 }
 
 # ---------- main ----------
@@ -104,13 +92,22 @@ if ($receipt.worktree -ne $wt -or $receipt.agent -ne $A -or $receipt.task -ne $T
 $killed = @()
 if ($receipt.pid) {
     $rootProc = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$receipt.pid)"
-    if ($rootProc -and [string]$rootProc.CommandLine -notmatch [regex]::Escape($wt) -and [string]$rootProc.CommandLine -notmatch 'run-server\.cmd') {
+    $cmdFile = Join-Path $wt 'var\test-server\run-server.cmd'
+    if ($rootProc -and ($rootProc.Name -ne 'cmd.exe' -or
+        $rootProc.CreationDate.ToUniversalTime() -ne [DateTimeOffset]::Parse($receipt.startedUtc).UtcDateTime -or
+        $rootProc.CommandLine -notmatch ('/c\s+"?' + [regex]::Escape($cmdFile) + '"?\s*$'))) {
         Fail 3 "recorded-pid-not-owned: $($receipt.pid)"
     }
-    foreach ($proc in (Get-DbgIsoOwnedTargets ([int]$receipt.pid) $wt ([string]$receipt.runId))) {
-        try { Stop-Process -Id ([int]$proc.ProcessId) -Force -ErrorAction Stop; $killed += [int]$proc.ProcessId } catch { }
+    $owned = @(Get-CimInstance Win32_Process -Filter "Name='java.exe'" | Where-Object { Test-DbgIsoServerJvm $_ $receipt })
+    if ($owned.Count -gt 1) { Fail 3 'ambiguous-test-server-jvm' }
+    if ($rootProc) { $owned += $rootProc }
+    foreach ($proc in $owned) {
+        $current = Get-CimInstance Win32_Process -Filter "ProcessId=$($proc.ProcessId)"
+        if (-not $current) { continue }
+        if ($current.CreationDate -ne $proc.CreationDate) { Fail 3 'test-server-pid-reused' }
+        Stop-Process -Id ([int]$proc.ProcessId) -Force -ErrorAction Stop
+        $killed += [int]$proc.ProcessId
     }
-    if ($rootProc) { try { Stop-Process -Id ([int]$receipt.pid) -Force -ErrorAction Stop; $killed += [int]$receipt.pid } catch { } }
 }
 
 $deadline = [datetime]::UtcNow.AddSeconds(30)

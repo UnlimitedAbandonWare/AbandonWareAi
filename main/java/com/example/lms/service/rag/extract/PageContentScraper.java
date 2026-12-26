@@ -114,7 +114,31 @@ public class PageContentScraper {
     }
 
     public EvidencePage fetchEvidencePage(String url, int perPageMs, boolean sectionRequested) {
-        return fetchPage(url, perPageMs, true, sectionRequested ? 1_024 * 1_024 : 256 * 1_024);
+        return fetchPage(url, perPageMs, true, sectionRequested || isNumberedStandard(url)
+                ? 1_024 * 1_024 : 256 * 1_024);
+    }
+
+    private static boolean isNumberedStandard(String url) {
+        return url != null && url.matches("(?i)https://(?:www\\.rfc-editor\\.org(?::443)?/rfc/rfc[1-9][0-9]{2,4}\\.html"
+                + "|datatracker\\.ietf\\.org(?::443)?/doc/html/rfc[1-9][0-9]{2,4})#section-[0-9]{1,4}(?:\\.[0-9]{1,4}){1,7}");
+    }
+
+    // Keep real publisher headings distinct from TOC links, navigation and adjacent claims.
+    private static String numberedStandardBody(Document doc) {
+        var page = doc.clone();
+        page.select("script, style, noscript, nav, aside, [hidden], [aria-hidden=true], [role=navigation]").remove();
+        var bodies = new java.util.LinkedHashMap<String, String>();
+        for (var section : page.select("section[id^=section-]")) {
+            String number = section.id().substring("section-".length());
+            if (!number.matches("[0-9]{1,4}(?:\\.[0-9]{1,4}){1,7}")) continue;
+            var heading = section.children().select("h2, h3, h4, h5, h6").first();
+            if (heading == null || heading.parent() != section
+                    || !heading.text().startsWith(number + ". ")) continue;
+            String body = section.children().stream().filter(el -> el.tagName().equals("p"))
+                    .map(org.jsoup.nodes.Element::text).collect(java.util.stream.Collectors.joining(" ")).strip();
+            if (!body.isEmpty()) bodies.merge(number, heading.text() + "\n" + body, (a, b) -> "");
+        }
+        return String.join("\n", bodies.values());
     }
 
     /** Select the body passage nearest the requested constructor rules, excluding a table-of-contents hit. */
@@ -347,7 +371,7 @@ public class PageContentScraper {
                 doc = response.parse();
                 break;
             }
-            String text = extractBodyText(doc);
+            String text = bindDocument && isNumberedStandard(url) ? numberedStandardBody(doc) : extractBodyText(doc);
             var passages = referenceSubject != null && sameEvidenceDocument(admittedDocument, current)
                     && remainingBudgetMillis(pageDeadlineNanos) > 0
                     ? ReferencePassageSelector.select(doc, referenceQuestion, referenceSubject)

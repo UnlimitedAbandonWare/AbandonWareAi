@@ -435,6 +435,16 @@ class RecipeTest(unittest.TestCase):
         "channel-tail": "chan.py tail",
     }
 
+    def test_verified_recipe_includes_original_pinned_reference(self):
+        code, out = run("--recipe", "verify-cmd", "--json")
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertEqual(doc["executionStatus"], "NOT_RUN")
+        self.assertIn(" status ", doc["fallbacks"][0])
+        self.assertIn(" reference ", doc["fallbacks"][1])
+        self.assertIn("--receipt-sha256", doc["fallbacks"][1])
+        self.assertIn("--evidence-context", doc["fallbacks"][1])
+
     def test_registry_covers_all_canonical_intents(self):
         for rid in self.CANONICAL:
             self.assertIn(rid, picker.RECIPES)

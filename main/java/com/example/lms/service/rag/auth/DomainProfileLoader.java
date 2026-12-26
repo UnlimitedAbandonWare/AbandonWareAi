@@ -46,6 +46,7 @@ public class DomainProfileLoader {
             "www.python.org", "peps.python.org", "docs.python.org",
             "docs.aws.amazon.com", "docs.github.com",
             "openjdk.org", "nodejs.org",
+            "www.rfc-editor.org", "datatracker.ietf.org",
             "genshin.hoyoverse.com", "blog.ko.playstation.com");
     private static final String EPIC_DEVELOPER_HOST = "dev.epicgames.com";
     private static final Pattern UNREAL_KOREAN_NAME = Pattern.compile(

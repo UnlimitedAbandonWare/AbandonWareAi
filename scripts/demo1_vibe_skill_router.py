@@ -38,6 +38,12 @@ from pathlib import Path
 import re
 import sys
 
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
+
 SCHEMA = "awx.vibe-skill-router.v1"
 DEFAULT_INDEX = ".agents/skills-intent-index.yaml"
 SKILLS_DIR = ".agents/skills"
@@ -983,6 +989,32 @@ def resolve(index, user_text, root=".", positive_stats=None):
         score = _match_count(entry.get("match"), text)
         if score:
             scored.append((score, entry))
+    # Group-scoped deterministic precedence arbitration (e.g. vibe-korean-arbiter:
+    # stop > readonly-status > directive-only > delegate-execute > resume).
+    # Intents without `precedence_group` are untouched.
+    group_max: dict[str, int] = {}
+    for _, entry in scored:
+        grp = entry.get("precedence_group")
+        if grp:
+            try:
+                rank = int(entry.get("precedence_rank") or 0)
+            except (TypeError, ValueError):
+                rank = 0
+            if grp not in group_max or rank > group_max[grp]:
+                group_max[grp] = rank
+    if group_max:
+        scored = [
+            (s, e) for s, e in scored
+            if not e.get("precedence_group")
+            or int(e.get("precedence_rank") or 0) == group_max[e["precedence_group"]]
+        ]
+    # Top-level overrides: explicit stop/halt wins over everything; readonly-status wins over non-stop intents (e.g. handoff-reply).
+    stop_hits = [(s, e) for s, e in scored if e.get("intent") == "vibe-stop-halt"]
+    readonly_hits = [(s, e) for s, e in scored if e.get("intent") == "vibe-readonly-status"]
+    if stop_hits:
+        scored = stop_hits
+    elif readonly_hits:
+        scored = readonly_hits
     # `explicit: true` intents name a gated family/flow in the user's own words;
     # any scored explicit intent outranks generic intents regardless of score
     # (e.g. "PatchDrop" must not lose to source-write's `patch` substring).

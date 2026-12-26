@@ -392,12 +392,23 @@ def read_tail(path: Path, expected: os.stat_result, limit: int, counts: dict) ->
         seg = seg_early if idx < q1 else (seg_late if idx >= q2 else None)
         count_record(line, counts, seen, pending, segment=seg, session_state=session_state)
     pmodels = counts["planner_models"]
+    has_n = any("neon" in m for m in pmodels)
     has_c = any("carbon" in m for m in pmodels)
     has_h = any("hydrogen" in m for m in pmodels)
-    bucket_name = (
-        "mixed_carbon_hydrogen" if (has_c and has_h)
-        else ("carbon_only" if has_c else ("hydrogen_only" if has_h else "other"))
-    )
+    if has_n and has_c:
+        bucket_name = "mixed_multi_planner"
+    elif has_n and has_h:
+        bucket_name = "mixed_neon_hydrogen"
+    elif has_n:
+        bucket_name = "neon_only"
+    elif has_c and has_h:
+        bucket_name = "mixed_carbon_hydrogen"
+    elif has_c:
+        bucket_name = "carbon_only"
+    elif has_h:
+        bucket_name = "hydrogen_only"
+    else:
+        bucket_name = "other"
     direct_n = sum(counts["tool_calls"].get(t, 0) for t in ("read_file", "edit_file", "write_file", "run_command"))
     mcp_n = counts["tool_calls"].get("call_mcp_tool", 0) + counts["other_tool_calls"].get("mcp_prefixed", 0)
     rep_n = sum(counts["repeated_identical_calls"].values())
@@ -454,7 +465,15 @@ def empty_counts() -> dict:
     counts["planner_models"] = {}
     counts["session_model_profiles"] = {
         k: _empty_model_profile_bucket()
-        for k in ("carbon_only", "hydrogen_only", "mixed_carbon_hydrogen", "other")
+        for k in (
+            "neon_only",
+            "mixed_neon_hydrogen",
+            "carbon_only",
+            "hydrogen_only",
+            "mixed_carbon_hydrogen",
+            "mixed_multi_planner",
+            "other",
+        )
     }
     return counts
 

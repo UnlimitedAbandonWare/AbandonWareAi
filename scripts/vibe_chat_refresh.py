@@ -332,14 +332,28 @@ def build(selectors, queue, target='dev', before_apply=None):
         turn_dir = STATE / session
         request = turn_dir / (turn + '.request.json')
         save(request, build_request)
-    if not all(re.fullmatch(r'[a-zA-Z0-9_.$]+', selector) for selector in selectors):
+    if not selectors or not all(re.fullmatch(r'[a-zA-Z0-9_.$]+', selector) for selector in selectors):
         raise RuntimeError('invalid-test-selector')
     directory = STATE / build_id
     directory.mkdir(parents=True, exist_ok=False)
     log_path = directory / 'gradle.log'
     started = datetime.now(timezone.utc)
     command = ['cmd.exe', '/d', '/c', 'gradlew.bat', '--offline', '--no-daemon', '--max-workers=2',
-               '-Pawx.splitBuildOutputs=true', '-Pawx.buildHostId=' + build_id, ':test']
+               '-Pawx.splitBuildOutputs=true', '-Pawx.buildHostId=' + build_id,
+               '--project-cache-dir', str(directory / 'gradle-project-cache')]
+    # Mirror awxProjectBuildDir in build.gradle.kts for the root project.
+    base = os.environ.get('AWX_BUILD_ROOT_DIR', '').strip()
+    output = ROOT / 'build' / build_id
+    if base:
+        build_root = (ROOT / base).resolve()
+        if re.search(r'[&|<>^%!"\r\n]', str(build_root)):
+            raise RuntimeError('invalid-build-root')
+        command.append('-Pawx.buildRootDir=' + str(build_root))
+        output = build_root / build_id / 'root'
+    else:
+        # Pin the default layout even if gradle.properties defines a different root.
+        command.append('-Pawx.buildRootDir=')
+    command.append(':test')
     for selector in selectors:
         command.extend(('--tests', selector))
     command.append(':bootJar')
@@ -350,7 +364,6 @@ def build(selectors, queue, target='dev', before_apply=None):
         save(directory / 'build.json', {'status': 'FAIL', 'reason': 'focused-build-failed'})
         raise RuntimeError(f'focused-build-failed ({log_path})')
 
-    output = ROOT / 'build' / build_id
     suites = [ET.parse(path).getroot() for path in (output / 'test-results/test').glob('TEST-*.xml')]
     executed = sum(int(suite.get('tests', 0)) - int(suite.get('skipped', 0)) for suite in suites)
     if not executed or any(int(s.get('failures', 0)) or int(s.get('errors', 0)) for s in suites):
@@ -414,7 +427,8 @@ def apply(verified):
         if target == 'main':
             validate_main_receipt(verified, receipt)
             argv = [sys.executable, '-B', str(ROOT / 'scripts/chat_patch_verify_cycle.py'),
-                    '--target', 'main', '--prepare-only', '--skip-build-if-unchanged']
+                    '--target', 'main', '--prepare-only', '--skip-build-if-unchanged',
+                    '--project-cache-dir', str(STATE / receipt['buildId'] / ('prepare-cache-' + uuid.uuid4().hex))]
         else:
             argv = [sys.executable, '-B', str(ROOT / 'run/g2-runtime/manage.py'), 'refresh-dev',
                     '--boot-jar', receipt['jar'], '--sha256', receipt['sha256'],

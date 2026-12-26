@@ -16,7 +16,8 @@ export class HealthController {
     const a = this.cfg.cfg.agents;
     const [pos, neu] = await Promise.all([this.ollama.ps(a.positive.baseUrl!), this.ollama.ps(a.neutral.baseUrl!)]);
     const positiveReady = isReady(pos);
-    const neutralReady = isReady(neu);
+    const primary = this.ollama.primary3090?.();
+    const neutralReady = !!primary?.warm || isReady(neu);
     const ready = positiveReady && neutralReady;
     return {
       ok: true,
@@ -25,7 +26,7 @@ export class HealthController {
       queue: this.tasks.stats(),
       ollama: {
         positive: { url: a.positive.baseUrl, ps: pos },
-        neutral: { url: a.neutral.baseUrl, ps: neu },
+        neutral: { url: a.neutral.baseUrl, ps: neu, ...(primary && { primary }) },
       },
       ready,
       positiveReady,

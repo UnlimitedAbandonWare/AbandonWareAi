@@ -125,6 +125,128 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual(doc["workers"][1]["reason"], "BLOCK_FORBIDDEN_CONFLICT")
             self.assertTrue(doc["workers"][2]["delegated"])
 
+    def test_mixed_collection_keeps_holds_and_blocks_replay(self):
+        from scripts.orch import devin_session_hub as hub
+        residual = "20261125-173131-task-two-abcd12"
+        status = {"run_id": residual, "state": "DONE", "terminal": True,
+                  "accepted": True, "acceptanceStatus": "PASS", "returned": True}
+        decisions = {
+            "reuse": {"decision": "REUSE_VERIFIED_ARTIFACT", "existingRunId": RID_A},
+            "conflict": {"decision": "BLOCK_FORBIDDEN_CONFLICT"},
+            "residual": {"decision": "DISPATCH_RESIDUAL", "spawnNewSession": True},
+        }
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+                hub, "preflight_dispatch", side_effect=lambda _, task: decisions[task["worker"]]), \
+                mock.patch.object(fleet, "run_devin_sub", side_effect=[
+                    {"ok": True, "run_id": residual, "state": "QUEUED"},
+                    *([{"ok": True, "runs": [status]}] * 4),
+                ]) as native:
+            plan = write_plan(td, [dict(VALID, worker=worker, access="read-only", allowed_paths=[])
+                                   for worker in decisions])
+            manifest = Path(td) / "fleet.json"
+            launch = ["launch", "--plan", str(plan), "--preflight-reuse", "--sequential",
+                      "--manifest", str(manifest)]
+            self.assertEqual(run_cli(launch)[0], 1)
+            for _ in range(2):
+                code, observed = run_cli(["status", "--manifest", str(manifest)])
+                self.assertEqual(code, 0)
+                self.assertEqual(observed["runs"][0]["state"], "HOLD")
+                self.assertEqual(run_cli(["finalize", "--manifest", str(manifest)])[0], 1)
+            before = manifest.read_bytes()
+            for flags in ([], ["--dry-run"], ["--force"]):
+                self.assertEqual(run_cli(launch + flags)[1]["reason"], "manifest_already_exists")
+            self.assertEqual(manifest.read_bytes(), before)
+            reused, conflict, dispatched = json.loads(before)["workers"]
+            self.assertEqual([(w["state"], w["accepted"]) for w in (reused, conflict)],
+                             [("HOLD", None), ("HOLD", None)])
+            self.assertEqual(reused["existingRunId"], RID_A)
+            self.assertTrue(dispatched["accepted"])
+            self.assertEqual([call.args[0] for call in native.call_args_list[1:]],
+                             [["status", "--run-id", residual]] * 4)
+
+    def test_uncertain_launch_reservation_blocks_competitor_and_collection(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = write_plan(td, [dict(VALID, worker="residual", access="read-only", allowed_paths=[])])
+            manifest = Path(td) / "fleet.json"
+            args = ["launch", "--plan", str(plan), "--manifest", str(manifest), "--sequential"]
+
+            def interrupted(*unused_args, **unused_kwargs):
+                if native.call_count > 1:
+                    raise AssertionError("duplicate delegation")
+                # The competing launch runs before the first receipt returns.
+                self.assertEqual(run_cli(args)[1]["reason"], "manifest_already_exists")
+                raise KeyboardInterrupt
+
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=interrupted) as native:
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cli(args)
+                self.assertEqual(run_cli(args)[1]["reason"], "manifest_already_exists")
+                for command in ("status", "finalize"):
+                    code, out = run_cli([command, "--manifest", str(manifest)])
+                    self.assertEqual((code, out["reason"]), (1, "manifest_launch_pending_reconcile"))
+                native.assert_called_once()
+            marker = json.loads(manifest.read_bytes())
+            self.assertEqual(marker["plan"], str(plan))
+            self.assertEqual(marker["workers"][0]["worker"], "residual")
+
+    def test_interrupted_launch_observes_only_previously_returned_registration(self):
+        with tempfile.TemporaryDirectory() as td:
+            plan = write_plan(td, [dict(VALID, worker=worker, access="read-only", allowed_paths=[])
+                                   for worker in ("returned", "unconfirmed")])
+            manifest = Path(td) / "fleet.json"
+            launch = ["launch", "--plan", str(plan), "--manifest", str(manifest), "--sequential"]
+            receipt = {"run_id": RID_A, "state": "DONE", "accepted": True,
+                       "acceptanceStatus": "PASS", "terminal": True, "returned": True}
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=[
+                    {"ok": True, "run_id": RID_A, "state": "QUEUED"}, KeyboardInterrupt,
+                    {"ok": True, "runs": [receipt]},
+            ]) as native:
+                with self.assertRaises(KeyboardInterrupt):
+                    run_cli(launch)
+                marker = json.loads(manifest.read_bytes())
+                self.assertEqual(marker["workers"][0]["run_id"], RID_A)
+                self.assertFalse(marker["workers"][1].get("run_id"))
+                code, status = run_cli(["status", "--manifest", str(manifest)])
+                self.assertEqual((code, status["reason"]), (1, "manifest_launch_pending_reconcile"))
+                self.assertTrue(status["runs"][0]["nativeAcceptance"]["accepted"])
+                self.assertIsNone(status["runs"][0]["accepted"])
+                self.assertEqual(run_cli(["finalize", "--manifest", str(manifest)])[0], 1)
+                self.assertEqual(run_cli(launch)[1]["reason"], "manifest_already_exists")
+                self.assertEqual(native.call_count, 3)
+                self.assertEqual(native.call_args.args[0], ["status", "--run-id", RID_A])
+
+    def test_parallel_interruption_keeps_both_observed_registration_ids(self):
+        from threading import Barrier, Event
+        import devin_fleet_legacy_manifest as manifests
+        ids = {"first": RID_A, "second": "20261125-173131-task-two-abcd12"}
+        ready, written = Barrier(2), Event()
+        write = manifests.write_manifest
+
+        def record(path, doc):
+            result = write(path, doc)
+            if all(w.get("run_id") for w in doc["workers"][:2]):
+                written.set()
+            return result
+
+        def delegate(argv, *args, **kwargs):
+            name = argv[argv.index("--goal") + 1].split()[0]
+            if name in ids:
+                ready.wait(timeout=3)
+                return {"ok": True, "run_id": ids[name], "state": "QUEUED"}
+            self.assertTrue(written.wait(timeout=3))
+            raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+                manifests, "write_manifest", side_effect=record), \
+                mock.patch.object(fleet, "run_devin_sub", side_effect=delegate):
+            plan = write_plan(td, [dict(VALID, worker=name, goal=f"{name} verify a local harness",
+                                        access="read-only", allowed_paths=[]) for name in (*ids, "unknown")])
+            manifest = Path(td) / "fleet.json"
+            with self.assertRaises(KeyboardInterrupt):
+                run_cli(["launch", "--plan", str(plan), "--manifest", str(manifest), "--no-rolling-stagger"])
+            self.assertEqual([row.get("run_id") for row in json.loads(manifest.read_bytes())["workers"]],
+                             [*ids.values(), None])
+
     def _patch(self, claim_status="claimed", run_id=RID_A):
         claims = []
         def fake_proc(argv, timeout=180):

@@ -14,6 +14,7 @@ function activeFunction(name) {
 const production = ['streamChat', 'streamClientDeadlineMs', 'streamServerBudgetMs',
   'streamClientDeadlineError', 'streamAbortError', 'responseHeader', 'sseFieldValue',
   'createSseEventParser', 'decodeSseEvent', 'normalizeSessionIdValue', 'normalizeRunToken',
+  'cancelScheduledStreamRender', 'recordClientStreamMetric',
   'activeRunIdentitySnapshot', 'sameActiveRunIdentity',
   'recoverExactRunAfterTransportLoss', 'cancelActiveStream'].map(activeFunction).join('\n');
 
@@ -24,6 +25,7 @@ function fixture({ headersPending = false, attach = false, budget = 40, initialT
   const assistant = { dataset: attach ? { streamStartedAt: '0', streamSseStartMs: '1' } : {},
     textContent: '', replaceChildren() {} };
   const ctx = {
+    pendingStreamRenderFrames: new WeakMap(), assistantStreamRenderState: new WeakMap(),
     document: { getElementById: () => assistant,
       querySelector: () => ({ getAttribute: () => String(budget) }) },
     window: { setInterval(fn) { const id = ++sequence; timers.set(id, fn); return id; },

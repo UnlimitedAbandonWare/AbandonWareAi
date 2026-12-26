@@ -59,7 +59,6 @@ GIT_MEMORY_PRIVATE_RE = re.compile(
     r"[\w.+-]+@[\w.-]+\.[a-z]{2,}|https?://[^\s/@]+:[^\s/@]+@)"
 )
 EXTENDED_TOMBSTONE_RES = (
-    ("retired_neon_model", re.compile(r"(?i)\bgemini[-_ ]?4[-_ ]?neon\b|\bneon\s+(?:primary|commander|fallback|extra\s+high)\b")),
     ("retired_groq_api", re.compile(r"(?i)\bapi\.groq\.com\b|\bgroq_api_key\b|\bgroq\s+(?:provider|route|fallback)\b")),
     ("retired_duckduckgo", re.compile(r"(?i)\bduckduckgo\b|\bddg[-_ ]?(?:search|adapter|fallback)\b")),
     ("cancelled_live_jev", re.compile(r"(?i)\bjev_mode\s*[:=]\s*['\"]?live\b|\benable\s+live\s+jev\b")),
@@ -867,7 +866,7 @@ def compose_golden_context(
 ) -> dict[str, Any]:
     if abs(sum(ratios) - 1.0) > 0.01 or any(r < 0 for r in ratios):
         raise HyperconnectError("ratios-must-sum-to-1")
-    t0 = {"latestUserCorrections": [sanitize_rel_text(c, root)[:200] for c in user_corrections[:5]], "approvalScope": approval_mode, "standingModelPolicy": "Carbon=primary, Hydrogen=parallel-scoped, SOL-6.2=architect+independent-verifier, Devin=swe-2-1-max-Free<=20, Neon=excluded, transferToCodex=<30%-observed-only"}
+    t0 = {"latestUserCorrections": [sanitize_rel_text(c, root)[:200] for c in user_corrections[:5]], "approvalScope": approval_mode, "standingModelPolicy": "Neon/Carbon=active-planner-allowed, Hydrogen=parallel-scoped, SOL-6.2=architect+independent-verifier, Devin=swe-2-1-max-Free<=20, transferToCodex=<30%-observed-only"}
     eval_recs, _, _ = evaluate_receipts(root, receipts, task_id=task_id)
     live_files = {normalize_rel_path(root, p): file_sha256(root, p) for p in target_paths}
     valid_memories, quarantined = [], []

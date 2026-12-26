@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -340,8 +341,6 @@ def score_candidate_tool(candidate: dict, task: dict | None = None, history: dic
     cand = _normalize_candidate(candidate)
     status = str(cand.get("probe_status") or "not_probed").lower()
     cid = cand["id"]
-    if native_model_excluded(cid, f"agy:{cid}", str(cand.get("model") or ""), str(cand.get("provider") or "")):
-        return (-1000.0, False, "neon_policy_excluded")
     if status in NON_RETRYABLE_STATUSES:
         return (-1000.0, False, f"non_retryable_{status}")
     if (status in UNAVAILABLE_STATUSES or cand.get("configured") is False
@@ -512,8 +511,6 @@ def next_fallback_tool(
         cid = str(cand.get("id") or "")
         if not cid or cid in attempted:
             continue
-        if native_model_excluded(cid, f"agy:{cid}", str(cand.get("model") or ""), str(cand.get("provider") or "")):
-            continue
         c_prov = str(cand.get("provider") or "").lower()
         if c_prov and c_prov in stopped_provs:
             continue
@@ -521,8 +518,6 @@ def next_fallback_tool(
     sol = route_plan.get("solEscalation") or {}
     if not non_retryable and sol.get("escalate"):
         esc_model = str(sol.get("model") or "gpt-6.2-sol").strip() or "gpt-6.2-sol"
-        if native_model_excluded(esc_model, f"agy:{esc_model}"):
-            esc_model = "gpt-6.2-sol"
         inferred_sol_prov = "openai" if esc_model.lower().startswith("gpt-") else ""
         sol_prov = str(sol.get("provider") or inferred_sol_prov).lower()
         sol_stopped = bool(sol_prov and (sol_prov in stopped_provs or (sol_prov == "openai" and "chatgpt-oauth" in stopped_provs)))
@@ -984,6 +979,9 @@ def rolling_admission_plan(tasks, queue_state=None, max_starts=8, base_window_se
 
 
 def _governor_mod():
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     try:
         from scripts.orch.dyn import resilience_governor as gov
         return gov
@@ -994,7 +992,7 @@ def _governor_mod():
 def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=None):
     """Admission-paced parallel launches with failure-aware circuit-open short-circuiting."""
     import time as _time
-    clock = clock or _time.time
+    clock = clock or _time.monotonic
     sleep = sleep or _time.sleep
     primary_model = managed_primary_model(primary_model)
     state = parse_queue_state(getattr(args, "queue_state", None))
@@ -1014,14 +1012,17 @@ def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=N
             group, state, primary=primary_model,
             cache_path=getattr(args, "free_model_cache", None))
         import devin_fleet_parallel_ext as pext
+        submitted_at = clock()
         batch = pext.parallel_claim_and_delegate(group, args, cap=cap)
+        observed_at = clock()
         trip_diag = None
         transient_diag = None
         for row, n in zip(batch, group):
             for key in ("model", "priority", "difficulty", "modelRouteReason"):
                 if key in n:
                     row[key] = n[key]
-            if gov is not None and not row.get("delegated"):
+            http_stop = str(row.get("httpStatus") or "").strip() in {"401", "403", "429"}
+            if gov is not None and (http_stop or not row.get("delegated")):
                 diag = gov.classify_failure(row)
                 row["failureClass"] = diag["failureClass"]
                 if diag.get("tripCircuit"):
@@ -1057,7 +1058,8 @@ def rolling_parallel_launch(norms, args, clock=None, sleep=None, primary_model=N
             extra_wait = float(gov.compute_backoff_delay(transient_diag["failureClass"], consecutive_transient - 1).get("delaySec") or 0.0)
         else:
             consecutive_transient = 0
-        next_start += max(float(plan["windowSec"]), extra_wait)
+        # Anchor pacing to the actual batch and backoff to the observed response.
+        next_start = max(submitted_at + float(plan["windowSec"]), observed_at + extra_wait)
     return rows
 
 

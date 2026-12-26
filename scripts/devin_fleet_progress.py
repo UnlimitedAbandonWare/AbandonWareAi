@@ -23,6 +23,13 @@ from devin_orch_router import order_workers_for_launch, unregistered_acceptance
 import fleet_context_policy as context_policy
 import fleet_acceptance as coverage
 
+try:
+    from scripts.orch.dyn import resilience_governor as gov
+except ModuleNotFoundError as exc:
+    if exc.name != "scripts":
+        raise
+    from orch.dyn import resilience_governor as gov
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "devin-fleet-progress/v1"
 ACTIVE = {"PENDING", "DISPATCHING", "RUNNING"}
@@ -61,6 +68,47 @@ def boundary_reason(signal):
     if match.group("http"):
         return "provider_http_" + match.group("http")
     return "auth_failed" if match.group("auth") else "rate_limited"
+
+
+def provider_boundary(row):
+    fields = gov.provider_fields(row)
+    status = fields.get("httpStatus")
+    if status in (401, 403, 429):
+        return f"provider_http_{status}", fields
+    signal = " ".join(str(row.get(k) or "") for k in ("reason", "verdict"))
+    return boundary_reason(signal.strip()), fields
+
+
+def record_provider_stop(state, job, row, reason, fields, worker, *, observe_only=False):
+    diagnosis = gov.classify_failure({**row, **fields, "state": "FAILED", "verdict": reason})
+    job.update(fields, failureClass=diagnosis["failureClass"])
+    if row.get("reason"):
+        job["reason"] = row["reason"]
+    history = job.get("retryHistory") or []
+    rid = job.get("run_id")
+    if observe_only or any(
+        isinstance(rec, dict) and rec.get("runId") == rid and rec.get("class") == diagnosis["failureClass"]
+        for rec in history
+    ):
+        return
+    breaker = gov.DevinCircuitBreaker(Path(state["store"]))
+    breaker.record_failure(diagnosis, worker=worker)
+    state["circuitBreaker"] = breaker.evaluate(live_capacity=state.get("devinRecoveryState"))
+    job.setdefault("retryHistory", []).append({"class": diagnosis["failureClass"], "reason": reason, "runId": rid})
+
+
+def provider_cooldown_active(state):
+    breaker = gov.DevinCircuitBreaker(Path(state["store"]))
+    if breaker.state_path.is_file():
+        saved = breaker.load()
+        if saved.get("authHold") or (
+            saved.get("openReason") == "rate_limit" and float(saved.get("openUntilEpoch") or 0) > time.time()
+        ):
+            state["circuitBreaker"] = breaker.evaluate()
+            return True
+    # Native admission owns recovery probes and ramp for default advance.
+    state.pop("circuitBreaker", None)
+    return False
 
 
 REGISTRATION_READER = """
@@ -846,6 +894,9 @@ def recover_registrations(jobs, specs, fleet):
         if isinstance(rid, str) and RUN_ID.fullmatch(rid) and rid not in used:
             job.update(run_id=rid, stage="ACTIVE", registrationReceiptRecovered=True)
             job.pop("blockerReason", None)
+            for observed in job.get("retryHistory") or []:
+                if isinstance(observed, dict) and observed.get("runId") is None:
+                    observed["runId"] = rid
             if job.get("access") == "edit":
                 job.update(released=False, bindHold=True, blockerReason="claim_run_bind_pending")
             used.add(rid)
@@ -1174,7 +1225,6 @@ def _governor_and_ledger(state):
         return None, None
     try:
         from scripts.orch.dyn import continuity_handoff as ch
-        from scripts.orch.dyn import resilience_governor as gov
         return gov.DevinCircuitBreaker(Path(store)), ch.ContinuityLedger(Path(store))
     except Exception:
         return None, None
@@ -1286,6 +1336,9 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
     for rid, name in active.items():
         job = jobs[name]
         row = rows.get(rid, {})
+        reason, fields = provider_boundary(row)
+        if reason:
+            record_provider_stop(state, job, row, reason, fields, name, observe_only=observe_only)
         recovered_ticket = atomic_candidates.get(rid)
         if recovered_ticket:
             job = deepcopy(job)
@@ -1303,15 +1356,15 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
             job["pid"] = row.get("pid") if not row.get("terminal") else None
             if row.get("terminal") and row.get("modelSeen"):
                 job["modelSeen"] = row["modelSeen"]
-            for fld in ("devin_run_dir", "reason", "startedAt", "verdict", "httpStatus", "fallback",
-                        "fallbackProvider", "holdSeconds", "retryAfter", "cooldownUntilUtc", "acceptanceStatus"):
+            for fld in ("devin_run_dir", "reason", "startedAt", "verdict", "fallback",
+                        "fallbackProvider", "holdSeconds", "retryAfter", "acceptanceStatus"):
                 if fld in row and row.get(fld) is not None:
                     job[fld] = row[fld]
+            job.update(fields)
         job.pop("blockerReason", None)
         if job.get("failureClass") == "ACCEPTANCE_CHECKLIST_MISMATCH":
             job.pop("failureClass")
-        if classify_on and row:
-            from scripts.orch.dyn import resilience_governor as gov
+        if classify_on and row and not reason:
             diag = gov.classify_failure({**job, **row})
             job["failureClass"] = diag["failureClass"]
             if row.get("terminal") is True and diag["failureClass"] not in ("NONE", "AMBIGUOUS_DELIVERY"):
@@ -1323,9 +1376,6 @@ def collect(path, jobs, specs, fleet, state, deadline, recovery=None, *, observe
         if row.get("awaitingLatePublication") is True:
             job["stage"] = "UNOBSERVED"
             continue
-        http_code = str(row.get("httpStatus") or row.get("statusCode") or "").strip()
-        http_hint = f" HTTP {http_code}" if http_code in ("401", "403", "429") else ""
-        reason = boundary_reason(str(row.get("reason") or "") + " " + str(row.get("verdict") or "") + http_hint)
         if reason:
             job.update(stage="ACCESS_HOLD", blockerReason=reason)
             observe_native_review(state, job, row, reason, deadline, fleet.REPO_ROOT, fleet.offload.DEVIN_SUB)
@@ -1742,6 +1792,9 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             return any(ready(jobs[n], dependencies[n], jobs, finding=spec.get("on_finding"))
                        for n, spec in specs)
         ceiling = min(ceiling, int(cb_eval["admitCap"]))
+    elif provider_cooldown_active(state):
+        return any(ready(jobs[n], dependencies[n], jobs, finding=spec.get("on_finding"))
+                   for n, spec in specs)
     slots = ceiling - occupied
     half_open = cb is not None and cb_eval.get("circuitState") == "HALF_OPEN"
     known_ids = used_run_ids(jobs)
@@ -1868,7 +1921,8 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
         elif outcome == "devin_sub_no_json":
             job["registrationAttempt"] = "receipt_unreadable"
         job.update({key: result[key] for key in ("claimStatus", "state") if key in result})
-        registered = result.get("delegated") is not False or result.get("bindHold") is True
+        stop_reason, provider = provider_boundary(result)
+        registered = result.get("delegated") is not False or result.get("bindHold") is True or bool(stop_reason)
         if registered and isinstance(rid, str) and RUN_ID.fullmatch(rid) and rid not in known_ids:
             known_ids.add(rid)
             job.update(run_id=rid, stage="ACTIVE")
@@ -1879,20 +1933,11 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
                                                registration_ref=job["continuityRegistrationRef"])
                 job["continuityReceipt"] = "RECORDED" if recorded else "RECONCILE_REQUIRED"
             slots -= 1
-        elif result.get("claimStatus") == "conflict":
+        elif result.get("claimStatus") == "conflict" and not stop_reason:
             job["stage"] = "CLAIM_WAIT"
             if half_open and result.get("delegated") is False:
                 cb.release_unstarted_probe(name)
-        elif reason := boundary_reason(outcome):
-            job.update(stage="ACCESS_HOLD", blockerReason=reason)
-            if cb is not None:
-                from scripts.orch.dyn import resilience_governor as gov
-                diag = gov.classify_failure({"state": "FAILED", "reason": outcome, **result})
-                job["failureClass"] = diag["failureClass"]
-                cb.record_failure(diag, worker=name)
-                save(path, state)
-                break
-        elif outcome in REGISTRATION_REJECTIONS:
+        elif outcome in REGISTRATION_REJECTIONS and not stop_reason:
             job.update(stage="REGISTRATION_HOLD", registrationRejection=outcome)
             save(path, state)
             clean_rejected_registration(job, state, fleet)
@@ -1900,6 +1945,12 @@ def submit(path, state, jobs, specs, dependencies, fleet, deadline, handoff_ref=
             # A registration without a usable receipt may already exist.
             job["stage"] = "SUBMITTING"
             slots -= 1
+        if stop_reason:
+            job.setdefault("blockerReason", stop_reason)
+            record_provider_stop(state, job, result, stop_reason, provider, name)
+            save(path, state)
+            yielded = True
+            break
         save(path, state)
     if eff_fs_gate is not None:
         now_fn = eff_fs_gate.get("now_fn")
@@ -2560,7 +2611,8 @@ def report(path, state):
             "jobs": {name: {key: job[key] for key in
                       ("stage", "run_id", "state", "started", "modelSeen", "verifyTicketId", "resultSha256",
                        "context", "contextStatus", "verdict", "released", "blockerReason", "dependencyHolds", "failureClass",
-                       "nativeRateLimitReview", "nativeDevin", "executor", "solFallback", "sol2Verification", "bindHold")
+                       "httpStatus", "retryAfterSec", "cooldownUntilUtc", "nativeRateLimitReview", "nativeDevin",
+                       "executor", "solFallback", "sol2Verification", "bindHold")
                       if key in job} for name, job in jobs.items()}}
 
 

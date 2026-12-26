@@ -40,6 +40,16 @@ import static org.mockito.Mockito.when;
  */
 class ChatApiControllerMultiTurnPrefetchTest {
 
+    @Test
+    void mixedLiveWeatherPrefetchSendsOnlyWeatherTerms() {
+        String question = "오늘 기분이 별론데, 지금 서울 기온도 알려 줘.";
+        assertEquals("지금 서울 기온", ChatApiController.providerSearchQuery(question));
+        assertEquals("지금 서울 기온", ChatApiController.prefetchProviderSearchQuery(question, question));
+        assertEquals("지금 서울 날씨", ChatApiController.providerSearchQuery(
+                "지금 서울 날씨도 알려 줘. 오늘 기분이 별론데."));
+    }
+
+
     @org.junit.jupiter.api.Test
     void detectsOutboundPrivateValuesBeforeKoreanParticles() {
         org.junit.jupiter.api.Assertions.assertTrue(com.example.lms.service.guard.PIISanitizer
@@ -212,7 +222,12 @@ class ChatApiControllerMultiTurnPrefetchTest {
             var request = ChatRequestDto.builder().message(query).useRag(true).build();
             assertFalse(controller.decidePublicWebSearch(request, SearchMode.AUTO, true, 3), query);
         }
-        for (String query : List.of("안녕, 오늘 날씨가 어때?", "What is a prime number?", "원신에서 베스나랑 좋은 조합이 뭐냐",
+        var definition = ChatRequestDto.builder().message("What is a prime number?").useRag(true).build();
+        assertFalse(controller.decidePublicWebSearch(definition, SearchMode.AUTO, true, 3));
+        assertFalse(controller.decidePublicWebSearch(definition, SearchMode.AUTO, false, 3));
+        assertFalse(controller.decidePublicWebSearch(definition, SearchMode.OFF, true, 3));
+        for (String query : List.of("안녕, 오늘 날씨가 어때?", "What is a prime number? Search the web for official sources.",
+                "원신에서 베스나랑 좋은 조합이 뭐냐",
                 "원신에서 베스나랑 좋은 조합이 뭐냐?",
                 "다음 문장을 최신 자료를 찾아 번역: The window is open.",
                 "다음 문장을 한국어로 번역한 뒤 최신 출시 여부도 검색해줘: The package shipped.")) {

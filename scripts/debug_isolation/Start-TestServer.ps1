@@ -46,9 +46,57 @@ function Assert-DbgIsoPortsNotReserved([int[]]$Ports) {
     }
 }
 function Test-DbgIsoPortFree([int]$Port) {
-    return -not [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+    return $Port -notin [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port
+}
+function Test-DbgIsoHealthy($Health) {
+    if ($Health.code -ne 200) { return $false }
+    try {
+        $body = $Health.body
+        if ($body -is [byte[]]) { $body = [Text.Encoding]::UTF8.GetString($body) }
+        return (($body | ConvertFrom-Json -ErrorAction Stop).status -ceq 'UP')
+    } catch { return $false }
+}
+function Test-DbgIsoOwners([int[]]$Owners, [int[]]$Allowed) {
+    return ($Owners.Count -eq 3 -and $Owners[0] -gt 0 -and $Owners[0] -in $Allowed -and
+        $Owners[0] -eq $Owners[1] -and $Owners[1] -eq $Owners[2])
+}
+function ConvertTo-DbgIsoClasspathArg([string]$Classpath) {
+    if ([string]::IsNullOrWhiteSpace($Classpath) -or $Classpath -match '["\r\n]') { throw 'invalid-runtime-classpath' }
+    # Quoted Java @file arguments interpret backslash escapes, including \t and \r.
+    return '"' + $Classpath.Replace('\', '/') + '"'
+}
+function Test-DbgIsoListeners($Receipt) {
+    . (Join-Path $PSScriptRoot 'Stop-TestServer.ps1')
+    try {
+        $bound = @(Get-NetTCPConnection -State Listen -ErrorAction Stop)
+        $owners = foreach ($port in @($Receipt.ports.server,$Receipt.ports.management,$Receipt.ports.netty)) {
+            $ids = @($bound | Where-Object LocalPort -eq $port | Select-Object -ExpandProperty OwningProcess -Unique)
+            if ($ids.Count -ne 1) { return $false }
+            $ids[0]
+        }
+        $jvm = Get-CimInstance Win32_Process -Filter "ProcessId=$($owners[0])" -ErrorAction Stop
+        if (-not (Test-DbgIsoServerJvm $jvm $Receipt)) { return $false }
+        return (Test-DbgIsoOwners $owners @([int]$jvm.ProcessId))
+    } catch { return $false }
 }
 function Get-DbgIsoLeasePath { Join-Path (Join-Path (Get-DbgIsoMainRoot) 'var\debug-isolation') 'port-leases.json' }
+function Get-DbgIsoOwnedPorts($Meta, [object[]]$Leases, $Owner, $TaskName, $Worktree) {
+    if ($Meta.agent -ne $Owner -or $Meta.task -ne $TaskName -or $Meta.path -ne $Worktree) {
+        throw 'worktree-owner-mismatch'
+    }
+    $ports = Get-DbgIsoPorts $Meta.portSlot
+    $matchesForSlot = @($Leases | Where-Object {
+        $_.slot -eq $ports.slot -or ($_.agent -eq $Owner -and $_.task -eq $TaskName)
+    })
+    if ($matchesForSlot.Count -ne 1) { throw 'lease-missing-or-ambiguous' }
+    $l = $matchesForSlot[0]
+    if ($l.agent -ne $Owner -or $l.task -ne $TaskName -or $l.worktree -ne $Worktree -or
+        $l.slot -ne $ports.slot -or $l.serverPort -ne $ports.server -or
+        $l.managementPort -ne $ports.management -or $l.nettyPort -ne $ports.netty) {
+        throw 'port-lease-mismatch'
+    }
+    return $ports
+}
 function Read-DbgIsoLeaseFile {
     $p = Get-DbgIsoLeasePath
     if (-not (Test-Path -LiteralPath $p)) { return @() }
@@ -66,7 +114,7 @@ function Write-DbgIsoJsonFile([string]$Path, $Value) {
 function Get-DbgIsoServerStateDir([string]$Worktree) { Join-Path $Worktree 'var\test-server' }
 function Get-DbgIsoServerStatePath([string]$Worktree) { Join-Path (Get-DbgIsoServerStateDir $Worktree) 'server.json' }
 function Get-DbgIsoHealth([int]$MgmtPort, [int]$TimeoutSec) {
-    # returns @{code=int; body=string} ; alive when HTTP 200 or 503 with a JSON body.
+    # Windows PowerShell can return actuator JSON as byte[].
     try {
         $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$MgmtPort/actuator/health" -TimeoutSec $TimeoutSec
         return @{ code = [int]$r.StatusCode; body = $r.Content }
@@ -101,27 +149,26 @@ try { $wt = Assert-DbgIsoWorktreePath $wt } catch { Fail 2 $_.Exception.Message 
 if (-not (Test-Path -LiteralPath (Join-Path $wt '.awx-worktree.json'))) { Fail 2 "worktree-or-receipt-missing: $wt" }
 $meta = Get-Content -LiteralPath (Join-Path $wt '.awx-worktree.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 
-# ports: lease file is the source of truth, .awx-worktree.json is the fallback.
-$ports = $null
-$lease = @(Read-DbgIsoLeaseFile | Where-Object { $_.agent -eq $A -and $_.task -eq $T } | Select-Object -First 1)
-if ($lease.Count -gt 0) {
-    $ports = @{ server = [int]$lease[0].serverPort; management = [int]$lease[0].managementPort; netty = [int]$lease[0].nettyPort }
-} elseif ($meta.PSObject.Properties.Name -contains 'portSlot') {
-    $ports = Get-DbgIsoPorts ([int]$meta.portSlot)
-} else { Fail 3 'dbgiso-no-lease-or-portSlot' }
+$stateDir = Get-DbgIsoServerStateDir $wt
+New-Item -ItemType Directory -Force $stateDir | Out-Null
+# Lock only this worktree until the launcher publishes its receipt or fails.
+try {
+    $launchLock = [IO.File]::Open((Join-Path $stateDir 'start.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+} catch [IO.IOException] { Fail 3 'dbgiso-start-in-progress-or-unavailable' }
+try {
+try { $ports = Get-DbgIsoOwnedPorts $meta @(Read-DbgIsoLeaseFile) $A $T $wt }
+catch { Fail 3 'dbgiso-worktree-or-lease-mismatch' }
 try { Assert-DbgIsoPortsNotReserved @($ports.server, $ports.management, $ports.netty) } catch { Fail 3 $_.Exception.Message }
 foreach ($p in @($ports.server, $ports.management, $ports.netty)) {
     if (-not (Test-DbgIsoPortFree $p)) { Fail 3 "dbgiso-port-busy-$p" }
 }
 
-$stateDir = Get-DbgIsoServerStateDir $wt
 $serverJsonPath = Get-DbgIsoServerStatePath $wt
 if (Test-Path -LiteralPath $serverJsonPath) {
     $prev = Get-Content -LiteralPath $serverJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($prev.pid -and (Get-Process -Id ([int]$prev.pid) -ErrorAction SilentlyContinue)) { Fail 3 "test-server-already-running pid=$($prev.pid)" }
     Remove-Item -LiteralPath $serverJsonPath -Force
 }
-New-Item -ItemType Directory -Force $stateDir | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $stateDir 'gradle-project-cache') | Out-Null
 
 # The app cannot bootstrap on an empty H2 file DB (manual ALTERs assume an existing schema),
@@ -145,7 +192,7 @@ if ($SeedDbFromMain) {
     }
 }
 
-$runId = "dbgiso-$A-$T"
+$runId = "dbgiso-$A-$T-" + [guid]::NewGuid().ToString('N')
 $hostId = "wt-$A-$T"
 $outLog = Join-Path $stateDir 'server.out.log'
 $errLog = Join-Path $stateDir 'server.err.log'
@@ -167,18 +214,21 @@ if ($Mode -eq 'bootRun') {
     $init = "gradle.projectsEvaluated {`r`n    def p = gradle.rootProject`r`n    p.tasks.register('awxWriteRuntimeCp') {`r`n        doLast {`r`n            def f = new File(p.projectDir, 'var/test-server/runtime-cp.txt')`r`n            f.parentFile.mkdirs()`r`n            f.text = p.sourceSets.main.runtimeClasspath.asPath`r`n        }`r`n    }`r`n}`r`n"
     [IO.File]::WriteAllText($initPath, $init, $script:DbgIsoUtf8)
     $cpOut = Join-Path $stateDir 'runtime-cp.txt'
-    $argsFile = Join-Path $stateDir 'java-args.txt'
-    $cpPrefix = "$wt\build\$hostId\classes\java\main;$wt\build\$hostId\resources\main;$wt\app\build\$hostId\classes\java\main;$wt\app\build\$hostId\resources\main"
+    $argsFile = Join-Path $stateDir "$runId.args"
     $cmd = "@echo off`r`ncd /d `"$wt`"`r`ncall gradlew.bat --offline -Pawx.splitBuildOutputs=true -Pawx.buildHostId=$hostId --project-cache-dir `"$stateDir\gradle-project-cache`" classes`r`nif errorlevel 1 exit /b %ERRORLEVEL%`r`ncall gradlew.bat --offline -Pawx.splitBuildOutputs=true -Pawx.buildHostId=$hostId --project-cache-dir `"$stateDir\gradle-project-cache`" -I `"$initPath`" -q awxWriteRuntimeCp`r`nif errorlevel 1 exit /b %ERRORLEVEL%`r`n"
     [IO.File]::WriteAllText($cmdPath, $cmd, $script:DbgIsoUtf8)
     # run the two-step build synchronously so we can compose the java @argfile afterwards.
     $buildProc = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c', "`"$cmdPath`"" -WorkingDirectory $wt -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
+    # Pin the handle before polling or Windows PowerShell 5.1 can lose ExitCode.
+    $null = $buildProc.Handle
     $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSec)
     while (-not $buildProc.HasExited -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Seconds 2 }
     if (-not $buildProc.HasExited) { try { $buildProc.Kill() } catch { }; Fail 4 'classes-build-timeout' }
+    $buildProc.WaitForExit()
     if ($buildProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $cpOut)) { Fail 4 "classes-build-exit-$($buildProc.ExitCode)" }
     $cp = (Get-Content -LiteralPath $cpOut -Raw -Encoding UTF8).Trim()
-    $argLines = @('-cp', ('"' + $cpPrefix + ';' + $cp + '"'), 'com.example.lms.LmsApplication') + ($appArgs -split ' ')
+    # Use only Gradle's resolved outputs. A stale default build can shadow a custom root.
+    $argLines = @('-cp', (ConvertTo-DbgIsoClasspathArg $cp), 'com.example.lms.LmsApplication') + ($appArgs -split ' ')
     [IO.File]::WriteAllText($argsFile, ($argLines -join "`r`n"), $script:DbgIsoUtf8)
     $cmd = "@echo off`r`ncd /d `"$wt`"`r`njava @`"$argsFile`"`r`nexit /b %ERRORLEVEL%`r`n"
 }
@@ -192,13 +242,16 @@ $receipt = [ordered]@{ schemaVersion = 'awx.testserver.v1'; agent = $A; task = $
     healthUrl = "http://127.0.0.1:$($ports.management)/actuator/health"; stdout = $outLog; stderr = $errLog; status = 'starting' }
 Write-DbgIsoJsonFile $serverJsonPath $receipt
 
-# poll management /actuator/health until 200 or 503-with-JSON, the process dies, or timeout.
+# Require the leased listeners to belong to this launch before polling health.
 $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSec)
 $alive = $false; $lastBody = ''
 while ([datetime]::UtcNow -lt $deadline) {
     if ($proc.HasExited) { break }
-    $h = Get-DbgIsoHealth $ports.management 5
-    if (($h.code -eq 200 -or $h.code -eq 503) -and $h.body -match '\{') { $alive = $true; $lastBody = $h.body; break }
+    if (Test-DbgIsoListeners $receipt) {
+        $h = Get-DbgIsoHealth $ports.management 5
+        if ($h.code -in 401,403,429) { break }
+        if ((Test-DbgIsoHealthy $h) -and (Test-DbgIsoListeners $receipt)) { $alive = $true; $lastBody = $h.body; break }
+    }
     Start-Sleep -Seconds 3
 }
 
@@ -220,3 +273,4 @@ try { $info = (Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$($port
     serverPort = $ports.server; managementPort = $ports.management; nettyPort = $ports.netty;
     health = $lastBody; info = $info; logs = @($outLog, $errLog) } | ConvertTo-Json -Compress | Write-Host
 exit 0
+} finally { $launchLock.Dispose() }

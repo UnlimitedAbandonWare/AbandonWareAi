@@ -422,12 +422,16 @@ class ChatApiMobileRestoreAndSearchFlagTest {
         var session = adminOwnedSession("alice");
         session.setMessages(List.of(assistant(2L), executionPointer(3L, 2L, "snapshot-first", first),
                 assistant(4L), executionPointer(5L, 4L, "snapshot-second", second)));
+        session.getMessages().forEach(row -> row.setSession(session));
         var history = mock(ChatHistoryService.class);
         when(history.getSessionWithMessages(7L)).thenReturn(session);
         var controller = controller(history, mock(ClientOwnerKeyResolver.class));
         var own = assertInstanceOf(ChatApiController.SessionDetail.class,
                 controller.getSession(7L, true, authenticated("alice")).getBody());
         assertTrue(own.turnTraces().isEmpty());
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        assertEquals(3L, mapper.valueToTree(own.messages().get(0)).path("traceTurnId").asLong());
+        assertEquals(5L, mapper.valueToTree(own.messages().get(1)).path("traceTurnId").asLong());
         var restored = own.messages().stream().map(ChatApiController.MessageDto::executionTrace).toList();
         assertEquals(List.of(first, second), restored);
         compression.forEach((key, value) -> {
@@ -457,11 +461,24 @@ class ChatApiMobileRestoreAndSearchFlagTest {
         var foreign = assertInstanceOf(ChatApiController.SessionDetail.class,
                 controller.getSession(7L, true, adminAuth("root")).getBody());
         assertTrue(foreign.messages().stream().allMatch(message -> message.executionTrace() == null));
+        assertTrue(foreign.messages().stream().noneMatch(message -> mapper.valueToTree(message).has("traceTurnId")));
         session.setMessages(List.of(assistant(2L), executionPointer(3L, 2L, "snapshot-first", first),
                 executionPointer(5L, 2L, "snapshot-first", second)));
         var collision = assertInstanceOf(ChatApiController.SessionDetail.class,
                 controller.getSession(7L, true, authenticated("alice")).getBody());
         assertTrue(collision.messages().stream().allMatch(message -> message.executionTrace() == null));
+        for (var rows : List.of(
+                List.of(assistant(2L), executionPointer(3L, 2L, "same-snapshot", first),
+                        executionPointer(5L, 2L, "same-snapshot", first)),
+                List.of(assistant(2L), assistant(2L), executionPointer(3L, 2L, "snapshot-first", first)),
+                List.of(assistant(2L), executionPointer(3L, 2L, "same-snapshot", first),
+                        assistant(4L), executionPointer(5L, 4L, "same-snapshot", second)))) {
+            rows.forEach(row -> row.setSession(session));
+            session.setMessages(rows);
+            var ambiguous = assertInstanceOf(ChatApiController.SessionDetail.class,
+                    controller.getSession(7L, true, authenticated("alice")).getBody());
+            assertTrue(ambiguous.messages().stream().noneMatch(message -> mapper.valueToTree(message).has("traceTurnId")));
+        }
     }
 
     private static java.util.LinkedHashMap<String, Object> retrievalPhaseFacts() {

@@ -998,6 +998,28 @@ def record_command_exec(payload, item, out, session):
             else:
                 counters["rg_exit1_unverified"] += 1
             failed = False
+    if failed and type(item.get("exit_code")) is int:
+        _ec = item["exit_code"]
+        _combined = f"{stderr}\n{observed_stdout}\n{str(item.get('aggregated_output') or '')[:4000]}".lower()
+        _is_hard_err = any(
+            tok in _combined
+            for tok in (
+                "commandnotfoundexception", "not recognized", "인식되지 않습니다",
+                "traceback (most recent call last)", "access is denied", "액세스가 거부",
+                "permission denied", "permissionerror", "filenotfounderror", "syntaxerror", "errno",
+            )
+        )
+        _is_single_cmd = (not any(op in cmd_text for op in (";", "&", "&&", "||", "|", "\n"))) and len(refs) == 1
+        if not _is_hard_err and _is_single_cmd:
+            _basenames = {os.path.basename(n.replace("\\", "/")).lower() for n in names}
+            if (_basenames & {"auto_route.cmd", "auto_route.py"}) and _ec in (3, 4, 7, 8, 10):
+                out.setdefault("counters", Counter())["semantic_non_error_exit"] += 1
+                failed = False
+            elif "codex_parallel_preflight.py" in _basenames and _ec == 7 and (
+                '"ok": true' in observed_stdout or "status=HOLD" in observed_stdout
+            ):
+                out.setdefault("counters", Counter())["semantic_non_error_exit"] += 1
+                failed = False
     klass = classify_failure(stderr, observed_stdout) if failed else None
     if summary is not None:
         family = summary[family_name]

@@ -722,6 +722,44 @@ class D09RegressionTest(unittest.TestCase):
         self.assertEqual(rep["pathScopes"]["repoMissing"], 1)
         self.assertIn("scripts/nonexistent_demo_script.py", rep["missingScripts"])
 
+    def test_project_cwd_isolation_filters_all_three_collectors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().strftime("%Y-%m-%d")
+            d = Path(tmp)
+            _write_rollout(d, f"rollout-{today}T10-00-00-demo1.jsonl", [
+                {"type": "session_meta", "payload": {"cwd": str(REPO)}},
+                _exec("p1", "python -B scripts/dot_tool_pick.py --table"),
+                _exec("p2", "Get-Content AGENTS.md", stdout="ok"),
+            ])
+            _write_rollout(d, f"rollout-{today}T10-05-00-other.jsonl", [
+                {"type": "session_meta", "payload": {"cwd": r"C:\other-project\unrelated"}},
+                _exec("p1", "python -B scripts/other_unrelated_script.py"),
+                _exec("p2", "Get-Content AGENTS.md", stdout="other"),
+            ])
+            rep = audit.build_report(d, days=3, max_files=24, top=10, repo_root=REPO,
+                                     project_cwd=str(REPO))
+            self.assertTrue(rep["scopeIsolation"]["enabled"])
+            self.assertEqual(rep["scopeIsolation"]["mode"], "header_session_meta_cwd")
+            self.assertEqual(rep["window"]["filesSelected"], 1)
+            self.assertEqual(rep["coverage"]["selected_files"], 1)
+            self.assertEqual(rep["scanProfile"]["filesSelected"],
+                             {"audit": 1, "readStats": 1, "uaw": 1})
+            scripts_seen = [r["script"] for r in rep["topRepeatedScripts"]]
+            self.assertIn("scripts/dot_tool_pick.py", scripts_seen)
+            self.assertNotIn("scripts/other_unrelated_script.py", scripts_seen)
+
+    def test_project_cwd_normalization_blocks_dotdot_escape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().strftime("%Y-%m-%d")
+            d = Path(tmp)
+            _write_rollout(d, f"rollout-{today}T10-10-00-escape.jsonl", [
+                {"type": "session_meta", "payload": {"cwd": r"C:\demo\src\..\other"}},
+                _exec("p1", "python -B scripts/escape.py"),
+            ])
+            target = d / f"rollout-{today}T10-10-00-escape.jsonl"
+            self.assertFalse(audit._matches_project_cwd(target, audit._normalize_project_cwd(r"C:\demo\src")))
+            self.assertTrue(audit._matches_project_cwd(target, audit._normalize_project_cwd(r"C:\demo\other")))
+
 
 if __name__ == "__main__":
     unittest.main()

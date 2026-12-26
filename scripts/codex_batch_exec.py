@@ -82,7 +82,28 @@ def _parse_slice_spec(raw: str) -> tuple[str, int, int | None]:
     return path, start, end
 
 
-def read_slice_entry(spec: str, root: Path, remaining_bytes: int) -> dict:
+def _file_version(path: Path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _slice_lines(path: Path, snapshots):
+    # Only share a stable file inside this invocation. Recheck every resolved path.
+    if snapshots is None:
+        return path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    version = _file_version(path)
+    cached = snapshots.get(path)
+    if cached and cached[0] == version:
+        return cached[1]
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    if version[2] <= 8 * 1024 * 1024 and version == _file_version(path):
+        if len(snapshots) >= 4:
+            snapshots.pop(next(iter(snapshots)))
+        snapshots[path] = (version, lines)
+    return lines
+
+
+def read_slice_entry(spec: str, root: Path, remaining_bytes: int, snapshots=None) -> dict:
     try:
         raw_path, start, end = _parse_slice_spec(spec)
     except ValueError as exc:
@@ -92,8 +113,10 @@ def read_slice_entry(spec: str, root: Path, remaining_bytes: int) -> dict:
         return {"path": rel or raw_path, "ok": False, "error": err or "invalid", "lines": []}
     if not full.is_file():
         return {"path": rel, "ok": False, "error": "not-a-file", "lines": []}
-    text = full.read_text(encoding="utf-8-sig", errors="replace")
-    all_lines = text.splitlines()
+    try:
+        all_lines = _slice_lines(full, snapshots)
+    except OSError:
+        return {"path": rel, "ok": False, "error": "read-failed", "lines": []}
     total = len(all_lines)
     stop = min(end if end is not None else start + 79, total)
     lines: list[str] = []
@@ -536,12 +559,14 @@ def main(argv: list[str] | None = None) -> int:
 
     slices: list[dict] = []
     used = 0
-    for spec in _load_slice_specs(args):
+    specs = _load_slice_specs(args)
+    snapshots = {} if len(specs) > 1 else None
+    for spec in specs:
         rem = max(0, budget - used)
         if rem < 64:
             slices.append({"spec": spec, "ok": False, "error": "batch-byte-budget-exhausted", "lines": []})
             break
-        row = read_slice_entry(spec, root, rem)
+        row = read_slice_entry(spec, root, rem, snapshots)
         used += row.get("bytes", 0)
         slices.append(row)
     payload: dict = {"ok": True, "root": str(root)}

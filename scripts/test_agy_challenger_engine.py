@@ -325,6 +325,26 @@ class ChallengerEngineTests(unittest.TestCase):
             self.assertFalse(c3_res["ok"])
             self.assertEqual(c3_res["reason"], "missing_postimage_digest")
 
+    def test_13_neon_challenger_plan_and_policy_selector(self):
+        with patch.object(eng, "_eye_admission", return_value={"effectiveSlots": 6}):
+            np = eng.build_dynamic_plan(REPO_ROOT, goal="Check one file", files=["scripts/nonexistent_one.py"], model="neon")
+            self.assertEqual(np["executionProfile"], "NEON_ACTIVE_DEV")
+            self.assertEqual(np["activeModel"], "gemini-4-neon")
+            self.assertEqual(np["tier"], "T1_NEON_DIRECT")
+            self.assertTrue(np["allocation"]["directWorkAllowed"])
+        pol_res = mcp_core.dispatch_continuity_selector("challenger:policy:neon", REPO_ROOT)
+        self.assertTrue(pol_res["ok"])
+        self.assertEqual(pol_res["modelPolicy"]["executionProfile"], "NEON_ACTIVE_DEV")
+        self.assertEqual(pol_res["modelPolicy"]["activeModel"], "gemini-4-neon")
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with patch.object(eng, "_eye_admission", return_value={"effectiveSlots": 6}), redirect_stdout(buf):
+            rc = eng.main(["plan", "--goal", "Check one file", "--files", "scripts/nonexistent_one.py", "--model", "neon"])
+        self.assertEqual(rc, 0)
+        cli_out = json.loads(buf.getvalue())
+        self.assertEqual(cli_out["executionProfile"], "NEON_ACTIVE_DEV")
+
 
 if __name__ == "__main__":
     unittest.main()

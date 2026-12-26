@@ -2,8 +2,7 @@
 """Devin failure taxonomy, RFC 9110 Retry-After + AWS Full Jitter backoff, and circuit breaker."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -21,6 +20,7 @@ for _p in (str(_REPO_ROOT), str(_SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import central_exec_coordinator as coord  # noqa: E402
+from scripts.orch.dyn.provider_receipt import parse_provider_retry_after, provider_fields  # noqa: E402
 
 GOVERNOR_SCHEMA = "awx.orch.circuit-breaker.v1"
 DIAGNOSIS_SCHEMA = "awx.orch.failure-diagnosis.v1"
@@ -41,7 +41,6 @@ _AMBIGUOUS_RE = re.compile(
     r"(?:delivery_unknown|native_dedupe_unconfirmed|awaiting_late_publication|native_start_unobserved)",
     re.I,
 )
-_BRIDGE_STOP_STATUS_RE = re.compile(r"\bauth_no_retry:\s*(401|403|429)\b", re.I)
 _AUTH_RE = re.compile(
     r"(?:(?<!\d)(?:401|403)(?!\d)|auth_?(?:failed|hold|no_retry|limit)|unauthorized|forbidden|"
     r"invalid_api_key|permission_denied)",
@@ -82,87 +81,6 @@ _DISPATCH_RE = re.compile(
     r"queued_dispatch_in_progress|fallback_exited)",
     re.I,
 )
-_RETRY_HEADER_RE = re.compile(r"(?im)\bRetry-After\s*:\s*([^\r\n]+)")
-_REL_RESET_RE = re.compile(r"(?i)\breset\s+in\s+(\d{1,5})\s*(second|minute|hour)s?\b")
-_ABS_UTC_RE = re.compile(r"(?i)\(at\s+([01]?\d|2[0-3]):([0-5]\d)\s*UTC\)")
-
-
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-
-
-def _clamp_wait(wait_sec: float, now_dt: datetime) -> tuple[float, str]:
-    clamped = max(0.0, min(86400.0, float(wait_sec)))
-    reset_dt = now_dt + timedelta(seconds=clamped)
-    return round(clamped, 3), reset_dt.isoformat()
-
-
-def _parse_retry_value(raw: Any, now_dt: datetime) -> tuple[float | None, str | None]:
-    if raw is None or isinstance(raw, bool):
-        return None, None
-    if isinstance(raw, (int, float)):
-        return _clamp_wait(float(raw), now_dt)
-    text = str(raw).strip()
-    if not text:
-        return None, None
-    if text.isdigit():
-        return _clamp_wait(float(int(text)), now_dt)
-    iso = _parse_iso_utc(text)
-    if iso is not None:
-        return _clamp_wait((iso - now_dt).total_seconds(), now_dt)
-    try:
-        http_dt = parsedate_to_datetime(text)
-        if http_dt.tzinfo is None:
-            http_dt = http_dt.replace(tzinfo=timezone.utc)
-        return _clamp_wait((http_dt.astimezone(timezone.utc) - now_dt).total_seconds(), now_dt)
-    except (TypeError, ValueError, IndexError):
-        return None, None
-
-
-def parse_provider_retry_after(source: Any, *, now_epoch: float | None = None) -> tuple[float | None, str | None]:
-    """Parse structured keys, RFC 9110 Retry-After, or text reset hints into (wait_sec, reset_utc_iso)."""
-    now_ts = float(now_epoch) if now_epoch is not None else time.time()
-    now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
-    if isinstance(source, dict):
-        adm = source.get("admission") if isinstance(source.get("admission"), dict) else {}
-        for cand in (
-            source.get("retryAfterSec"), source.get("retryAfter"), source.get("retry_after"),
-            source.get("cooldownUntilUtc"), source.get("dueUtc"), source.get("resetUntilUtc"),
-            adm.get("dueUtc"),
-        ):
-            wait_s, reset_iso = _parse_retry_value(cand, now_dt)
-            if wait_s is not None:
-                return wait_s, reset_iso
-        text = " ".join(str(source.get(k) or "") for k in ("reason", "verdict", "message", "error"))
-    else:
-        text = str(source or "")
-    if not text.strip():
-        return None, None
-    hdr = _RETRY_HEADER_RE.search(text)
-    if hdr:
-        wait_s, reset_iso = _parse_retry_value(hdr.group(1), now_dt)
-        if wait_s is not None:
-            return wait_s, reset_iso
-    rel = _REL_RESET_RE.search(text)
-    if rel:
-        mult = {"second": 1, "minute": 60, "hour": 3600}[rel.group(2).lower()]
-        return _clamp_wait(int(rel.group(1)) * mult, now_dt)
-    abs_m = _ABS_UTC_RE.search(text)
-    if abs_m:
-        cand = now_dt.replace(hour=int(abs_m.group(1)), minute=int(abs_m.group(2)), second=0, microsecond=0)
-        if cand < now_dt - timedelta(minutes=5):
-            cand += timedelta(days=1)
-        return _clamp_wait((cand - now_dt).total_seconds(), now_dt)
-    return None, None
 
 
 def _diag(
@@ -189,10 +107,6 @@ def _row_text(row: dict[str, Any]) -> tuple[str, str, str, str, str]:
     reason = str(row.get("reason") or row.get("blockerReason") or row.get("error") or "").strip()
     verdict = str(row.get("verdict") or "").upper()
     combined = " ".join(x for x in (state, stage, http_hint, reason, verdict) if x)
-    if http_status not in ("401", "403", "429"):
-        bridge_status = _BRIDGE_STOP_STATUS_RE.search(reason)
-        if bridge_status:
-            http_status = bridge_status.group(1)
     return state, stage, reason or verdict or http_hint, combined, http_status
 
 
@@ -205,16 +119,21 @@ def classify_failure(
     r = dict(row or {})
     t = dict(telemetry or {})
     cap = dict(devin_capacity or {})
-    state, stage, reason, combined, http_status = _row_text(r)
+    fields = provider_fields(r, now_epoch=now_epoch)
+    state, stage, reason, combined, http_status = _row_text({**r, **fields})
     started = bool(r.get("started"))
     alive = pid_alive if pid_alive is not None else t.get("process_alive")
-    wait_sec, reset_utc = parse_provider_retry_after(r, now_epoch=now_epoch)
-    if wait_sec is None and cap:
-        wait_sec, reset_utc = parse_provider_retry_after(cap, now_epoch=now_epoch)
-
+    wait_sec, reset_utc = fields.get("retryAfterSec"), fields.get("cooldownUntilUtc")
+    if cap:
+        cap_wait, cap_reset = parse_provider_retry_after(cap, now_epoch=now_epoch)
+        if cap_wait is not None and (wait_sec is None or cap_wait > wait_sec):
+            wait_sec, reset_utc = cap_wait, cap_reset
     if state == "DONE" and r.get("accepted") is True:
         return _diag("NONE", "verified_done", "KEEP_ACCEPTED")
-    if state in ("DELIVERY_UNKNOWN", "DISPATCHING") or stage in ("SUBMITTING", "UNOBSERVED") or _AMBIGUOUS_RE.search(combined):
+    if http_status not in ("401", "403", "429") and (
+        state in ("DELIVERY_UNKNOWN", "DISPATCHING") or stage in ("SUBMITTING", "UNOBSERVED")
+        or _AMBIGUOUS_RE.search(combined)
+    ):
         return _diag("AMBIGUOUS_DELIVERY", reason or state or "delivery_unknown", "RECONCILE_FIRST", reconcile_first=True)
     if http_status in ("401", "403") or (http_status != "429" and _AUTH_RE.search(combined)):
         return _diag("AUTH_ERROR", reason or "auth_error", "TRIP_AUTH_FALLBACK_SOL", fallback_to_sol=True, trip_circuit=True, circuit_scope="auth", backoff_policy="no_retry")
@@ -244,6 +163,8 @@ def classify_failure(
         cap_reason = str(cap.get("reason") or "provider_cap_zero")
         if "auth" in cap_reason.lower():
             return _diag("AUTH_ERROR", cap_reason, "TRIP_AUTH_FALLBACK_SOL", fallback_to_sol=True, trip_circuit=True, circuit_scope="auth", backoff_policy="no_retry")
+        if not _RATE_RE.search(cap_reason):
+            return _diag("NONE", cap_reason, "WAIT_CAPACITY")
         return _diag("RATE_LIMIT", cap_reason, "OPEN_COOLDOWN_FALLBACK_SOL", fallback_to_sol=True, trip_circuit=True, circuit_scope="account", retry_after_sec=wait_sec, reset_at_utc=reset_utc, backoff_policy="rfc9110_floor_plus_jitter")
     if state in ("FAILED", "BLOCKED", "STOPPED", "EXITED_UNVERIFIED"):
         return _diag("SESSION_INTERRUPTED", reason or state, "RELEASE_AND_RECOVER", retry_devin=True, max_retries=1, fallback_to_sol=True, feeds_window=True, backoff_policy="aws_full_jitter", require_dead_release=True)
@@ -357,7 +278,10 @@ class DevinCircuitBreaker:
         fc = str(diagnosis.get("failureClass") or "NONE").upper()
         with self._lock_store.mutex():
             st = self._load_unlocked(now_ts)
-            if fc == "NONE" or fc == "AMBIGUOUS_DELIVERY":
+            if fc in ("NONE", "AMBIGUOUS_DELIVERY") or st.get("authHold"):
+                return st
+            if (fc not in ("AUTH_ERROR", "RATE_LIMIT") and st.get("openReason") == "rate_limit"
+                    and float(st.get("openUntilEpoch") or 0) > now_ts):
                 return st
             st["halfOpenProbeInFlight"] = False
             st["halfOpenProbeWorker"] = ""
@@ -372,7 +296,7 @@ class DevinCircuitBreaker:
                 bo = compute_backoff_delay("RATE_LIMIT", len(hist), retry_after_sec=diagnosis.get("retryAfterSec"), rng=rng)
                 until = now_ts + float(bo["cooldownWaitSec"])
                 prev = float(st.get("openUntilEpoch") or 0.0)
-                st.update(state="OPEN", authHold=False, openReason="rate_limit", openUntilEpoch=round(max(prev, until), 3), resetAtUtc=diagnosis.get("resetAtUtc") or datetime.fromtimestamp(max(prev, until), tz=timezone.utc).isoformat(), rampStage=self.ramp_stages[0])
+                st.update(state="OPEN", authHold=False, openReason="rate_limit", openUntilEpoch=round(max(prev, until), 3), resetAtUtc=datetime.fromtimestamp(max(prev, until), tz=timezone.utc).isoformat(), rampStage=self.ramp_stages[0])
             elif diagnosis.get("feedsCircuitWindow"):
                 epochs = [float(x) for x in (st.get("failureEpochs") or []) if now_ts - float(x) <= self.failure_window_sec]
                 epochs.append(now_ts)
@@ -471,7 +395,7 @@ class DevinCircuitBreaker:
         elif st["state"] == "HALF_OPEN":
             host_overloaded = (
                 (ram is not None and float(ram) < 4.0)
-                or (cpu is not None and float(cpu) >= 90.0)
+                or (cpu is not None and float(cpu) >= 87.0)
                 or (host.get("diskBusyPercent") is not None and float(host["diskBusyPercent"]) >= 92.0)
             )
             admit = 0 if (st.get("halfOpenProbeInFlight") or host_overloaded) else 1

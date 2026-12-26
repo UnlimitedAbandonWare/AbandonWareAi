@@ -8,10 +8,13 @@ PowerShell cold-start overhead. Also supports `--file-path <path>` CLI checks.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -118,7 +121,60 @@ def _lease_targets(locks_dir: Path, doc: dict) -> set[str]:
     return targets
 
 
-def _find_foreign_lease_conflict(root: Path, rel_canon: str) -> str | None:
+def _desktop_receipt(thread: str, fingerprint: str) -> Path:
+    key = hashlib.sha256((thread.lower() + ":" + fingerprint).encode()).hexdigest()
+    return Path(tempfile.gettempdir()) / ("awx-verified-" + key + ".json")
+
+
+def _verified_desktop(root: Path, topic: str, identity: str, fingerprint: str, manifest: str) -> int:
+    # Only the caller holding the original acquisition can attest a verified generation.
+    acquisition = sys.stdin.readline().strip()
+    if not re.fullmatch("[0-9a-f]{32}", acquisition):
+        return 2
+    thread = os.environ.get("CODEX_THREAD_ID", "")
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", thread) or not re.fullmatch(r"[a-zA-Z0-9_.-]+", topic):
+        return 2
+    lock = root / "__patch_drop__" / "source-edit-locks" / (topic + ".lock") / "lease.json"
+    if lock.resolve() != lock or hashlib.sha256(lock.read_bytes()).hexdigest() != fingerprint:
+        return 2
+    doc = json.loads(lock.read_bytes())
+    if hashlib.sha256(acquisition.encode()).hexdigest() != doc.get("guardedAcquisitionHash"):
+        return 2
+    raw = Path(manifest).read_bytes()
+    if (doc.get("leaseId") != identity or doc.get("role") != "desktop"
+            or not doc.get("guardedAcquisitionHash") or doc.get("mutationAllowed") is not True
+            or hashlib.sha256(raw).hexdigest() != doc.get("targetManifestHash")):
+        return 2
+    targets = {_canonical_target(t["path"]): t.get("sha256") for t in json.loads(raw)["targets"]}
+    receipt = _desktop_receipt(thread, fingerprint)
+    with tempfile.NamedTemporaryFile(dir=receipt.parent, mode="w", delete=False) as out:
+        json.dump({"id": identity, "targets": targets, "verified": time.time()}, out)
+    os.replace(out.name, receipt)
+    return 0
+
+
+def _desktop_owns(lock: Path, doc: dict, thread: str, target: str) -> bool:
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", thread) or not doc.get("guardedAcquisitionHash"):
+        return False
+    try:
+        raw = (lock / "lease.json").read_bytes()
+        if json.loads(raw) != doc or doc.get("role") != "desktop" or doc.get("mutationAllowed") is not True:
+            return False
+        receipt = _desktop_receipt(thread, hashlib.sha256(raw).hexdigest())
+        proof = json.loads(receipt.read_bytes())
+        if (not doc.get("leaseId") or proof["id"] != doc["leaseId"] or target not in proof["targets"]
+                or not 0 <= time.time() - proof["verified"] <= 30):
+            return False
+        path = lock.parents[2] / target
+        if path.resolve() != path:
+            return False
+        expected = proof["targets"][target]
+        return not path.exists() if expected is None else hashlib.sha256(path.read_bytes()).hexdigest() == expected
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _find_foreign_lease_conflict(root: Path, rel_canon: str, thread: str = "") -> str | None:
     try:
         import risk_tier_oracle
     except ImportError:
@@ -126,7 +182,9 @@ def _find_foreign_lease_conflict(root: Path, rel_canon: str) -> str | None:
     own_topic = os.environ.get("AWX_SOURCE_LEASE_TOPIC") or ""
     own_id = os.environ.get("AWX_LEASE_ID") or ""
     return risk_tier_oracle.find_foreign_lease_conflict(
-        root, rel_canon, own_topic=own_topic, own_id=own_id
+        root, rel_canon, own_topic=own_topic, own_id=own_id,
+        verified_owner=(lambda lock, doc: _desktop_owns(lock, doc, thread, rel_canon))
+        if thread and not (own_topic or own_id) else None,
     )
 
 
@@ -158,7 +216,7 @@ def _block(reason: str) -> int:
     return 2
 
 
-def evaluate_targets(root: Path, targets: list[tuple[str, str, str]]) -> str | None:
+def evaluate_targets(root: Path, targets: list[tuple[str, str, str]], thread: str = "") -> str | None:
     """Return block reason string if any target fails path, secret, preimage, create, or lease checks."""
     try:
         import risk_tier_oracle
@@ -223,7 +281,7 @@ def evaluate_targets(root: Path, targets: list[tuple[str, str, str]]) -> str | N
         rel_canon = _canonical_target(rel_posix)
         if rel_canon:
             lease_root = iso["canonical"] if (iso["active"] and iso["canonical"] is not None) else root
-            conflict = _find_foreign_lease_conflict(lease_root, rel_canon)
+            conflict = _find_foreign_lease_conflict(lease_root, rel_canon, "" if iso["active"] else thread)
             if conflict:
                 return conflict
     return None
@@ -232,9 +290,19 @@ def evaluate_targets(root: Path, targets: list[tuple[str, str, str]]) -> str | N
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--file-path", dest="file_path", default=None)
+    parser.add_argument("--verified-desktop", nargs=4)
+    parser.add_argument("--release-desktop")
     parser.add_argument("--action", dest="action", default="edit", choices=("edit", "write", "add", "delete"))
     args, _unknown = parser.parse_known_args(argv)
     root = _project_root()
+    if args.release_desktop:
+        thread = os.environ.get("CODEX_THREAD_ID", "")
+        if thread and re.fullmatch("[a-f0-9]{64}", args.release_desktop):
+            _desktop_receipt(thread, args.release_desktop).unlink(missing_ok=True)
+        return 0
+    if args.verified_desktop:
+        return _verified_desktop(root, *args.verified_desktop)
+    thread = ""
 
     if args.file_path is not None:
         op = "add" if args.action == "add" else ("create" if args.action == "write" else "modify")
@@ -252,8 +320,10 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write("devin-pre-edit-guard-error: hook payload must be a JSON object")
             return 1
         targets = _extract_targets(event)
+        if str(event.get("tool_name") or event.get("toolName") or "").split(".")[-1] == "apply_patch":
+            thread = str(event.get("session_id") or os.environ.get("CODEX_THREAD_ID") or "")
 
-    reason = evaluate_targets(root, targets)
+    reason = evaluate_targets(root, targets, thread)
     return _block(reason) if reason else 0
 
 

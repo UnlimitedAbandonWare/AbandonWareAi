@@ -232,7 +232,7 @@ public final class RagControlRuntimeAdapter {
     private static Map<String, Object> releaseGuardEvidence() {
         Object reason = TraceStore.get("finalAnswer.releaseReason");
         if (reason instanceof String value && java.util.Set.of(
-                "verification_insufficient", "verification_rejected",
+                "verification_insufficient", "verification_rejected", "diagnosis_unconfirmed",
                 "verification_state_inconsistent", "verification_outcome_unknown",
                 "claim_source_binding_unresolved", "verification_partial_withheld", "final_answer_blank").contains(value)) {
             return Map.of("releaseGuardHeld", true, "releaseReason", value);

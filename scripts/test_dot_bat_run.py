@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """scripts/test_dot_bat_run.py — Unit tests for dot_bat_run.py."""
+import io
 import json
 import os
 import subprocess
@@ -130,6 +131,120 @@ class TestDotBatRun(unittest.TestCase):
         self.assertEqual(code, 0)
         doc = json.loads(stdout)
         self.assertEqual(doc["sequence"], ["Status-RAG.bat"])
+
+
+class TestJavaTestsOnly(unittest.TestCase):
+    JAVA_PATH = "main/java/com/example/lms/Widget.java"
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.widget_test = self.root / "src/test/java/com/example/lms/WidgetTest.java"
+        self._write_test("src/test/java/com/example/lms/WidgetTest.java", "WidgetTest")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _write_test(self, rel_path, class_name):
+        path = self.root / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "package com.example.lms;\n"
+            "class " + class_name + " {\n"
+            "    Widget widget;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+    def _run_main(self, *args):
+        stdout = io.StringIO()
+        with mock.patch.object(dot_bat_run, "PROJECT_ROOT", self.root), \
+                mock.patch.object(sys, "argv", ["dot_bat_run.py", *args]), \
+                mock.patch.object(sys, "stdout", stdout):
+            code = dot_bat_run.main()
+        return code, stdout.getvalue()
+
+    def test_dry_run_emits_focused_argv_without_launching(self):
+        with mock.patch.object(dot_bat_run, "execute_single_bat") as run_bat:
+            code, out = self._run_main(
+                "--java-tests", self.JAVA_PATH, "--dry-run", "--json")
+        self.assertEqual(code, 0)
+        run_bat.assert_not_called()
+        doc = json.loads(out)
+        self.assertTrue(doc["dryRun"])
+        argv = doc["commands"][0]["argv"]
+        self.assertIn("--offline", argv)
+        self.assertIn(":test", argv)
+        self.assertIn("--tests", argv)
+        self.assertEqual(argv[argv.index("--tests") + 1], "com.example.lms.WidgetTest")
+
+    def test_no_match_returns_no_tests_nonzero(self):
+        self.widget_test.unlink()
+        with mock.patch.object(dot_bat_run, "execute_single_bat") as run_bat:
+            code, out = self._run_main("--java-tests", self.JAVA_PATH, "--json")
+        self.assertNotEqual(code, 0)
+        run_bat.assert_not_called()
+        doc = json.loads(out)
+        self.assertEqual(code, doc["exitCode"])
+        self.assertEqual(doc["overallStatus"], "NO_TESTS")
+        self.assertEqual(doc["results"], [])
+
+    def test_partial_selection_never_runs_a_subset(self):
+        missing = "main/java/com/example/lms/Unrelated.java"
+        with mock.patch.object(dot_bat_run, "execute_single_bat") as run_bat:
+            code, out = self._run_main("--java-tests", self.JAVA_PATH, "--java-tests", missing, "--json")
+        run_bat.assert_not_called()
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["unmatched"], [missing])
+
+    def test_zero_exit_requires_execution_and_junit_evidence(self):
+        for status, expected in [("SKIPPED_DUPLICATE", 1), ("PASS", 4)]:
+            with self.subTest(status=status):
+                result = dict(status=status, exitCode=0, verdict="OK")
+                with mock.patch.object(dot_bat_run, "execute_single_bat", return_value=result):
+                    code, out = self._run_main("--java-tests", self.JAVA_PATH, "--json")
+                self.assertEqual(code, expected)
+                self.assertNotEqual(json.loads(out)["overallStatus"], "PASS")
+
+    def test_failure_exit_stops_and_propagates(self):
+        self._write_test(
+            "src/chatUiTest/java/com/example/lms/WidgetChatUiTest.java",
+            "WidgetChatUiTest",
+        )
+        failure = {
+            "status": "FAIL",
+            "exitCode": 17,
+            "verdict": "ERROR",
+            "bat": "gradlew.bat",
+            "durationMs": 0,
+        }
+        with mock.patch.object(dot_bat_run, "execute_single_bat", return_value=failure) as run_bat:
+            code, out = self._run_main("--java-tests", self.JAVA_PATH, "--json")
+        self.assertEqual(code, 17)
+        run_bat.assert_called_once()
+        doc = json.loads(out)
+        self.assertEqual(doc["overallStatus"], "FAIL")
+        self.assertEqual(doc["exitCode"], 17)
+        self.assertEqual(len(doc["commands"]), 2)
+        self.assertEqual(len(doc["results"]), 1)
+        args, kwargs = run_bat.call_args
+        self.assertEqual(args, ("gradlew.bat",))
+        extra = kwargs["extra_args"]
+        self.assertIn("--offline", extra)
+        self.assertIn(":test", extra)
+        self.assertIn("--tests", extra)
+        self.assertEqual(extra[extra.index("--tests") + 1], "com.example.lms.WidgetTest")
+
+    def test_auto_mix_rejected_and_auto_plan_unchanged(self):
+        with mock.patch.object(dot_bat_run, "execute_single_bat") as run_bat:
+            with mock.patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    self._run_main("--java-tests", self.JAVA_PATH, "--auto", "--json")
+        self.assertEqual(raised.exception.code, 2)
+        run_bat.assert_not_called()
+        plan, reason = dot_bat_run.plan_auto_bats(["Foo.java"])
+        self.assertEqual(plan, ["Start-RAG.bat", "Verify-RAG.bat"])
+        self.assertIn("Java/resource files modified", reason)
 
 
 class TestHeadlessExecution(unittest.TestCase):

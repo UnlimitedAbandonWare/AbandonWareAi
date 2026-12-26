@@ -234,6 +234,23 @@ class ScopedReloadRouterTests(unittest.TestCase):
         self.assertEqual(statuses["vibe-chat-refresh-dev"], "skipped")
         self.assertEqual(statuses["static-sync-hmr-check"], "skipped")
 
+    def test_main_cycle_cache_is_fresh_even_when_replaying_plan(self):
+        plan = self.mod.build_plan(["main/java/com/example/lms/service/ChatService.java"],
+                                   root=ROOT, target="main", role="coordinator", dry_run=False)
+        caches = []
+        def capture(argv, cwd):
+            if "scripts/java_scoped_test_picker.py" in argv:
+                return {"exit": 0, "stdout": '{"selectedTests":[{"fqcn":"x.Test"}]}'}
+            self.assertIn("scripts/chat_patch_verify_cycle.py", argv)
+            self.assertIn("--project-cache-dir", argv)
+            cache = Path(argv[argv.index("--project-cache-dir") + 1])
+            self.assertEqual(cache.parent, ROOT / "var/chat-vibe-refresh/project-caches")
+            caches.append(cache)
+            return {"exit": 0}
+        for _ in range(2):
+            self.assertTrue(self.mod.execute_plan(plan, runner=capture, root=ROOT)["ok"])
+        self.assertEqual(len(set(caches)), 2)
+
     def test_outside_root_input_blocks_execution_hints(self):
         plan = self.mod.build_plan([
             "main/java/com/example/lms/Foo.java",

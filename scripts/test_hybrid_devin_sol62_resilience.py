@@ -168,6 +168,149 @@ def test_bridge_stop_status_identifies_failure_without_retry(receipt, expected_c
     assert diag["retryAfterSec"] == (45 if expected_class == "RATE_LIMIT" else None)
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("receipt", [
+    {"httpStatus": 429, "retryAfterSec": 45},
+    {"statusCode": "429", "headers": {"Retry-After": "45"}},
+    {"dispatchReceipt": {"http_status": 429, "retryAfter": "45"}},
+])
+def test_registration_429_before_callback(monkeypatch, parallel, receipt):
+    import devin_fleet_orchestrate as fleet
+    import devin_fleet_parallel_ext as ext
+    task = dict(worker="w", index=0, title="one", goal="offline only", access="read-only",
+                acceptance=["unit check"], allowed_paths=[], context="")
+    result = dict(ok=False, subRunId="registered", state="BLOCKED", reason="auth_no_retry", **receipt)
+    monkeypatch.setattr(fleet, "run_devin_sub", lambda *a, **k: result)
+    callbacks = []
+    args = SimpleNamespace(dry_run=False, force=False, devin_sub=None,
+                           on_legacy_registration=lambda row: callbacks.append(row.copy()))
+    row = ext.parallel_claim_and_delegate([task], args)[0] if parallel else fleet._claim_and_delegate(task, args)
+    assert callbacks == [row] and row["run_id"] == "registered"
+    assert callbacks[0]["httpStatus"] == 429 and row["retryAfterSec"] == 45
+    assert row["reason"] == "auth_no_retry" and gov.classify_failure(row)["failureClass"] == "RATE_LIMIT"
+    assert not ({"headers", "dispatchReceipt"} & row.keys())
+
+
+@pytest.mark.parametrize("count", [1, 5, 10, 20])
+def test_offline_registrations_including_two_windows(monkeypatch, count):
+    from concurrent.futures import ThreadPoolExecutor
+    import devin_fleet_orchestrate as fleet
+    import devin_fleet_parallel_ext as ext
+    ids, callbacks = [], []
+    windows = 2 if count == 20 else 1
+    start = threading.Barrier(windows, timeout=10)
+
+    def submit(argv, *args, **kwargs):
+        worker = argv[argv.index("--title") + 1]
+        if worker in ("w0", "w10"):
+            start.wait()
+        ids.append(worker)
+        return dict(ok=True, run_id=worker, state="RUNNING" if worker == "w0" else "PENDING")
+
+    monkeypatch.setattr(fleet, "run_devin_sub", submit)
+    tasks = [dict(worker=f"w{i}", index=i, title=f"w{i}", goal="offline", access="read-only",
+                  acceptance=["check"], allowed_paths=[], context="") for i in range(count)]
+    with ThreadPoolExecutor(max_workers=windows) as pool:
+        groups = list(pool.map(lambda g: ext.parallel_delegate(g, on_registration=callbacks.append),
+                               [tasks[k:k + 10] for k in range(0, count, 10)]))
+    assert [row["run_id"] for group in groups for row in group] == [t["worker"] for t in tasks]
+    assert len(ids) == len(set(ids)) == len(callbacks) == count
+    assert groups[0][0]["state"] == "RUNNING"
+
+
+def test_provider_deadlines_and_resource_holds(env):
+    now = 1700000000
+    receipt = {"httpStatus": 429, "state": "DELIVERY_UNKNOWN", "reason": "auth_no_retry",
+               "headers": {"retry-after": "Tue, 14 Nov 2023 22:14:05 GMT"}}
+    diag = gov.classify_failure(receipt, now_epoch=now)
+    assert diag["failureClass"] == "RATE_LIMIT" and diag["retryAfterSec"] == 45
+    assert gov.classify_failure({"httpStatus": 429})["retryAfterSec"] is None
+    cb = gov.DevinCircuitBreaker(env.store)
+    both = dict(receipt, cooldownUntilUtc="2023-11-14T22:16:20Z")
+    cap = {"cooldownUntilUtc": both["cooldownUntilUtc"]}
+    assert gov.classify_failure(receipt, devin_capacity=cap, now_epoch=now)["retryAfterSec"] == 180
+    cb.record_failure(gov.classify_failure(both, now_epoch=now), now_epoch=now)
+    cb.record_failure(diag, now_epoch=now + 1)
+    assert gov.DevinCircuitBreaker(env.store).load(now_epoch=now + 46)["openUntilEpoch"] >= now + 180
+    for code in (401, 403):
+        auth = gov.classify_failure(dict(receipt, httpStatus=code))
+        assert auth["failureClass"] == "AUTH_ERROR"
+        cb.record_failure(auth, now_epoch=now + 50)
+        assert cb.record_failure(diag, now_epoch=now + 51)["authHold"]
+    for why in ("lowmem", "cpu_wait", "cap", "free_capacity_wait", "delivery_unknown"):
+        cap = dict(effectiveModelCap=0, reason=why)
+        assert gov.classify_failure({"state": "PENDING", "reason": why}, devin_capacity=cap)["failureClass"] != "RATE_LIMIT"
+
+
+def test_rate_floor_survives_transient_failures_and_restarts(env):
+    cb = gov.DevinCircuitBreaker(env.store, failure_threshold=2)
+    now = 1700000000
+    signal = gov.classify_failure({"httpStatus": 429, "retryAfterSec": 172800}, now_epoch=now)
+    cb.record_failure(signal, now_epoch=now)
+    for second in (1, 2):
+        cb.record_failure(gov.classify_failure({"reason": "read_timeout"}), now_epoch=now + second)
+    saved = cb.load(now_epoch=now + 3)
+    assert saved["openReason"] == "rate_limit" and saved["openUntilEpoch"] >= now + 172800
+    assert cb.evaluate(now_epoch=now + 90000)["admitCap"] == 0
+
+
+@pytest.mark.parametrize("code", [401, 403, 429])
+def test_installed_bound_terminal_signal(tmp_path, code):
+    import datetime
+    import devin_offload_cli as offload
+    path = Path(offload.DEVIN_SUB)
+    if not path.is_file():
+        pytest.skip("installed Windows bridge unavailable")
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    names = {"_provider_fields", "_bound_provider_stop", "_parse_utc_ts", "bound_process_exit"}
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    events = {}
+    ns = dict(os=os, re=re, datetime=datetime, rjson=lambda path, *a: events.get(Path(path).name))
+    exec(compile(tree, str(path), "exec"), ns)
+    exit_doc = dict(confirmed=True, scope="launched_process", pid=123)
+    events["runner-summary.json"] = dict(runId="native", launchedPid=123, processExit=exit_doc)
+    events["run.json"] = dict(runId="native", pid=123, endedAt="now", scope="devin-dispatch",
+                              processExit=exit_doc, launchObservation=dict(confirmed=True, state="started"))
+    stop = dict(generation="gen", runId="native", releaseRunLock=True, processExitConfirmed=True,
+                providerFailure="rate_limit" if code == 429 else "auth", httpStatus=code,
+                resetUntilUtc="2026-12-25T00:00:45Z")
+    events["dispatch-stop.json"] = stop
+    rec = dict(id="registered", state="NEEDS_CONFIRM", runDir=str(tmp_path), dispatchReceipt={"generation": "gen"})
+    fields = ns["_provider_fields"](rec)
+    assert fields == {"httpStatus": code, "resetUntilUtc": stop["resetUntilUtc"]}
+    stop.pop("httpStatus")
+    assert ns["_provider_fields"](rec) == {"resetUntilUtc": stop["resetUntilUtc"]}
+    stop["httpStatus"] = code
+    stop["generation"] = "foreign"
+    assert not ns["_provider_fields"](rec)
+    stop.update(generation="gen", runId="foreign")
+    assert not ns["_provider_fields"](rec)
+
+
+def test_installed_bridge_no_replay_or_header_leak():
+    import devin_offload_cli as offload
+    path = Path(offload.DEVIN_SUB)
+    if not path.is_file():
+        pytest.skip("installed Windows bridge unavailable")
+    # Exercise only definitions against synthetic receipts. No ticker or CLI.
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    names = {"start_devin", "brief_receipt", "_provider_fields", "_bound_provider_stop"}
+    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+    ns = dict(re=re, cfg=lambda: {}, DEVIN_DISPATCH="fixture", fence_rate_limit_replay=lambda rec: False,
+              _resolve_requested_model=lambda *a, **k: ("fixture", None), last_json=json.loads,
+              run_ps1=lambda argv: json.dumps(reply), rec_path=lambda rid: rid, log=lambda *a: None,
+              FREE_ADMISSION_WAIT={"cap"}, _parse_utc_ts=lambda _: None, time=time)
+    exec(compile(tree, str(path), "exec"), ns)
+    for code in (429, 401, 403):
+        reply = dict(ok=False, httpStatus=code, reason="cap", headers={"Retry-After": "45", "other": "discard"})
+        rec = ns["start_devin"](dict(id="rid", brief="fixture"))
+        view = ns["brief_receipt"](rec)
+        assert view["state"] == "BLOCKED" and view["httpStatus"] == code and view["reason"] == "cap"
+        assert view["retryAfter"] == "45" and "headers" not in view
+    for why in ("cap", "cpu_wait", "lowmem"):
+        assert "httpStatus" not in ns["_provider_fields"]({"reason": why})
+
+
 def test_02_partial_rate_limit_retry_after_jitter_and_live_preservation(env):
     diag = gov.classify_failure({"state": "FAILED", "httpStatus": 429, "reason": "Retry-After: 45"})
     assert diag["failureClass"] == "RATE_LIMIT" and diag["retryDevin"] is False and diag["tripCircuit"] is True

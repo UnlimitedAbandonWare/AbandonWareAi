@@ -52,14 +52,22 @@ def _dispatch_challenger_selector(raw: str, root: Path, cap_bytes: int) -> dict[
     view, _, arg = rest.partition(":")
     view = (view or "status").strip().lower()
     arg = arg.strip()
+    model_alias = {
+        "gemini-4-neon": "neon",
+        "gemini-4-carbon": "carbon",
+        "gemini-4-hydrogen": "hydrogen",
+    }
     try:
         eng = _load_challenger_engine()
         if view in ("", "status"):
             return eng.collect_status(root, campaign_id=arg, cap_bytes=cap_bytes)
         if view == "policy":
             import agy_native_policy as npol
-            req = arg.lower() if arg.lower() in ("auto", "carbon", "hydrogen") else "auto"
-            if req == "carbon":
+            req0 = model_alias.get(arg.lower(), arg.lower())
+            req = req0 if req0 in ("auto", "neon", "carbon", "hydrogen") else "auto"
+            if req == "neon":
+                pol = npol.resolve_model_execution_policy(selected_model=npol.NEON, repo_root=root)
+            elif req == "carbon":
                 pol = npol.resolve_model_execution_policy(selected_model=npol.CARBON, repo_root=root)
             elif req == "hydrogen":
                 pol = npol.resolve_model_execution_policy(selected_model=npol.HYDROGEN, repo_root=root)
@@ -73,8 +81,9 @@ def _dispatch_challenger_selector(raw: str, root: Path, cap_bytes: int) -> dict[
             model_arg = None
             goal_str = arg
             head, sep, tail = arg.partition(":")
-            if sep and head.strip().lower() in ("auto", "carbon", "hydrogen") and tail.strip():
-                model_arg = head.strip().lower()
+            head_req = model_alias.get(head.strip().lower(), head.strip().lower())
+            if sep and head_req in ("auto", "neon", "carbon", "hydrogen") and tail.strip():
+                model_arg = head_req
                 goal_str = tail.strip()
             return eng.build_dynamic_plan(root, goal=goal_str, model=model_arg)
         if view == "metrics":

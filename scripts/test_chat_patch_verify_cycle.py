@@ -158,8 +158,11 @@ def base_handler(tmp, overrides=None, *, test_selectors=None, jar_commit='unknow
         if argv[0] == 'node' or 'chat_public_browser_verify' in joined:
             out = Path(argv[argv.index('--out') + 1])
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps({'navigation': {'httpStatus': 200}}),
-                           encoding='utf-8')
+            report = {'navigation': {'httpStatus': 200}}
+            if '--expected-build-id' in argv:
+                expected = argv[argv.index('--expected-build-id') + 1]
+                report['heartbeat'] = {'match': True, 'runtimeRelease': {'buildId': expected}}
+            out.write_text(json.dumps(report), encoding='utf-8')
             return ok({'verdict': 'PASS', 'exitCode': 0,
                        'out': str(out)})
         raise AssertionError('unexpected subprocess: ' + joined)
@@ -717,6 +720,35 @@ class CycleCliTest(unittest.TestCase):
             self.assertIn('--require-operator-auth', node)
             self.assertNotIn('--browser-user-data-dir', node)
 
+    def test_unfinished_evidence_never_shadows_valid_jar(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, target='main', extra=['--skip-build-if-unchanged'])
+            cfg['prepare_only'] = True
+            jar = Path(tmp) / 'valid.jar'
+            source = (*cycle.source_fingerprints(cfg['root']), HEAD)
+            valid = dict(target='main', jar=str(jar), sha256=write_jar(jar, HEAD), tests=5,
+                         sourceSha256=source[0], packagedDigestsSha256=source[1],
+                         sourceProvenance=dict(headCommit=HEAD, archiveCommit=HEAD, archiveBuildId='fixture'),
+                         selectors=list(cfg['selectors']), observedSelectors=list(cfg['selectors']),
+                         testIdentitySchema=1, startedAt='2026-01-01T00:00:00+00:00',
+                         verifiedAt='2026-01-01T00:00:01+00:00')
+            cycles = cfg['state_dir'] / 'cycles'
+            path = cycles / 'recent' / 'build.json'
+            for bad in (dict(tests=0), dict(tests=True), dict(tests='1'), dict(verifiedAt=None),
+                        dict(verifiedAt='invalid'), dict(startedAt='2026-01-01T00:00:00'),
+                        dict(verifiedAt='2025-01-01T00:00:00+00:00')):
+                with self.subTest(bad=bad):
+                    cycle.save_json(path, dict(valid, **bad))
+                    self.assertIsNone(cycle.reuse_prior_build({'cfg': cfg}, source))
+            exact = cycles / 'exact' / 'build.json'
+            cycle.save_json(exact, valid)
+            unknown = Path(tmp) / 'unknown.jar'
+            cycle.save_json(path, dict(valid, jar=str(unknown), sha256=write_jar(unknown),
+                                        sourceProvenance=dict(valid['sourceProvenance'], archiveCommit='unknown')))
+            os.utime(exact, (1000, 1000))
+            self.assertEqual(cycle.reuse_prior_build({'cfg': cfg}, source)['reusedFrom'], 'exact')
+
     def test_skip_build_if_unchanged_reuses_matching_jar(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(tmp, target='main',
@@ -734,7 +766,8 @@ class CycleCliTest(unittest.TestCase):
                                     'selectors': list(cfg['selectors']),
                                     'observedSelectors': list(cfg['selectors']),
                                     'testIdentitySchema': 1,
-                                    'startedAt': '2026-11-25T00:00:00+00:00'})
+                                    'startedAt': '2026-11-25T00:00:00+00:00',
+                                    'verifiedAt': '2026-11-25T00:00:01+00:00'})
             runner = FakeRunner(base_handler(tmp))
             receipt = cycle.run_cycle(cfg, runner=runner, http=http_up,
                                       env={'AWX_EXEC_ROLE': 'coordinator'})
@@ -1047,6 +1080,23 @@ class CycleCliTest(unittest.TestCase):
                 'recoveryHint': 'python -B scripts/agent_scope_lease.py reclaim --dry-run',
             })
             self.assertFalse(runner.find('gradlew.bat'))
+
+    def test_pinned_browser_pass_requires_heartbeat_for_the_exact_build(self):
+        for heartbeat in (None, {}, {'match': True}, {'match': True, 'runtimeRelease': {'buildId': 'other'}}):
+            with self.subTest(heartbeat=heartbeat), tempfile.TemporaryDirectory() as tmp:
+                cfg = make_cfg(tmp)
+
+                def handler(argv):
+                    self.assertEqual('expected', argv[argv.index('--expected-build-id') + 1])
+                    if heartbeat is not None:
+                        cycle.save_json(Path(argv[argv.index('--out') + 1]), {'heartbeat': heartbeat})
+                    return ok({'verdict': 'PASS'})
+
+                ctx = {'cfg': cfg, 'missing': [], 'steps': [], 'classification': None,
+                       'run': FakeRunner(handler), 'build': {'jar': 'fixture.jar', 'buildId': 'expected'}}
+                with self.assertRaises(cycle.CycleAbort):
+                    cycle.step_browser(ctx)
+                self.assertEqual(ctx['classification'], 'browser-heartbeat-unverified')
 
     def test_browser_step_rejects_stale_assets_and_heartbeat_mismatch(self):
         cases = (

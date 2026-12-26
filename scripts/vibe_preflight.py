@@ -579,12 +579,14 @@ def check_tool_pick(root, ask, for_agent=None, uaw_cached_only=True):
     if not isinstance(doc, dict):
         return {"status": "warn", "reason": "pick-returned-non-dict"}
     route = tool_pick_route(doc)
+    preflight = doc.get("preflight")
+    command = preflight.get("nextCommand") if isinstance(preflight, dict) else doc.get("primaryCommand")
     row = {"status": "ok",
            "intent": route["intent"],
            "triggerId": doc.get("triggerId"),
            "skill": route["skill"],
            "routeSource": route["routeSource"],
-           "primaryCommand": str(doc.get("primaryCommand") or "")[:160],
+           "primaryCommand": str(command or "")[:160],
            "routeMode": doc.get("routeMode"),
            "verifiedExisting": bool(doc.get("verifiedExisting")),
            "executionStatus": doc.get("executionStatus") or "NOT_RUN"}

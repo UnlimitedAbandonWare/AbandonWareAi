@@ -4826,6 +4826,10 @@ const genericEmptyEvidenceRailText = nodeText(genericEmptyEvidenceRail);
     !chatWindow.querySelector('[data-role="stream-diagnostic"]'), 'default transcript must exclude unknown developer events');
   traceFixtureToggle.checked = true;
   vm.runInContext(unknownEventCall, context);
+  assert(chatWindow.children.length === unknownEventChildrenBefore &&
+    !chatWindow.querySelector('[data-role="stream-diagnostic"]'), 'unverified preferences must exclude diagnostics');
+  traceFixtureToggle.dataset.tracePreference = 'verified';
+  vm.runInContext(unknownEventCall, context);
   const unknownDiagnostic = chatWindow.querySelector('[data-role="stream-diagnostic"]');
   assert(
     chatWindow.children.length === unknownEventChildrenBefore + 1 &&

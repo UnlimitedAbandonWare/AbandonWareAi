@@ -44,7 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import central_exec_coordinator as coord  # noqa: E402
 import agy_campaign_command as campaign_command  # noqa: E402
-from agy_native_policy import evaluate_native_policy, native_model_excluded  # noqa: E402
+from agy_native_policy import evaluate_native_policy, normalize_native_model_selection  # noqa: E402
 from devin_free_model_policy import MANAGED_MODEL_FAMILIES, managed_model_id  # noqa: E402
 
 CAMPAIGN_SCHEMA = "awx.agy-continuous-campaign.v1"
@@ -87,6 +87,11 @@ SOL_FIVE_ROLES: dict[str, dict[str, Any]] = {
     "sol-4": {"slot": 4, "role": "sol-architect", "focus": "legacy_coupling_bottleneck_audit", "allowEdit": False},
     "sol-5": {"slot": 5, "role": "sol-verifier", "focus": "counterexample_and_final_acceptance", "allowEdit": False},
 }
+VALID_TASK_DEALERS = frozenset({"auto", "agy", "codex", "devin"} | set(SOL_FIVE_ROLES))
+NON_NATIVE_MODEL_NAME_RE = re.compile(
+    r"^(?:(?:(?:openai|devin|cognition):)*(?:gpt[-_ ]?\d|swe[-_ ]?\d)|(?:agy-native|codex-subdealer))",
+    re.I,
+)
 
 FINISHED_STAGES = frozenset({"PASS", "SKIPPED", "RESOLVED_BY_CODEX_SUBDEALER"})
 VERIFIED_WORK_STAGES = frozenset({"PASS", "RESOLVED_BY_CODEX_SUBDEALER"})
@@ -350,17 +355,22 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
     if raw_val is not None and not isinstance(raw_val, str):
         raise ValueError(f"invalid-model-type:{type(raw_val).__name__}")
     raw_model = str(raw_val or "").strip()
-    if raw_model and native_model_excluded(raw_model, f"agy:{raw_model}"):
-        raise ValueError(f"blocked-neon-model:{raw_model}")
     model = raw_model or managed_model_id()
     if BLOCKED_BILLING_RE.search(model):
         raise ValueError(f"blocked-paid-or-ultrafast-model:{model}")
-    # Keep gpt-6.2-sol as default; allow explicit gpt-6.1-sol per 2026-12-07 user directive without silent substitution.
-    if model not in MANAGED_MODEL_FAMILIES and model not in {"gpt-6.2-sol", "gpt-6.1-sol", "agy-native", "codex-subdealer", "auto"}:
+    # Keep gpt-6.2-sol as default; allow explicit gpt-6.1-sol, gpt-6.3-astra, and native Gemini models without silent substitution.
+    if model not in MANAGED_MODEL_FAMILIES and model not in {
+        "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.3-astra",
+        "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen",
+        "agy-native", "codex-subdealer", "auto",
+    } and not re.fullmatch(r"gemini-4-(?:neon|carbon|hydrogen)(?:-[a-z0-9]+)*", model, re.I):
         raise ValueError(f"unsupported-explicit-model:{model}")
     raw_dealer = str(raw.get("dealer") or "").strip()
-    if raw_dealer and native_model_excluded(raw_dealer, f"agy:{raw_dealer}"):
-        raise ValueError(f"blocked-neon-dealer:{raw_dealer}")
+    dealer = raw_dealer.lower()
+    if dealer and dealer not in VALID_TASK_DEALERS:
+        model_like = normalize_native_model_selection(raw_dealer) is not None or NON_NATIVE_MODEL_NAME_RE.match(raw_dealer)
+        reason = "model-name-not-allowed-in-dealer" if model_like else "invalid-dealer"
+        raise ValueError(f"{reason}:{raw_dealer}")
     after = [str(x).strip() for x in (raw.get("after") or raw.get("dependsOn") or []) if str(x).strip()]
     on_failure = [str(x).strip() for x in (raw.get("on_failure") or []) if str(x).strip()]
     finding = raw.get("on_finding")
@@ -408,7 +418,7 @@ def _normalize_task_entry(raw: dict[str, Any], wave_id: str, repo_root: Path) ->
         "completedChecks": [],
         "remainingAcceptance": list(acc),
         "stage": "READY",
-        "assignedDealer": str(raw.get("dealer") or "").strip() or "auto",
+        "assignedDealer": dealer or "auto",
         "explicitModel": bool(raw_model),
         "model": model,
         "run_id": raw.get("existing_run_id"),
@@ -628,7 +638,7 @@ def route_agent_specialty(
     campaign_doc: dict[str, Any] | None = None,
     sol_available_slots: int = 1,
 ) -> dict[str, str]:
-    """Select optimal dealer across all 7 dynamic factors while enforcing stage, handoff, quota, and Neon fences."""
+    """Select optimal dealer across all 7 dynamic factors while enforcing stage, handoff, quota, and model-availability fences."""
     fenced = _fence_non_runnable_task_stage(task, campaign_doc)
     if fenced is not None:
         return fenced
@@ -647,10 +657,8 @@ def route_agent_specialty(
     diff = str(task.get("difficulty") or "").strip().lower()
     critical = int(task.get("basePriority", 2)) == 0 or int(task.get("downstreamUnblockCount") or 0) >= 2
     explicit = str(task.get("assignedDealer") or "auto").strip().lower()
-    neon_overridden = False
-    if explicit and native_model_excluded(explicit, f"agy:{explicit}"):
+    if explicit not in VALID_TASK_DEALERS:
         explicit = "auto"
-        neon_overridden = True
     if explicit not in {"", "auto"}:
         if explicit == "devin" and (not free_policy_ok or devin_effective_slots <= 0):
             fb = "sol-3" if (critical and sol_available_slots > 0) else ("codex" if (codex_lead or not agy_allowed) else "agy")
@@ -664,7 +672,7 @@ def route_agent_specialty(
 
     goal_lower = f"{task.get('title', '')} {task.get('goal', '')}".lower()
     fcore = {coord.canon(p) for p in (fixed_core_paths or set())}
-    prefix = "neon_excluded_" if neon_overridden else ""
+    prefix = ""
     if "counterexample" in goal_lower or "final_acceptance" in goal_lower or task.get("independentAcceptance") is True:
         return {"dealer": "sol-5", "action": "DISPATCH", "reason": prefix + "independent_counterexample_and_acceptance"}
     if rep_fail >= 2 and 1 <= len(paths) <= 3:

@@ -41,16 +41,37 @@ function Get-DispatchReceipt {
 
     $status = 'UNKNOWN'
     $reason = 'invalid_or_incomplete_receipt'
+    $httpStatus = $null
+    $retryAfterSec = $null
+    $retryAfter = $null
+    $stopNoRetry = $false
     if ($receipt -is [pscustomobject] -and $receipt.ok -is [bool]) {
-        if ($receipt.reason -match '\b(401|403|429)\b|rate[_ -]?limit|auth_no_retry') {
-            $reason = 'auth_no_retry'
-        } elseif ($receipt.reason -match '^[a-zA-Z0-9_-]{1,64}$') {
+        if (($receipt.httpStatus -is [int] -or $receipt.httpStatus -is [long]) -and
+            $receipt.httpStatus -ge 100 -and $receipt.httpStatus -le 599) {
+            $httpStatus = [int]$receipt.httpStatus
+        }
+        $stopNoRetry = $httpStatus -in @(401, 403, 429) -or
+            $receipt.reason -match '^provider_http_(401|403|429)$|\b(401|403|429)\b|rate[_ -]?limit|auth_no_retry'
+        if ($receipt.reason -match '^[a-zA-Z0-9_-]{1,64}$') {
             $reason = [string]$receipt.reason
+        }
+        $seconds = $receipt.retryAfterSec
+        if (($seconds -is [int] -or $seconds -is [long] -or $seconds -is [double]) -and
+            $seconds -ge 0 -and -not [double]::IsInfinity($seconds)) {
+            $retryAfterSec = $seconds
+        }
+        $date = [datetimeoffset]::MinValue
+        $httpDates = [string[]]@('r', "dddd, dd-MMM-yy HH:mm:ss 'GMT'", 'ddd MMM dd HH:mm:ss yyyy', 'ddd MMM  d HH:mm:ss yyyy')
+        if ($receipt.retryAfter -is [string] -and $receipt.retryAfter.Length -le 64 -and
+            ($receipt.retryAfter -match '^[0-9]+$' -or [datetimeoffset]::TryParseExact(
+                $receipt.retryAfter, $httpDates, [Globalization.CultureInfo]::InvariantCulture,
+                [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$date))) {
+            $retryAfter = $receipt.retryAfter
         }
         if ($receipt.state -eq 'DELIVERY_UNKNOWN' -or $reason -eq 'sub_registration_pending' -or
             ($receipt.state -eq 'DISPATCHING' -and -not $receipt.ok)) {
             $status = 'UNKNOWN'
-        } elseif (-not $receipt.ok -or $reason -eq 'auth_no_retry') {
+        } elseif (-not $receipt.ok) {
             $status = 'REJECTED'
         } elseif ($ExitCode -eq 0 -and $receipt.dryRun -is [bool] -and -not $receipt.dryRun -and
                   $receipt.subRunId -is [string] -and
@@ -75,7 +96,11 @@ function Get-DispatchReceipt {
         }
     }
 
-    [pscustomobject]@{ Status = $status; Reason = $reason; RunId = $receipt.subRunId }
+    [pscustomobject]@{
+        Status = $status; Reason = $reason; RunId = $receipt.subRunId
+        httpStatus = $httpStatus; retryAfterSec = $retryAfterSec; retryAfter = $retryAfter
+        stopNoRetry = $stopNoRetry
+    }
 }
 
 $tasks = @(
@@ -325,7 +350,7 @@ if (-not (Test-Path -LiteralPath $sub -PathType Leaf)) {
 $stop = $false
 $results = @(foreach ($brief in $briefs) {
     $result = if ($stop) {
-        [pscustomobject]@{ Status = 'NOT_SUBMITTED'; Reason = 'auth_no_retry'; RunId = '' }
+        [pscustomobject]@{ Status = 'NOT_SUBMITTED'; Reason = 'provider_stop_no_retry'; RunId = '' }
     } else {
         try {
             if (-not [IO.File]::Exists($brief.Brief)) {
@@ -348,10 +373,11 @@ $results = @(foreach ($brief in $briefs) {
             Get-DispatchReceipt -OutputLines $reply -ExitCode $LASTEXITCODE
         }
     }
-    if ($result.Reason -eq 'auth_no_retry') { $stop = $true }
+    if ($result.stopNoRetry) { $stop = $true }
     [pscustomobject]@{
         Id = $brief.Id; Slug = $brief.Slug; Brief = $brief.Brief
         Status = $result.Status; Reason = $result.Reason; RunId = $result.RunId
+        httpStatus = $result.httpStatus; retryAfterSec = $result.retryAfterSec; retryAfter = $result.retryAfter
     }
 })
 

@@ -384,6 +384,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
         private final String key, token;
         private final boolean stream;
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final AtomicBoolean detached = new AtomicBoolean();
         Claim(String key, String token, boolean stream) { this.key = key; this.token = token; this.stream=stream; }
         void complete(Object result) {
             var persistence = stream
@@ -400,7 +401,7 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 long now = System.currentTimeMillis();
                 if (persistence == ephemeralAnswer) {
                     jdbc.update("UPDATE awx_chat_requests SET state='EPHEMERAL',completed_at=?,expires_at=? "
-                            + "WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",
+                            + "WHERE key_hash=? AND claim_token=? AND state IN ('IN_PROGRESS','OUTCOME_UNKNOWN')",
                             now, now + RETENTION_MS, key, token);
                     return;
                 }
@@ -415,7 +416,9 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
                 if(encoded.length>2*1024*1024)throw new IllegalStateException("result_limit");
                 String body=new String(encoded,StandardCharsets.UTF_8);
                 transactions.executeWithoutResult(status->{
-                    int changed=jdbc.update("UPDATE awx_chat_requests SET state='COMPLETED',completed_at=?,expires_at=? WHERE key_hash=? AND claim_token=? AND state='IN_PROGRESS'",now,now+RETENTION_MS,key,token);
+                    int changed=jdbc.update("UPDATE awx_chat_requests SET state='COMPLETED',completed_at=?,expires_at=? "
+                            + "WHERE key_hash=? AND claim_token=? AND state IN ('IN_PROGRESS','OUTCOME_UNKNOWN')",
+                            now,now+RETENTION_MS,key,token);
                     if(changed==1)jdbc.update("INSERT INTO awx_chat_request_results(key_hash,result_json,content_type) VALUES(?,?,?)",key,body,stream?"text/event-stream":"application/json");
                 });
             } catch(Exception unavailable) { markUnknown(); }
@@ -433,8 +436,11 @@ public final class ChatGenerationAdmissionFilter extends OncePerRequestFilter {
             }
         }
         void finish(boolean completed) {
-            if (!finished.compareAndSet(false, true)) return;
-            // HTTP/SSE termination alone does not certify an exact semantic result.
+            // A detached SSE worker can still deliver its typed receipt. Fence re-dispatch
+            // immediately, but leave the original claim's one terminal callback available.
+            if (stream) {
+                if (finished.get() || !detached.compareAndSet(false, true)) return;
+            } else if (!finished.compareAndSet(false, true)) return;
             markUnknown();
         }
         private void markUnknown() {

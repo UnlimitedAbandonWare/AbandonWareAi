@@ -23,6 +23,7 @@ Solves the vibe coding .bat issues:
 Usage:
     python -B scripts/dot_bat_run.py <bat-file-or-alias> [args...]
     python -B scripts/dot_bat_run.py --auto [--dry-run]
+    python -B scripts/dot_bat_run.py --java-tests main/java/com/example/lms/Foo.java [--dry-run] [--json]
     python -B scripts/dot_bat_run.py --list
     python -B scripts/dot_bat_run.py <bat> --json
     python -B scripts/dot_bat_run.py status --dedupe-sec 60 --json
@@ -731,6 +732,141 @@ def run_sequence(
     }
 
 
+def _java_test_plan(paths: List[str]) -> dict:
+    if __package__:
+        from . import java_scoped_test_picker as picker
+    else:
+        import java_scoped_test_picker as picker
+
+    # A fresh build directory keeps old JUnit reports out of this invocation.
+    out = PROJECT_ROOT / "var" / "bat-runs" / "java"
+    if out.resolve() != out or re.search(r'[&|<>^%!"\r\n]', str(out)):
+        raise ValueError("unsafe build path")
+    plan = picker.build_plan(PROJECT_ROOT, paths, task_id=uuid.uuid4().hex, build_root_dir=str(out))
+    if any(i["kind"] != "java" or i["status"] != "in-scope" for i in plan["inputs"]):
+        raise ValueError("expected active Java source paths")
+    covered = {path for row in plan["selectedTests"] for path in row["inputs"]}
+    plan["unmatched"] = [i["path"] for i in plan["inputs"] if i["path"] not in covered]
+    host = plan["buildHostId"]
+    if not picker.HOST_ID_RE.fullmatch(host) or host in (".", ".."):
+        raise ValueError("invalid build host")
+    cache = str(out / host / "project-cache")
+    for cmd in plan["commands"]:
+        task, selectors = cmd["task"], cmd["selectors"]
+        if task not in picker.TASK_ORDER or not selectors or not all(
+            re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*", s) for s in selectors
+        ):
+            raise ValueError("unsafe Java test selection")
+        # Never pass a display command, wildcard or user-supplied flags to cmd.exe.
+        expected = picker.command_for_task(task, selectors, host, cache, str(out))
+        if cmd["argv"] != expected["argv"]:
+            raise ValueError("unexpected Gradle arguments")
+        cmd["argv"] = ["--max-workers=1" if a == "--max-workers=2" else a for a in cmd["argv"]]
+        cmd["argv"][1:1] = ["--no-build-cache", "-Porg.gradle.java.installations.auto-download=false"]
+        cmd["commandLine"] = picker.quote_command(cmd["argv"])
+    selected = {(row["task"], row["fqcn"]) for row in plan["selectedTests"]}
+    scheduled = {(cmd["task"], name) for cmd in plan["commands"] for name in cmd["selectors"]}
+    if selected != scheduled:
+        raise ValueError("incomplete Java test plan")
+    return plan
+
+
+def _java_test_count(build_dir: Path, cmd: dict) -> int:
+    import xml.etree.ElementTree as ET
+
+    # Gradle can exit zero for a skipped or NO-SOURCE task.
+    folder = build_dir / "test-results" / cmd["task"].lstrip(":")
+    matched = set()
+    count = 0
+    try:
+        for xml in folder.glob("TEST-*.xml"):
+            suite = ET.parse(xml).getroot()
+            if (suite.get("failures", "0") != "0" or suite.get("errors", "0") != "0"
+                    or suite.find(".//failure") is not None or suite.find(".//error") is not None):
+                return 0
+            for case in suite.iter("testcase"):
+                name = case.get("classname", "").split("$")[0]
+                if name in cmd["selectors"] and case.find("skipped") is None:
+                    matched.add(name)
+                    count += 1
+    except (OSError, ET.ParseError):
+        return 0
+    return count if matched == set(cmd["selectors"]) else 0
+
+
+def _wrapper_cached() -> bool:
+    # --offline applies to Gradle after the wrapper has located its distribution.
+    wrapper = PROJECT_ROOT / "gradle" / "wrapper"
+    if not (wrapper / "gradle-wrapper.jar").is_file():
+        return True  # This repository's BAT falls back to the installed system Gradle.
+    try:
+        props = (wrapper / "gradle-wrapper.properties").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    match = re.fullmatch(r"distributionUrl=(https://services\.gradle\.org/distributions/(gradle-[\w.-]+)-(bin|all)\.zip)",
+                         props.strip().replace(r"\:", ":"))
+    if not match:
+        return False
+    url, version, kind = match.groups()
+    # Gradle's wrapper cache directory uses the URI digest in base 36.
+    number = int(hashlib.md5(url.encode(), usedforsecurity=False).hexdigest(), 16)
+    key = ""
+    while number:
+        number, digit = divmod(number, 36)
+        key = "0123456789abcdefghijklmnopqrstuvwxyz"[digit] + key
+    home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
+    dist = f"{version}-{kind}"
+    cached = home / "wrapper" / "dists" / dist / key
+    launcher = cached / version / "lib" / ("gradle-launcher-" + version.removeprefix("gradle-") + ".jar")
+    return (cached / (dist + ".zip.ok")).is_file() and launcher.is_file()
+
+
+def _execute_java_commands(plan: dict, results: list, timeout: int) -> Tuple[str, int]:
+    if not _wrapper_cached():
+        return "WRAPPER_NOT_CACHED", 5
+    for cmd in plan["commands"]:
+        result = execute_single_bat("gradlew.bat", extra_args=cmd["argv"][1:],
+                                    timeout=timeout, headless=True, alerts=False)
+        results.append(result)
+        code = result.get("exitCode")
+        if (code != 0 or result.get("status") != "PASS" or result.get("verdict") != "OK"
+                or result.get("reused") or result.get("holdDetected")):
+            return "FAIL", code or 1
+        result["testsRun"] = _java_test_count(Path(plan["buildDir"]), cmd)
+        if not result["testsRun"]:
+            result.update(status="UNVERIFIED", verdict="ERROR", failureClass="test-evidence")
+            return "UNVERIFIED", 4
+    return "PASS", 0
+
+
+def _run_java_tests(args: argparse.Namespace) -> int:
+    report = dict(schemaVersion=SCHEMA, dryRun=args.dry_run, results=[], commands=[])
+    try:
+        plan = _java_test_plan(args.java_tests)
+    except (KeyError, TypeError, ValueError, OSError):
+        status, code = "INVALID_PLAN", 2
+    else:
+        report["unmatched"] = plan["unmatched"]
+        if plan["unmatched"] or not plan["commands"]:
+            status, code = "NO_TESTS", 3
+        elif args.dry_run:
+            report["commands"] = plan["commands"]
+            status, code = "DRY_RUN", 0
+        else:
+            report["commands"] = plan["commands"]
+            status, code = _execute_java_commands(plan, report["results"], args.timeout or 300)
+    report.update(overallStatus=status, exitCode=code, count=len(report["results"]))
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        for path in report.get("unmatched", []):
+            print(f"[JAVA_TESTS] No selected test for {path}")
+        for cmd in report["commands"]:
+            print(cmd["commandLine"])
+        print(f"[JAVA_TESTS] {status} (exit={code}, tasks run={report['count']})")
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Unified fail-safe .bat runner & auto-detector for dot & GrokBot."
@@ -745,6 +881,10 @@ def main():
         "extra_args",
         nargs="*",
         help="Additional arguments passed to the BAT file",
+    )
+    parser.add_argument(
+        "--java-tests", action="append", metavar="JAVA_PATH",
+        help="Run only picker-selected offline Gradle tests for a Java source path (repeatable)",
     )
     parser.add_argument(
         "--auto",
@@ -796,6 +936,11 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.java_tests is not None:
+        if (args.auto or args.list or args.target or args.extra_args or args.show_window
+                or args.dedupe_sec or args.dedupe_window_sec or (args.timeout is not None and args.timeout <= 0)):
+            parser.error("--java-tests accepts only paths, --dry-run, --json, --timeout and --no-alert")
+        return _run_java_tests(args)
     if args.dedupe_window_sec < 0 or not math.isfinite(args.dedupe_window_sec):
         parser.error("--dedupe-window-sec requires a finite nonnegative value")
 

@@ -219,7 +219,9 @@ def _native_request(args, now):
     usage = json.loads(usage_arg) if usage_arg else None
     if direct_observation:
         usage = capture_current_observation(usage, now=now)
-    recommendation = evaluate_native_policy(usage, bounded_work=bounded, now=now, observed_now=direct_observation)
+    recommendation = evaluate_native_policy(
+        usage, bounded_work=bounded, selected_model=args.native_model, now=now, observed_now=direct_observation,
+    )
     selected = args.native_model or recommendation["requestedModel"]
     hydrogen = selected in (HYDROGEN, "hydrogen") or selected.startswith((HYDROGEN + "-", "hydrogen-"))
     if usage_arg and (

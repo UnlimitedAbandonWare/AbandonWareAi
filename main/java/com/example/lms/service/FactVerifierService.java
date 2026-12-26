@@ -682,6 +682,34 @@ public class FactVerifierService {
                 && !SearchDecisionService.hasExplicitEvidenceSearchIntent(question);
     }
 
+    private static final Pattern STANDARD_NUMBER = Pattern.compile(
+            "(?i)(?<![a-z0-9])RFC\\h*([1-9][0-9]{2,4})(?![a-z0-9])");
+
+    static String requestedStandard(String text) {
+        if (text == null) return null;
+        var matches = STANDARD_NUMBER.matcher(text);
+        if (!matches.find()) return null;
+        String number = matches.group(1);
+        while (matches.find()) if (!number.equals(matches.group(1))) return null;
+        return number;
+    }
+
+    static boolean matchesStandard(String number, String source) {
+        if (number == null || source == null) return false;
+        try {
+            var uri = java.net.URI.create(source);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getRawUserInfo() != null
+                    || (uri.getPort() != -1 && uri.getPort() != 443) || uri.getRawQuery() != null) return false;
+            String path = uri.getRawPath();
+            return ("www.rfc-editor.org".equalsIgnoreCase(uri.getHost())
+                    && (("/rfc/rfc" + number + ".html").equals(path) || ("/rfc/rfc" + number).equals(path)))
+                    || ("datatracker.ietf.org".equalsIgnoreCase(uri.getHost())
+                    && ("/doc/html/rfc" + number).equals(path));
+        } catch (IllegalArgumentException malformed) {
+            return false;
+        }
+    }
+
     private String verifyInternal(String question, String context, String memory, String draft, String model,
                                   boolean isFollowUp, int attempt, VerificationState state) {
         if (!StringUtils.hasText(draft)) {
@@ -693,8 +721,24 @@ public class FactVerifierService {
         // The resolved question carries the follow-up subject. Only retrieved content can verify a claim.
         RiskBand risk = QueryRiskClassifier.classify(question, null);
         state.riskBand = risk;
-        String sourceContext = readOrdinaryCitedPage(question, context == null ? "" : context,
-                isFollowUp, risk, state).context();
+        Map<String, ClaimVerifierService.WebPassage> standardOriginals = Map.of();
+        // Hydrate only admitted URLs of the requested publication. Keep the ordinary entity,
+        // conflict and meta checks and verify the corrected text against these exact markers.
+        if (attempt == 0 && state.officialCitationRequired && state.officialPageFetchAllowed
+                && state.attributedSubsetAllowed && risk != RiskBand.HIGH && !state.failSoft
+                && !state.sourceTrustUncertain && !state.promotedWebSources.isEmpty()
+                && !com.example.lms.service.rag.WebSearchRetriever.hasTerminalProviderReceipt()) {
+            String standard = requestedStandard(question);
+            if (standard != null && state.promotedWebSources.values().stream()
+                    .allMatch(source -> matchesStandard(standard, source.url()))) {
+                standardOriginals = fetchOfficialRepairSources(state.promotedWebSources, question);
+            }
+        }
+        String sourceContext = standardOriginals.isEmpty()
+                ? readOrdinaryCitedPage(question, context == null ? "" : context,
+                isFollowUp, risk, state).context()
+                : standardOriginals.values().stream().map(ClaimVerifierService.WebPassage::excerpt)
+                        .collect(java.util.stream.Collectors.joining("\n\n"));
         var ordinaryPassages = state.ordinarySubsetPassages;
         String boundOrdinaryDraft = ordinaryPassages.isEmpty() ? ""
                 : bindRepairMarkers(normalizeRepairCitationSpacing(draft, ordinaryPassages), ordinaryPassages);
@@ -769,7 +813,8 @@ public class FactVerifierService {
                     ordinaryEntityRepair = true;
                 }
             }
-            if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()) {
+            if (vr.isEntityMismatch() && comparison == null && !checkDetachedSubset && entityRepairSources.isEmpty()
+                    && standardOriginals.isEmpty()) {
                 // A snippet can omit an entity in its admitted original. Require a complete bound verdict below.
                 checkOfficialOriginal = attempt == 0 && "ready".equals(officialRecoveryGate(state, risk))
                         && allowsIndependentSourceRecovery(isFollowUp, risk, state)
@@ -984,6 +1029,15 @@ public class FactVerifierService {
             if (checkOfficialOriginal) state.releaseBlocked = true;
             state.reject("rejected");
             return "정보 없음";
+        }
+        if (!standardOriginals.isEmpty()) {
+            if (state.failSoft || state.sourceTrustUncertain || (!contextCanAnswer && !metaInsufficient)) {
+                state.reject("insufficient");
+                return draft;
+            }
+            String checked = verifyAttributedRepair(question, draft, model, standardOriginals, state, true, true);
+            if (state.attributedRepairAccepted && !state.releaseBlocked) state.verifiedOfficialPassages = standardOriginals;
+            return checked;
         }
         if (!entityRepairSources.isEmpty()) {
             if (TimeBudgetContext.get().remainingMillis() < 2_000L) {
@@ -1811,7 +1865,24 @@ public class FactVerifierService {
 
     private Map<String, ClaimVerifierService.WebPassage> fetchOfficialRepairSources(
             Map<String, ClaimVerifierService.WebPassage> passages, String question) {
-        return fetchOfficialRepairSources(officialRepairCandidates(passages, false), question, false, false);
+        var candidates = officialRepairCandidates(passages, false);
+        String number = requestedStandard(question);
+        if (number != null && candidates.size() == 1 && passages.size() > 1) {
+            var first = candidates.get(0);
+            String url = first.getValue().url();
+            if (matchesStandard(number, url) && numberedFragment(url)) {
+                // Two citations in a single publication remain one authority for independent checks.
+                String document = url.substring(0, url.indexOf('#'));
+                var sibling = passages.entrySet().stream()
+                        .filter(e -> !first.getKey().equals(e.getKey()))
+                        .filter(e -> matchesStandard(number, e.getValue().url()))
+                        .filter(e -> e.getValue().url().startsWith(document + "#")
+                                && numberedFragment(e.getValue().url()) && !url.equals(e.getValue().url()))
+                        .min(Map.Entry.comparingByKey());
+                if (sibling.isPresent()) candidates = List.of(first, sibling.get());
+            }
+        }
+        return fetchOfficialRepairSources(candidates, question, false, false);
     }
 
     private List<Map.Entry<String, ClaimVerifierService.WebPassage>> officialRepairCandidates(
@@ -1850,22 +1921,29 @@ public class FactVerifierService {
         return withinVerifierStage("sourceFetch", 1_800L, 3, () -> {
             var refreshed = new LinkedHashMap<String, ClaimVerifierService.WebPassage>();
             int fetchAttempts = 0;
+            var pages = new LinkedHashMap<String, String>();
             for (var entry : candidates) {
                 if (refreshed.size() == 2) break;
                 com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();
                 var budget = TimeBudgetContext.get();
                 if (budget == null || budget.remainingMillis() <= 0L) break;
-                fetchAttempts++;
                 var source = entry.getValue();
-                var fetched = sourcePageScraper.fetchEvidencePage(source.url(), 1_000, sectionRequested);
-                if (fetched.stopAfterAccessFailure()) {
-                    TraceStore.put("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure", true);
-                    break;
+                String document = source.url().split("#", 2)[0];
+                if (!pages.containsKey(document)) {
+                    fetchAttempts++;
+                    var fetched = sourcePageScraper.fetchEvidencePage(source.url(), 1_000, sectionRequested);
+                    if (fetched.stopAfterAccessFailure()) {
+                        TraceStore.put("factVerifier.attributedRepair.hydrationStoppedOnAccessFailure", true);
+                        break;
+                    }
+                    pages.put(document, fetched.text());
                 }
-                String page = fetched.text();
+                String page = pages.get(document);
                 if (!StringUtils.hasText(page)) continue;
                 String text = page.strip();
-                String excerpt = sectionRequested ? PageContentScraper.compactConstructorPassage(text) : "";
+                String excerpt = numberedSectionExcerpt(source.url(), text);
+                if (excerpt == null) continue;
+                if (excerpt.isBlank() && sectionRequested) excerpt = PageContentScraper.compactConstructorPassage(text);
                 if (excerpt.isBlank()) excerpt = selectOfficialEvidenceExcerpt(text, question, true);
                 if (isolatedTrustRequired) {
                     SourceCredibility credibility = sourceAnalyzer.analyze("", excerpt);
@@ -2016,6 +2094,34 @@ public class FactVerifierService {
     }
 
     private record OrdinaryOriginHydration(String context, Map<String, ClaimVerifierService.WebPassage> passages) {}
+
+    private static final Pattern NUMBERED_ANCHOR = Pattern.compile("section-([0-9]{1,4}(?:\\.[0-9]{1,4}){1,7})");
+    private static final Pattern NUMBERED_HEADING = Pattern.compile(
+            "(?m)^\\h*([0-9]{1,4}(?:\\.[0-9]{1,4}){1,7})\\.?\\h+([^\\r\\n]{1,120})$");
+
+    private static boolean numberedFragment(String url) {
+        String fragment = java.net.URI.create(url).getRawFragment();
+        return fragment != null && NUMBERED_ANCHOR.matcher(fragment).matches();
+    }
+
+    /** Keep the heading and its own body together. An unmatched section fails closed. */
+    private static String numberedSectionExcerpt(String url, String text) {
+        String fragment = java.net.URI.create(url).getFragment();
+        if (fragment == null) return "";
+        var anchor = NUMBERED_ANCHOR.matcher(fragment);
+        if (!anchor.matches()) return "";
+        var heading = NUMBERED_HEADING.matcher(text);
+        int start = -1, body = -1;
+        while (heading.find()) {
+            if (body >= 0 && !text.substring(body, heading.start()).isBlank()) {
+                return leadingEvidenceExcerpt(text.substring(start, heading.start()).strip());
+            }
+            boolean matches = anchor.group(1).equals(heading.group(1));
+            start = matches ? heading.start() : -1;
+            body = matches ? heading.end() : -1;
+        }
+        return body < 0 || text.substring(body).isBlank() ? null : leadingEvidenceExcerpt(text.substring(start).strip());
+    }
 
     private static String leadingEvidenceExcerpt(String text) {
         int end = text.offsetByCodePoints(0, Math.min(EVIDENCE_EXCERPT_LIMIT, text.codePointCount(0, text.length())));

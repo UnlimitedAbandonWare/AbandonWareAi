@@ -75,6 +75,7 @@ class MockChatState:
             "observedProvider": provider,
             "rag.dynamic.route": "DIRECT_ANSWER",
             "prompt.webCount": 0,
+            "webSearchAttemptCount": 0,
             "prompt.ragCount": 0,
             "rag.evidence.promotion.promotedCount": 0,
             "finalAnswer.publicEvidenceCount": 0,
@@ -91,6 +92,7 @@ class MockChatState:
             answer = "17 곱하기 24는 408입니다."
             if "BUG-03" in self.faults:
                 facts["prompt.webCount"] = 2
+                facts["webSearchAttemptCount"] = 1
                 facts["rag.dynamic.route"] = "WEB_SEARCH_RAG"
         elif "92를 더하면" in msg or "더하면" in msg:
             answer = "408에 92를 더하면 500입니다."
@@ -107,13 +109,14 @@ class MockChatState:
             if "BUG-01" in self.faults:
                 answer = "LangChain4j 1.0.1은 Spring Boot 3.x와 호환됩니다."
             elif "BUG-05" in self.faults:
-                facts.update({"prompt.webCount": 3, "rag.dynamic.route": "WEB_SEARCH_RAG", "rag.evidence.promotion.promotedCount": 0, "finalAnswer.publicEvidenceCount": 0})
+                facts.update({"webSearchAttemptCount": 1, "prompt.webCount": 3, "rag.dynamic.route": "WEB_SEARCH_RAG", "rag.evidence.promotion.promotedCount": 0, "finalAnswer.publicEvidenceCount": 0})
                 answer = "검색을 수행했지만 근거 요약만 남고 최종 인용 링크는 전달되지 않았습니다."
             else:
                 url = "https://docs.langchain4j.dev/releases/1.0.1"
-                citations.append({"title": "LangChain4j 1.0.1 Docs", "url": url})
-                facts.update({"prompt.webCount": 2, "rag.dynamic.route": "WEB_SEARCH_RAG", "rag.evidence.promotion.promotedCount": 1, "finalAnswer.publicEvidenceCount": 1})
-                answer = f"LangChain4j 1.0.1 공식 릴리스 기준 Spring Boot 3.x 호환 설정은 {url} 에서 확인할 수 있습니다."
+                citations.append({"marker": "W1", "kind": "WEB", "title": "LangChain4j 1.0.1 Docs",
+                                  "source": url, "url": url})
+                facts.update({"webSearchAttemptCount": 1, "prompt.webCount": 2, "rag.dynamic.route": "WEB_SEARCH_RAG", "rag.evidence.promotion.promotedCount": 1, "finalAnswer.publicEvidenceCount": 1})
+                answer = f"LangChain4j 1.0.1 공식 릴리스 기준 Spring Boot 3.x 호환 설정은 {url} 에서 확인할 수 있습니다 [W1]."
         elif "orbit-742" in low or "첫 질문부터" in msg or "캐시 ttl" in low or "마스킹" in msg or "p95" in low:
             if "BUG-07" in self.faults and "첫 질문부터" in msg:
                 answer = "체크리스트를 정리했지만 이전 대화의 코드명과 수치 일부는 문맥에서 빠졌습니다."
@@ -143,7 +146,7 @@ class MockChatState:
             else:
                 url = "https://github.com/UnlimitedAbandonWare/AbandonWareAi"
                 citations.append({"title": "AbandonWareAi GitHub", "url": url})
-                facts.update({"prompt.webCount": 1, "finalAnswer.publicEvidenceCount": 1, "rag.evidence.promotion.promotedCount": 1})
+                facts.update({"webSearchAttemptCount": 1, "prompt.webCount": 1, "finalAnswer.publicEvidenceCount": 1, "rag.evidence.promotion.promotedCount": 1})
                 answer = f"AbandonWareAi 저장소({url})는 Java Spring Boot 기반 `/chat` 서비스와 브랜치 `codex/owned-runtime-browser-restart` 구성을 포함합니다."
         elif "20단계 체크리스트" in msg:
             answer = "\n".join(f"{i}. 단계 {i} 상세 검증 절차" for i in range(1, 21))
@@ -307,13 +310,14 @@ def start_mock_server(
                 })
                 user_turn = state.next_turn_id
                 asst_turn = state.next_turn_id + 1
-                state.next_turn_id += 2
+                trace_turn = state.next_turn_id + 2
+                state.next_turn_id += 3
                 answer, facts, citations = state.build_reply(sid, payload)
                 sess["modelUsed"] = facts.get("observedModel")
 
             if path == "/api/chat/sync":
                 return self._send(200, json.dumps({
-                    "sessionId": sid, "traceTurnId": asst_turn, "answer": answer,
+                    "sessionId": sid, "traceTurnId": trace_turn, "answer": answer,
                     "observedModel": facts.get("observedModel"), "observedProvider": facts.get("observedProvider"),
                     "evidence": citations, "citations": citations, "executionTrace": {"facts": facts} if facts else None,
                 }, ensure_ascii=False).encode("utf-8"), "application/json")
@@ -322,6 +326,9 @@ def start_mock_server(
                 run_token = str(payload.get("runToken") or f"run-{asst_turn}")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                # HTTP/1.1 event streams have no Content-Length. End this response at EOF.
+                self.send_header("Connection", "close")
+                self.close_connection = True
                 self.send_header("Cache-Control", "no-cache, no-transform")
                 self.send_header("X-Request-Id", f"req-{asst_turn}")
                 self.end_headers()
@@ -351,9 +358,14 @@ def start_mock_server(
                 with state.lock:
                     sess["messages"].append({"turnId": user_turn, "role": "user", "content": str(payload.get("message") or "")})
                     sess["messages"].append({"turnId": asst_turn, "role": "assistant", "content": answer, "evidence": citations, "executionTrace": trace_obj})
-                    sess["lastTraceTurnId"] = asst_turn
+                    sess["turnTraces"].append({
+                        "turnId": asst_turn, "snapshotId": f"turn_{trace_turn}",
+                        "fields": {"assistantMessageId": str(asst_turn), "traceTurnId": str(trace_turn),
+                                   "sessionId": str(sid)},
+                    })
+                    sess["lastTraceTurnId"] = trace_turn
                 emit("final", {
-                    "sessionId": sid, "traceTurnId": asst_turn, "data": answer,
+                    "sessionId": sid, "traceTurnId": trace_turn, "data": answer,
                     "modelUsed": facts.get("observedModel"), "observedModel": facts.get("observedModel"),
                     "observedProvider": facts.get("observedProvider"), "ragUsed": bool(facts.get("ragUsed")),
                     "evidence": citations, "citations": citations, "executionTrace": trace_obj,

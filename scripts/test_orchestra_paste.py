@@ -165,7 +165,21 @@ def check_development_handoff(tmp, sig):
         check(f"{receiver} development brief carries the exact store {sid}",
               receipt.get("signalStore") == store.as_posix()
               and f"- signalStore: {json.dumps(store.as_posix(), ensure_ascii=False)}" in body)
+        info = receipt.get("continuationState", {})
+        check("continuation binds task and current signal " + sid,
+              info.get("signalId") == sid and info.get("taskId") == task
+              and "--check-current" in body and "Skydive" in body)
+        if sid == first:
+            check("superseded source keeps the receipt but offers no launch",
+                  info.get("status") == "superseded" and second in info.get("successorIds", [])
+                  and not receipt.get("mallowLine"))
+        if sid == other:
+            check("independent current task retains the manual action",
+                  info.get("current") is True and bool(receipt.get("mallowLine")))
         if sid == second:
+            check("competing evidence must not offer a second launch",
+                  info.get("status") == "ambiguous" and revised in info.get("siblingIds", [])
+                  and not receipt.get("mallowLine"))
             check("return keeps previous signal lineage", f"parentId: {first}" in body
                   and "New verification receipt" not in body)
         if sid == revised:

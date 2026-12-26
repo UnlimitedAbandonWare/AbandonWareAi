@@ -158,6 +158,8 @@ def _resolve_challenger_model_policy(
     import agy_native_policy as npol
 
     req = str(model or "").strip().lower()
+    if req in ("neon", "gemini-4-neon"):
+        return npol.resolve_model_execution_policy(selected_model=npol.NEON, repo_root=root, explicit_policy=explicit_policy)
     if req in ("carbon", "gemini-4-carbon"):
         return npol.resolve_model_execution_policy(selected_model=npol.CARBON, repo_root=root, explicit_policy=explicit_policy)
     if req in ("hydrogen", "gemini-4-hydrogen"):
@@ -212,6 +214,7 @@ def collect_status(
     packet: dict[str, Any] = {
         "ok": True,
         "schema": SCHEMA,
+        "neonLead": model_pol.get("executionProfile") == "NEON_ACTIVE_DEV",
         "carbonLead": model_pol.get("executionProfile") == "CARBON_ACTIVE_DEV",
         "nativeModel": {
             "selected": model_sig.get("selectedModel"),
@@ -357,14 +360,16 @@ def build_dynamic_plan(
         }
         return out
 
+    is_neon_prof = (exec_profile == "NEON_ACTIVE_DEV")
+    tier_prefix = "NEON" if is_neon_prof else "CARBON"
     if trace_hit.get("classification") == "DIRECT_REUSE":
-        tier = "T1_CARBON_DIRECT"
+        tier = f"T1_{tier_prefix}_DIRECT"
         sol_slots, devin_slots, use_wf = 0, 0, False
     elif classroom and len(clean_files) <= 4 and not complex_hit:
-        tier = "T2_CARBON_NATIVE_WORKFLOW"
+        tier = f"T2_{tier_prefix}_NATIVE_WORKFLOW"
         sol_slots, devin_slots, use_wf = 0, 0, True
     elif len(clean_files) <= 2 and not complex_hit:
-        tier = "T1_CARBON_DIRECT"
+        tier = f"T1_{tier_prefix}_DIRECT"
         sol_slots, devin_slots, use_wf = 0, 0, False
     elif len(clean_files) <= 6 and not complex_hit:
         tier = "T3_HYBRID_SLIM"
@@ -381,7 +386,7 @@ def build_dynamic_plan(
         "executionProfile": exec_profile or "CARBON_ACTIVE_DEV",
         "activeModel": pol.get("activeModel") or "gemini-4-carbon",
         "policySource": pol.get("policySource") or "default_carbon",
-        "carbonMode": "Gemini 4 Carbon (High)",
+        "carbonMode": "Gemini 4 Neon" if is_neon_prof else "Gemini 4 Carbon (High)",
         "allocation": {
             "sol62Slots": sol_slots,
             "sol62VerifierReserved": 1 if sol_slots >= 2 else 0,
@@ -739,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pl.add_argument("--goal", required=True)
     p_pl.add_argument("--files", default="")
     p_pl.add_argument("--classroom", action="store_true")
-    p_pl.add_argument("--model", default=None, choices=["auto", "carbon", "hydrogen"])
+    p_pl.add_argument("--model", default=None, choices=["auto", "neon", "gemini-4-neon", "carbon", "hydrogen"])
 
     p_cmp = sub.add_parser("compare-models")
     p_cmp.add_argument("--out", type=Path, default=None)

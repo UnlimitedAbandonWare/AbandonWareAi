@@ -477,7 +477,8 @@ export class ReasoningOrchestratorService {
             // In-memory mock BranchesService unit tests default to warm mock readiness with zero host network I/O
             return [{ state: 'warm_ready' as const, models: [{ name: 'mock-local', vramConstrained: false }], inFlight: 0 }];
           }
-          return activeGpuProber.probeAll();
+          const warm = this.branches.warmNeutralEndpoint?.();
+          return warm ? activeGpuProber.probeAll(['http://127.0.0.1:11437', warm]) : activeGpuProber.probeAll();
         },
       },
     ], { signal: control.signal });
@@ -502,7 +503,7 @@ export class ReasoningOrchestratorService {
       summary: `[${item.attribution}] ${item.title}: ${item.snippet}`.slice(0, 420),
     }));
 
-    // Classify aggregate GPU readiness across :11437 and :11438
+    // Classify aggregate GPU readiness across the positive and active neutral lanes
     const anyWarmGpu = gpuSnapshots.some((s) => s.state === 'warm_ready');
     const anyBusyOrVram = gpuSnapshots.some((s) => s.state === 'busy_inflight' || s.state === 'vram_constrained');
     const gpuReadinessState = anyWarmGpu ? 'warm' : anyBusyOrVram ? 'saturated' : 'cold';

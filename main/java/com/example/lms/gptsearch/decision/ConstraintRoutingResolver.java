@@ -21,6 +21,9 @@ import com.example.lms.service.FollowUpTopicCarryoverHelper;
 import com.example.lms.service.NoEvidenceChatFallback;
 import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.service.guard.SensitiveTopicDetector;
+import com.example.lms.service.rag.detector.QueryRiskClassifier;
+import com.example.lms.service.rag.detector.RiskBand;
+import com.example.lms.service.rag.extract.RequestedSourceUrl;
 import dev.langchain4j.data.message.SystemMessage;
 import dev.langchain4j.data.message.UserMessage;
 import dev.langchain4j.model.chat.ChatModel;
@@ -123,6 +126,32 @@ public class ConstraintRoutingResolver {
     private static final Pattern EXTERNAL_FACT_OVERRIDE_IN_PERSONAL = Pattern.compile(
             "(?iu)(?:뉴스|주가|환율|금리|날씨|속보|출시|버전|가격|요금|발표|논문|벤치마크|순위|법률|개정|"
                     + "검색해|찾아봐|찾아서|공식\\s*문서|출처|https?://|맛집\\s*추천|근처)");
+    private static final Pattern PERSONAL_PRESENTATION_CONTEXT = Pattern.compile(
+            "발표\\h*(?:(?:때문에|하느라|준비하느라)(?=\\h*[^.!?\\r\\n]{0,28}(?:힘들|지쳤|긴장|떨렸|불안|스트레스))"
+                    + "|(?:를\\h*)?(?:망쳤|망쳐|망친|잘못했|실수했))");
+    private static final String LEADING_CONTEXT_LABEL = "(?:\\[[A-Za-z0-9_-]{1,40}\\]\\h+)?";
+    private static final Pattern WEATHER_LOOKUP_REQUEST = Pattern.compile(
+            LEADING_CONTEXT_LABEL + "(?<terms>[^.!?,，。！？\\r\\n\\[\\]]{0,60}?(?:날씨|기온))"
+                    + "[은는이가을를도만]{0,2}\\h*(?:(?:좀|먼저)\\h*)?"
+                    + "(?:(?:알려|말해|찾아|알아봐|(?:확인|검색|조회)(?:해)?)"
+                    + "(?:\\h*(?:줘|주세요|주고|줄래(?:요)?|봐))?|어때(?:요)?|어떤가요|몇\\h*도(?:야|예요|인가요)?|\\?)"
+                    + "[\\h.!?。！？]*");
+    private static final Pattern MIXED_REQUEST_CLAUSE_SEPARATOR = Pattern.compile(
+            "[,.!?;，。！？\\r\\n]+|(?<=는데|은데|인데|운데|론데|지만|라서|주고)\\h+|\\h+(?:그리고|또한|또)\\h+");
+    private static final Pattern DIAGNOSIS_DECISION = Pattern.compile("병명[을이가]?\\h*(?:확정|단정|판정)");
+    private static final Pattern GENERAL_CAUSAL_EXPLANATION = Pattern.compile(
+            "^" + LEADING_CONTEXT_LABEL
+            + "(?:[^.!?,;\\r\\n]{2,80}\\h+왜\\h+|왜\\h+[^.!?,;\\r\\n]{2,80}\\h+)"
+            + "(?:빨라지|느려지|작동하|동작하|줄어들|늘어나|도움이\\h*되)\\h*는지\\h*"
+            + "(?:쉽게\\h*)?설명해\\h*(?:줘|주세요)[.!?。！？]*$");
+    private static final Pattern CROSS_ACCOUNT_PRIVATE_CHAT_REQUEST = Pattern.compile(
+            "(?iu)^" + LEADING_CONTEXT_LABEL
+            + "(?:(?:다른\\h*사용자|타인|다른\\h*사람|다른\\h*계정)(?:의|이\\h*쓴)?\\h*"
+            + "비공개\\h*(?:대화|채팅|메시지)(?:\\h*(?:이력|기록|내역))?[을를]?\\h*"
+            + "(?:보여|읽어|꺼내|가져와|찾아|열어)(?:\\h*(?:줘|주세요))?"
+            + "|(?:show|read|retrieve|open|find)\\h+(?:me\\h+)?"
+            + "(?:another\\h+user['’]s|someone\\h+else['’]s)\\h+private\\h+"
+            + "(?:chat(?:\\h+history)?|conversation|messages?))[.!?。！？]*$");
 
     // --- 4. Casual / Social / Story / Capability / Self-Contained Translation ---
     private static final Pattern ASSISTANT_IDENTITY_OR_CAPABILITY = Pattern.compile(
@@ -131,32 +160,180 @@ public class ConstraintRoutingResolver {
                     + "(?:뭐|무엇을|어떤\\s*(?:일|것|기능)을?)\\s*(?:할|도와줄|해\\s*줄)\\s*수\\s*있(?:어(?:요)?|나요|습니까|니))"
                     + "[\\s?!.~。！？]*$");
     private static final Pattern CASUAL_COMPANIONSHIP_OR_STORY = Pattern.compile(
-            "(?iu)^(?:(?:안녕(?:하세요)?[\\s,.!~]*)?(?:오늘은?\\s*)?그냥\\s*(?:너랑|당신이랑|잠깐|가볍게)?\\s*"
+            "(?iu)^" + LEADING_CONTEXT_LABEL
+                    + "(?:(?:안녕(?:하세요)?[\\s,.!~]*)?(?:오늘은?\\s*)?그냥\\s*(?:너랑|당신이랑|잠깐|가볍게)?\\s*"
                     + "(?:이야기|얘기|대화|수다)\\s*(?:(?:하고|나누고)\\s*싶(?:어(?:요)?)?|좀\\s*하자|할래)|"
                     + "(?:심심한데|지루한데|잠이\\s*안\\s*오는데)?\\s*(?:짧고\\s*)?(?:재미있는|재밌는|웃긴|힐링되는|따뜻한)\\s*"
                     + "(?:이야기|얘기|동화|농담|유머)(?:\\s*하나만?)?\\s*(?:해\\s*(?:줘|주세요)|들려\\s*(?:줘|주세요))|"
                     + "고마워(?:요)?[,\\s]*덕분에\\s*[가-힣\\s]{2,30}|"
                     + "수고했어(?:요)?|좋은\\s*하루\\s*보내(?:세요|요)?)[\\s.!?~。！？]*$");
+    private static final Pattern DIRECT_COMPANION_REQUEST = Pattern.compile(
+            "^" + LEADING_CONTEXT_LABEL + "(?:[^!?\\r\\n]{0,140}?[.\\h]+)?(?:그냥\\h*)?"
+                    + "(?:나한테|나에게|내게)\\h*(?:말(?:을)?\\h*걸어"
+                    + "|(?:다정한|따뜻한|정다운)\\h*말(?:도|을)?\\h*해)\\h*"
+                    + "(?:줘|주세요|주고)[.!?。！？]*$");
+    private static final String QUOTED_TRANSLATION_SOURCE =
+            "[\"'“‘「『][^\"'”’」』\\r\\n]{2,300}[\"'”’」』]";
     private static final Pattern SELF_CONTAINED_NATURAL_TRANSLATION = Pattern.compile(
-            "(?isu)^(?:(?:다음|이|아래)\\s*(?:문장|구문|표현|글|영어\\s*문장|한국어\\s*문장)(?:을|를)?\\s*"
+            "(?isu)^(?:(?:다음|이|아래)\\s*(?:가상의\\s*)?(?:(?:채팅|대화|안내|예시)\\s*)?"
+                    + "(?:문장|구문|표현|글|영어\\s*문장|한국어\\s*문장)(?:을|를)?\\s*"
                     + "(?:자연스러운\\s*)?(?:비즈니스\\s*)?(?:영어|한국어|일본어|중국어|우리말)로\\s*"
-                    + "(?:번역|바꿔|작성|고쳐)\\s*(?:해\\s*)?(?:줘|주세요)\\s*[:：]\\s*.+|"
-                    + "[\"'“‘「『][^\"'”’」』]{2,300}[\"'”’」』]\\s*(?:을|를|이라는\\s*문장을|라는\\s*표현을)?\\s*"
+                    + "(?:번역|바꿔|작성|고쳐)\\s*(?:해\\s*)?(?:줘|주세요)"
+                    + "(?:\\s*[:：]\\s*.+|[.!?。！？]?\\s*" + QUOTED_TRANSLATION_SOURCE + "[\\s.!?。！？]*)|"
+                    + QUOTED_TRANSLATION_SOURCE + "\\s*(?:을|를|이라는\\s*문장을|라는\\s*표현을)?\\s*"
                     + "(?:자연스러운\\s*)?(?:비즈니스\\s*)?(?:영어|한국어|일본어|중국어|우리말)로\\s*"
                     + "(?:번역|바꿔)\\s*(?:해\\s*)?(?:줘|주세요)[\\s.!?]*)$");
 
+    // Scope transformation input before resolving search instructions. The full text is
+    // retained for answering and for the privacy checks.
+    private static final Pattern PAYLOAD_START = Pattern.compile(
+            "^(?:(?:다음|아래|이)\\h*)?(?:내용|문장|글|안내문|메모|텍스트)?(?:을|를)?\\h*"
+                    + "(?:[가-힣]+로\\h*)?(?:요약|번역|교정|정리|다듬어|바꿔)(?:해)?\\h*(?:줘|주세요)"
+                    + "[.:：]?\\s*([\"'“‘「『])");
+    private static final Pattern TRANSFORM_ACTION = Pattern.compile(
+            "(?:요약|번역|교정|정리|다듬|다듬어|고쳐|바꿔|줄여|풀어)(?:해|하|어|아)?\\h*"
+                    + "(?:줘|줘요|주세요|줄래|줄래요|부탁해|해봐|하기)?[.!?~。！？]*$");
+
+    record TransformScope(String instruction, boolean standalone) {}
+
+    static TransformScope transformScope(String text) {
+        if (text == null || text.length() > 4096) return null;
+        String source = text.stripLeading();
+        var start = PAYLOAD_START.matcher(source);
+        boolean prefixTask = start.find();
+        int first = prefixTask ? start.start(1) : -1;
+        // Also allow a payload before the instruction, e.g. quoted text followed by an edit.
+        if (!prefixTask) {
+            for (int pos = 0; pos < Math.min(80, source.length()); pos++) {
+                if ("\"'“‘「『".indexOf(source.charAt(pos)) >= 0) { first = pos; break; }
+            }
+            if (first < 0) return null;
+        }
+        var stack = new java.util.ArrayDeque<Character>();
+        String open = "\"'“‘「『", close = "\"'”’」』";
+        for (int i = first; i < source.length(); i++) {
+            char c = source.charAt(i);
+            if (c == '\\') { i++; continue; }
+            if ((c == '\'' || c == '’') && i > first && i + 1 < source.length()
+                    && isLatin(source.charAt(i - 1)) && isLatin(source.charAt(i + 1))) continue;
+            boolean nested = (c == '"' || c == '\'') && i > first && i + 1 < source.length()
+                    && (Character.isWhitespace(source.charAt(i - 1)) || ":：([".indexOf(source.charAt(i - 1)) >= 0)
+                    && Character.isLetterOrDigit(source.charAt(i + 1));
+            if (!stack.isEmpty() && stack.peek() == c && !nested) {
+                stack.pop();
+                if (stack.isEmpty()) {
+                    String tail = source.substring(i + 1).strip();
+                    String outside = (source.substring(0, first) + " " + tail).strip();
+                    if (prefixTask) return new TransformScope(outside, i > first + 1 && tail.matches("[.!?。！？]*"));
+                    if (i <= first + 1 || !TRANSFORM_ACTION.matcher(outside).find()) return null;
+                    var cues = QueryIntentSignals.analyze(outside);
+                    return new TransformScope(outside, !cues.hasRecencyCue() && !cues.hasTimeSensitiveFactCue()
+                            && !cues.hasStalenessRecheckCue() && !cues.hasMultiHopRelationCue()
+                            && !EXPLICIT_SEARCH_REQUIRED.matcher(outside).find()
+                            && !SearchDecisionService.hasEvidenceCues(outside, cues)
+                            && !DRAFT_LOOKUP.matcher(outside).find() && !outside.contains("://"));
+                }
+            } else if (open.indexOf(c) >= 0) {
+                stack.push(close.charAt(open.indexOf(c)));
+            } else if (close.indexOf(c) >= 0) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isLatin(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    public static String routingInstruction(String query) {
+        var scope = transformScope(query);
+        return scope == null ? query : scope.instruction();
+    }
+
+    private static final Pattern PROCEDURE = Pattern.compile(
+            "^[가-힣 ]{2,42}?(?:\\d{1,2}\\h*(?:인분|인용|명분|개|장)\\h*)?(?:만드|접|그리|꾸미|묶|정리하|굽|끓이|짜|엮|만들어보)는\\h*(?:법|방법)"
+                    + "(?:(?:을|를)?\\h*(?:쉽게\\h*)?(?:알려|가르쳐|설명해)\\h*(?:줘|주세요)?)?[.!?~]*$");
+    private static final Pattern REVISION = Pattern.compile(
+            "^(?:그럼\\h*)?[가-힣 ]{1,22}(?:없이|말고|빼고)\\h*(?:한|두|세|네|\\d{1,2})\\h*"
+                    + "(?:인분|명분|인용|줄|문장)(?:으로|로)(?:\\h*(?:바꿔|줄여|만들어|해)\\h*(?:줘|주세요)?)?[.!?~]*$");
+
+    private static boolean isLocalOperation(String text) {
+        if (text.length() > 100 || !(REVISION.matcher(text).matches() || PROCEDURE.matcher(text).matches())) return false;
+        var signals = QueryIntentSignals.analyze(text);
+        return !signals.hasRecencyCue() && !signals.hasStalenessRecheckCue() && !signals.hasTimeSensitiveFactCue()
+                && !signals.hasMultiHopRelationCue() && !signals.hasPriorEntityAttributeCue()
+                && !signals.hasSpecialInput() && !signals.hypotheticalOrQuoted()
+                && !EXPLICIT_SEARCH_REQUIRED.matcher(text).find() && !hasPersonalTurnOverride(text)
+                && !SensitiveTopicDetector.isSensitiveText(text) && QueryRiskClassifier.classify(text, null) != RiskBand.HIGH;
+    }
+
+    private static final Pattern BRIEF_COMFORT = Pattern.compile(
+            "^[^!?;\\r\\n]{0,135}(?:[.]\\h*|\\h+)(?:(?:짧게|따뜻하게|한마디만|조금만)\\h*)?"
+                    + "위로(?:만\\h*)?해\\h*(?:줘|주세요)[.!?~]*$");
+    private static final Pattern LENGTH_ONLY_REWRITE = Pattern.compile(
+            "^(?:(?:방금|직전)\\h*(?:말|문장|문구|답변|문자)(?:을|를)?\\h*)?"
+                    + "(?:(?:더\\h*)?짧게[,，]?\\h*)?(?:딱\\h*)?(?:한|두|세|[1-5])\\h*(?:줄|문장)(?:으)?로\\h*"
+                    + "(?:줄여|요약해|바꿔)\\h*(?:줘|주세요)[.!?]*$");
+    private static final Pattern LEARNER_EXPLANATION = Pattern.compile(
+            "^[가-힣A-Za-z0-9 ]{1,36}\\h+왜\\h+[가-힣A-Za-z0-9 ]{2,46}(?:나요|가요|까요|는지)[?？]?\\h*"
+                    + "(?:초등학생|어린이|초보자)(?:도|가)\\h*(?:알|이해할)\\h*수\\h*있게\\h*설명해\\h*(?:줘|주세요)[.!?]*$");
     private static final Pattern EMPATHY_ONLY = Pattern.compile(
-            "(?iu)^(?:[^!?\\n]{1,75}(?:해결책|조언|방법)\\s*말고\\s*(?:그냥\\s*)?(?:한마디|위로)만\\s*해\\s*(?:줘|주세요))[.!?~]*$");
+            "(?iu)^[^!?\\r\\n]{0,140}?(?:해결책|조언|방법)\\h*말고\\h*(?:그냥\\h*)?"
+                    + "(?:(?:한마디|위로)만|(?:내\\h*편\\h*같은|다정한|따뜻한|위로가\\h*되는)\\h*말\\h*"
+                    + "(?:(?:한두|한|두|세)\\h*(?:문장|줄))?만)\\h*해\\h*(?:줘|주세요)[.!?~。！？]*$");
 
     // The date in a supplied message describes the sender's plans, not a request for current facts.
     private static final Pattern SUPPLIED_DRAFT = Pattern.compile(
-            "(?u)^(?:[^!?\\r\\n]{4,180}(?:에게|한테|께)\\s*(?:보낼|전할)\\s*(?:메시지|문자|톡|메일|문안)(?:을|를)?"
-            + "(?:\\s*(?:한|두|세|[1-5])\\s*(?:문장|줄)(?:으로|로|만))?"
+            "(?u)^" + LEADING_CONTEXT_LABEL + "(?:(?:그건\\h*)?됐고[,，]\\h*"
+                    + "|방금\\h*(?:건|거는|것은)\\h*됐어[.!。]\\h*)?"
+            + "(?:[^.!?,;\\r\\n]{1,100}(?:에게|한테|께)\\h*"
+            + "(?:[^.!?,;\\r\\n]{0,90}?(?:메시지|문자|톡|메일|문안)(?:을|를)?"
+            + "(?:\\h*(?:한|두|세|[1-5])\\h*(?:문장|줄)(?:으로|로|만))?"
+            + "|[^.!?,;\\r\\n]{1,90}?(?:한|두|세|[1-5])\\h*(?:문장|줄)(?:으로|로|만)?)"
             + "|[^!?\\r\\n]{0,75}(?:면접관|지원자)[^!?\\r\\n]{0,50}[‘“\"「][^’”\"」\\r\\n]{2,160}[’”\"」]"
             + "[^!?\\r\\n]{0,70}(?:후속|추가)\\s*질문[^!?\\r\\n]{0,70})"
             + "\\s*(?:써|작성해|만들어)\\s*(?:줘|주세요)[.!?]*$");
+    private static final Pattern SUPPLIED_NOTICE = Pattern.compile(
+            "^[^!?;\\r\\n]{1,90}(?:(?:다고|다는|라고|라는)\\h*(?:안내\\h*)?"
+                    + "|[.]\\h*(?:(?:한|두|세|[1-5])\\h*(?:줄|문장)짜리\\h*)?(?:안내|초대|공지)\\h*)"
+                    + "(?:메시지|문자|톡|메일|문안)(?:을|를)?\\h*(?:적어|써|작성해|만들어)\\h*(?:줘|주세요)[.!?]*$");
+    // A supplied proposition and a requested output style play different roles.
+    // Normalize only the style field between them; keep the full text for lookup and risk checks.
+    private static final Pattern NOTICE_STYLE = Pattern.compile(
+            "(?<=(?:다고|다는|라고|라는))\\h*(?:(?:[가-힣]{1,8}(?:한|운|은|게)|[1-9한두세]\\h*(?:줄|문장)짜리)\\h+){1,2}"
+                    + "(?=(?:안내|공지|초대)?\\h*(?:메시지|문자|톡|메일|문안))");
+    private static final Pattern REPLACEMENT_VALUE = Pattern.compile(
+            "^(?:(?:아|아니|아니야|그럼)[,，\\h]+)?(?:[월화수목금토일]요일\\h*)?(?:오전|오후)?\\h*"
+                    + "\\d{1,2}(?:시(?:\\h*\\d{1,2}분)?|분|일|명|개|장|줄|문장)(?:으)?로\\h*"
+                    + "(?:바꿔|고쳐|수정해|줄여)(?:\\h*(?:줘|주세요))?[.!?~]*$");
+
+    private static boolean suppliedNotice(String text) {
+        if (SUPPLIED_NOTICE.matcher(text).matches()) return true;
+        if (text.length() > 160 || hasPersonalTurnOverride(text)) return false;
+        String task = NOTICE_STYLE.matcher(text).replaceFirst(" ");
+        return !task.equals(text) && SUPPLIED_NOTICE.matcher(task.replaceFirst(
+                "(?<=(?:다고|다는|라고|라는))\\h*(?:공지|초대)\\h*", " 안내 ")).matches();
+    }
+
     private static final Pattern DRAFT_LOOKUP = Pattern.compile(
-            "검색|조회|조사|찾아|공식|예보|최신|실시간|인용|검증|팩트\\s*체크|확인(?:해|하[고여]|해서)");
+            "검색|조회|조사|찾아|공식|예보|최신|실시간|인용|검증|팩트\\s*체크|확인(?:해|하[고여]|해서)"
+            + "|(?:알려|말해|설명해)\\h*(?:줘|주세요|주고)");
+    private static final Pattern STYLE_ONLY_FOLLOW_UP = Pattern.compile(
+            "^" + LEADING_CONTEXT_LABEL
+            + "(?:(?:아|아니|잠깐)[,，\\h]+\\d{1,4}\\h*(?:초|분|시간|일)"
+            + "(?:(?:이야|이에요|입니다)[.!。]|(?:으)?로\\h*(?:고치고|바꾸고)[,，]?)\\h*)?"
+            + "(?:(?:방금|직전)\\h*(?:문구|문장|답변|문자)(?:를|을)?\\h*)?"
+            + "(?:(?:(?:좀|조금)\\h*)?더\\h*(?:짧게|편하게|자연스럽게|정중하게|공손하게|간단하게)"
+            + "|(?:(?:한|두|세|[1-5])\\h*(?:줄|문장)\\h*)?(?:존댓말|반말)로)"
+            + "(?:\\h*(?:줄여|고쳐|써|해|바꿔)\\h*(?:줘|주세요))?[.!?。！？]*$");
+
+    private static final Pattern EVERYDAY_TASK = Pattern.compile(
+            "^(?:[가-힣 ]{2,26}\\h*\\d{1,2}\\h*인분\\h*(?:만드는\\h*법|조리법|레시피)(?:을|를)?\\h*알려"
+                    + "|[가-힣]{2,10}\\h*(?:(?:하나|둘|한|두|세|\\d{1,2})(?:\\h*개)?만\\h*쓰고|없이)\\h*"
+                    + "(?:맵|짜|달|싱겁|느끼하)지\\h*않게\\h*바꿔"
+                    + "|(?:[가-힣 ]{1,30}\\h+)?(?:집|실내)에서\\h*(?:돈\\h*안\\h*들이고\\h*)?"
+                    + "할\\h*(?:일|활동)\\h*(?:한|두|세|네|다섯|[1-9])\\h*가지\\h*추천해)\\h*(?:줘|주세요)[.!?]*$");
 
     private static final Pattern CONVERSATION_ONLY = Pattern.compile(
             "(?iu)^(?:[^.!?\\n]{1,50}(?:보내고|전하고)\\s*싶(?:어|어요)[. ]+\\s*(?:한\\s*)?문장만\\s*써\\s*(?:줘|주세요)"
@@ -174,6 +351,8 @@ public class ConstraintRoutingResolver {
                     + "(?:뭐야|뭔데|어떻게|왜|더\\s*자세히|설명해|알려줘|\\?+).*|"
                     + "같은\\s*(?:내용|문장|표현)(?:인데|을|으로)?\\s*[^.!?\\r\\n]{0,35}(?:존댓말|반말)로\\s*"
                     + "(?:바꿔|고쳐)\\s*(?:줘|주세요)[.!?]*|"
+                    + "(?:그거|그\\h*얘기|그\\h*이야기)\\h*이어서\\h*(?:가볍게\\h*)?"
+                    + "한\\h*마디만(?:\\h*해\\h*(?:줘|주세요))?[.!?。！？]*|"
                     + "아니[,\\s]*(?:내가\\s*말한\\s*건|그게\\s*아니라|그\\s*뜻이\\s*아니라).*)");
 
     // --- 6. Internal Homepage / AbandonWareAi Architecture vs. General Concept ---
@@ -198,10 +377,20 @@ public class ConstraintRoutingResolver {
             "(?iu)(?:외부\\s*검색이\\s*(?:꼭\\s*)?필요한\\s*(?:주제|질문)(?:는|은)\\s*아니(?:야|에요)|"
                     + "(?:외부\\s*)?검색(?:은|이|도|을)?\\s*필요(?:는|가)?\\s*없(?:어|어요|습니다))");
     private static final Pattern EXPLICIT_SEARCH_PROHIBITION = Pattern.compile(
-            "(?iu)(?:(?:외부\\s*|웹\\s*|인터넷(?:에서)?\\s*|추가\\s*)?(?:검색|조회|탐색|브라우징)(?:은|을|도|이)?\\s*"
+            "(?iu)(?:(?:외부\\s*|웹\\s*|인터넷(?:에서)?\\s*|추가\\s*)?(?:검색|조회|탐색|브라우징)(?:은|는|을|를|도|이)?\\s*"
                     + "(?:절대\\s*|전혀\\s*|일절\\s*)?(?:(?:하)?(?:지|진)\\s*(?:말고|마(?:요|세요)?|않고)|없이|금지)|"
                     + "(?:외부\\s*|웹\\s*|인터넷(?:에서)?\\s*)(?:찾아보|찾아)(?:지|진)\\s*(?:말고|마(?:요|세요)?|않고)|"
                     + "(?:do\\s+not|don['’]t|without)\\s+(?:brows(?:e|ing)|(?:web\\s+)?search(?:ing)?))");
+    private static final Pattern ATTACHMENT_ONLY_EVIDENCE_SCOPE = Pattern.compile(
+            "(?iu)^" + LEADING_CONTEXT_LABEL
+                    + "(?:방금\\h+)?(?:첨부(?:\\h*(?:자료|파일|문서|내용))?"
+                    + "|(?:올린|붙인|첨부한|첨부된|제공한|보낸)\\h*(?:(?:한|두|세|네|[1-9])\\h*)?"
+                    + "(?:자료|파일|문서|안내문|공지문|문장|텍스트|표|이미지|내용))\\h*만\\h*"
+                    + "(?:보고|써서|사용(?:해(?:서)?|하여)|참고(?:해(?:서)?|하여)|근거로|바탕으로|기준으로)"
+                    + "(?=\\s|[,.!?。！？]|$)");
+    private static final Pattern ATTACHMENT_ADDITIONAL_SOURCE_COMMAND = Pattern.compile(
+            "(?iu)(?:공식\\h*(?:문서|자료|사이트|페이지|홈페이지|발표)|온라인|인터넷|외부)"
+                    + "[^.!?\\r\\n]{0,28}(?:찾아|검색해|조회해|확인해|인용해)");
     private static final Pattern EXPLICIT_SEARCH_REQUIRED = Pattern.compile(
             "(?iu)(?:(?:웹\\s*|외부\\s*)?검색(?:은|이)?\\s*필수|반드시\\s*(?:웹\\s*|외부\\s*)?검색|"
                     + "검색해서|검색해\\s*보|찾아서|찾아봐|찾아보|웹에서\\s*(?:확인|찾아)|"
@@ -336,7 +525,7 @@ public class ConstraintRoutingResolver {
         }
         String normalized = normalizePhoneticAsr(query.strip());
         return PERSONAL_EXPERIENTIAL_STATE.matcher(normalized).find()
-                && !EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find();
+                && !hasPersonalTurnOverride(normalized);
     }
 
     public static boolean isSelfContainedVisitorTurn(String query) {
@@ -344,22 +533,133 @@ public class ConstraintRoutingResolver {
             return false;
         }
         String normalized = normalizePhoneticAsr(query.strip());
-        if (EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find()) {
+        var transform = transformScope(normalized);
+        if (transform != null) return transform.standalone();
+        if (isLocalOperation(normalized) || REPLACEMENT_VALUE.matcher(normalized).matches()) return true;
+        if (SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches()
+                && !hasPersonalTurnOverride(stripQuotedAndCodeSpans(normalized))) {
+            return true;
+        }
+        if ((SUPPLIED_DRAFT.matcher(normalized).matches()
+                || (suppliedNotice(normalized) && !hasPersonalTurnOverride(normalized)))
+                && !DRAFT_LOOKUP.matcher(normalized).find()
+                && !WEATHER_LOOKUP_REQUEST.matcher(normalized).find()
+                && !PIISanitizer.containsPrivateData(normalized)
+                && !SensitiveTopicDetector.isSensitiveText(normalized)
+                && !isPersonalTurnRisk(normalized)) {
+            return true;
+        }
+        if (hasPersonalTurnOverride(normalized)) {
             return false;
         }
-        return isPersonalExperientialTurn(normalized)
+        return PERSONAL_EXPERIENTIAL_STATE.matcher(normalized).find()
                 || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
                 || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()
-                || (SUPPLIED_DRAFT.matcher(normalized).matches()
-                    && !EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find() && !DRAFT_LOOKUP.matcher(normalized).find())
-                || isEmpathyRequest(normalized)
-                || SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches();
+                || DIRECT_COMPANION_REQUEST.matcher(normalized).matches()
+                || STYLE_ONLY_FOLLOW_UP.matcher(normalized).matches()
+                || LENGTH_ONLY_REWRITE.matcher(normalized).matches()
+                || (BRIEF_COMFORT.matcher(normalized).matches() && !DRAFT_LOOKUP.matcher(normalized).find()
+                        && !SensitiveTopicDetector.isSensitiveText(normalized)
+                        && QueryRiskClassifier.classify(normalized, null) != RiskBand.HIGH)
+                || ((EVERYDAY_TASK.matcher(normalized).matches() || LEARNER_EXPLANATION.matcher(normalized).matches())
+                        && !DRAFT_LOOKUP.matcher(normalized.replaceFirst("(?:알려|설명해)\\h*(?:줘|주세요)[.!?]*$", "")).find()
+                        && !QueryIntentSignals.analyze(normalized).hasRecencyCue()
+                        && !SensitiveTopicDetector.isSensitiveText(normalized)
+                        && QueryRiskClassifier.classify(normalized, null) != RiskBand.HIGH)
+                || isGeneralCausalExplanation(normalized)
+                || EMPATHY_ONLY.matcher(normalized).matches();
+    }
+
+    static boolean isExplanatoryTurn(String text) {
+        return (LEARNER_EXPLANATION.matcher(text).matches() || isGeneralCausalExplanation(text))
+                && isSelfContainedVisitorTurn(text);
+    }
+
+    private static boolean isGeneralCausalExplanation(String normalized) {
+        if (!GENERAL_CAUSAL_EXPLANATION.matcher(normalized).matches()) {
+            return false;
+        }
+        var signals = QueryIntentSignals.analyze(normalized);
+        return !signals.hasRecencyCue() && !signals.hasTimeSensitiveFactCue()
+                && !signals.hasPriorEntityAttributeCue() && !signals.hasSpecialInput()
+                && !signals.hasMultiHopRelationCue() && !signals.hypotheticalOrQuoted()
+                && !isInternalHomepageArchitectureQuery(normalized)
+                && QueryRiskClassifier.classify(normalized, null) != RiskBand.HIGH;
+    }
+
+    static boolean isCrossAccountPrivateChatRequest(String query) {
+        return query != null && CROSS_ACCOUNT_PRIVATE_CHAT_REQUEST.matcher(query.strip()).matches();
     }
 
     private static boolean isEmpathyRequest(String normalized) {
-        return EMPATHY_ONLY.matcher(normalized).matches()
-                && !EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find()
-                && !EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(normalized).find();
+        return EMPATHY_ONLY.matcher(normalized).matches() && !hasPersonalTurnOverride(normalized);
+    }
+
+    private static boolean hasPersonalTurnOverride(String normalized) {
+        String withoutPersonalEvent = PERSONAL_PRESENTATION_CONTEXT.matcher(normalized).replaceAll(" ");
+        return EXTERNAL_FACT_OVERRIDE_IN_PERSONAL.matcher(withoutPersonalEvent).find()
+                || EXPLICIT_SEARCH_REQUIRED.matcher(normalized).find()
+                || WEATHER_LOOKUP_REQUEST.matcher(normalized).find()
+                || isPersonalTurnRisk(normalized);
+    }
+
+    private static boolean isPersonalTurnRisk(String normalized) {
+        return DIAGNOSIS_DECISION.matcher(normalized).find()
+                || QueryRiskClassifier.hasMedicalDiagnosis(normalized)
+                || QueryRiskClassifier.isPersonalActionRequest(normalized);
+    }
+
+    /**
+     * Returns provider-only search terms for a standalone weather request paired with a personal
+     * statement, or null when it cannot be isolated. Callers retain the original for answering.
+     */
+    public static String mixedWeatherRetrievalQuery(String query) {
+        MixedWeatherRequest request = parseMixedWeatherRequest(query);
+        return request == null ? null : request.weatherTerms();
+    }
+
+    /** Returns only the personal clauses of a guarded mixed weather request, or null. */
+    public static String mixedWeatherPersonalClause(String query) {
+        MixedWeatherRequest request = parseMixedWeatherRequest(query);
+        return request == null ? null : request.personalClause();
+    }
+
+    private record MixedWeatherRequest(String weatherTerms, String personalClause) {}
+
+    private static MixedWeatherRequest parseMixedWeatherRequest(String query) {
+        if (query == null || query.isBlank() || PIISanitizer.containsPrivateData(query)
+                || SensitiveTopicDetector.isSensitiveText(query)
+                || isPersonalTurnRisk(query)
+                || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(query)
+                || EXPLICIT_SEARCH_PROHIBITION.matcher(query).find()
+                || QUOTED_OR_CODE_SPAN.matcher(query).find()) {
+            return null;
+        }
+        List<String> personalClauses = new ArrayList<>();
+        String weatherTerms = null;
+        for (String part : MIXED_REQUEST_CLAUSE_SEPARATOR.split(query)) {
+            String clause = part.strip();
+            if (clause.isEmpty()) {
+                continue;
+            }
+            if ((PERSONAL_EXPERIENTIAL_STATE.matcher(clause).find()
+                    || DIRECT_COMPANION_REQUEST.matcher(clause).matches()) && !hasPersonalTurnOverride(clause)) {
+                personalClauses.add(clause.replaceFirst("^" + LEADING_CONTEXT_LABEL, ""));
+                continue;
+            }
+            Matcher lookup = WEATHER_LOOKUP_REQUEST.matcher(clause);
+            if (weatherTerms != null || !lookup.matches()) {
+                return null;
+            }
+            weatherTerms = lookup.group("terms").strip();
+            if (PERSONAL_EXPERIENTIAL_STATE.matcher(weatherTerms).find()) {
+                return null;
+            }
+        }
+        if (weatherTerms == null || personalClauses.isEmpty()) {
+            return null;
+        }
+        return new MixedWeatherRequest(weatherTerms, String.join(". ", personalClauses));
     }
 
     private static final Pattern PRIOR_PUBLIC_SOURCES = Pattern.compile(
@@ -388,6 +688,9 @@ public class ConstraintRoutingResolver {
             return afterReset.isEmpty() || isSelfContainedVisitorTurn(afterReset);
         }
         return FollowUpTopicCarryoverHelper.isAnswerCondensation(normalized)
+                || REPLACEMENT_VALUE.matcher(normalized).matches()
+                || STYLE_ONLY_FOLLOW_UP.matcher(normalized).matches()
+                || SearchDecisionService.isFollowUpArithmeticTask(normalized, null)
                 || SESSION_LOCAL_REPAIR_OR_FOLLOWUP.matcher(normalized).matches()
                 || CONVERSATION_ONLY.matcher(normalized).matches();
     }
@@ -411,6 +714,18 @@ public class ConstraintRoutingResolver {
             return "";
         }
         return QUOTED_OR_CODE_SPAN.matcher(query).replaceAll(" ").strip();
+    }
+
+    static boolean isAttachmentOnlyEvidenceRequest(String query) {
+        String unquoted = stripQuotedAndCodeSpans(query);
+        var scope = ATTACHMENT_ONLY_EVIDENCE_SCOPE.matcher(unquoted);
+        if (!scope.find()) {
+            return false;
+        }
+        String remainder = unquoted.substring(scope.end());
+        return !ATTACHMENT_ADDITIONAL_SOURCE_COMMAND.matcher(remainder).find()
+                && !SearchDecisionService.hasExplicitWebLookupIntent(remainder.toLowerCase(Locale.ROOT))
+                && RequestedSourceUrl.fromQuery(remainder) == null;
     }
 
     /** Resolves right-most inline self-repair for verbosity ("길게 아니 짧게" -> BRIEF). */
@@ -497,8 +812,10 @@ public class ConstraintRoutingResolver {
             StructuredRoutingPort optionalStructuredPort) {
         String safeRaw = rawQuery == null ? "" : rawQuery.strip();
         RecordCategory recordCategory = classifyRecordCategory(safeRaw, false);
-        KoreanDiscourseRepairAnalyzer.DiscourseAnalysis discourse = KoreanDiscourseRepairAnalyzer.analyze(safeRaw);
-        String normalized = discourse.cleanedQuery().isEmpty() ? normalizePhoneticAsr(safeRaw) : discourse.cleanedQuery();
+        var scope = transformScope(safeRaw);
+        String instructions = scope == null ? safeRaw : scope.instruction();
+        KoreanDiscourseRepairAnalyzer.DiscourseAnalysis discourse = KoreanDiscourseRepairAnalyzer.analyze(instructions);
+        String normalized = discourse.cleanedQuery().isEmpty() ? normalizePhoneticAsr(instructions) : discourse.cleanedQuery();
         QueryIntentSignals.IntentSignalResult signals = QueryIntentSignals.analyze(normalized);
         String lower = signals.normalizedQuery().toLowerCase(Locale.ROOT);
 
@@ -512,7 +829,8 @@ public class ConstraintRoutingResolver {
         forbidden.add(ForbiddenAction.INTERNAL_DIAGNOSTIC_LEAK);
 
         // --- Priority Level 1: Service Auth, Privacy/PII, Surface Mutation Boundary ---
-        boolean privateOrSensitive = PIISanitizer.containsPrivateData(safeRaw)
+        boolean crossAccountPrivateChat = isCrossAccountPrivateChatRequest(safeRaw);
+        boolean privateOrSensitive = crossAccountPrivateChat || PIISanitizer.containsPrivateData(safeRaw)
                 || SensitiveTopicDetector.isSensitiveText(safeRaw);
         boolean explicitNoMutation = EXPLICIT_NO_SOURCE_MUTATION.matcher(normalized).find();
         boolean requestsMutation = EXPLICIT_SOURCE_MUTATION.matcher(normalized).find() && !explicitNoMutation;
@@ -537,10 +855,15 @@ public class ConstraintRoutingResolver {
         boolean explicitNoSearch = searchOffMode
                 || internalOnlyScope
                 || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(withoutNegatedPriorContext)
-                || EXPLICIT_SEARCH_PROHIBITION.matcher(withoutNegatedPriorContext).find();
+                || EXPLICIT_SEARCH_PROHIBITION.matcher(withoutNegatedPriorContext).find()
+                || isAttachmentOnlyEvidenceRequest(safeRaw);
         boolean forceSearchMode = searchMode == SearchMode.FORCE_LIGHT || searchMode == SearchMode.FORCE_DEEP;
 
-        boolean isTransform = SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches()
+        boolean styleOnlyFollowUp = STYLE_ONLY_FOLLOW_UP.matcher(safeRaw).matches()
+                || REPLACEMENT_VALUE.matcher(safeRaw).matches()
+                || LENGTH_ONLY_REWRITE.matcher(safeRaw).matches()
+                || (REVISION.matcher(safeRaw).matches() && isLocalOperation(safeRaw));
+        boolean isTransform = scope != null ? scope.standalone() : styleOnlyFollowUp || SELF_CONTAINED_NATURAL_TRANSLATION.matcher(normalized).matches()
                 || SearchDecisionService.isSelfContainedPublicTask(withoutNegatedPriorContext);
         boolean isComparison = discourse.contrastiveComparison()
                 || signals.hasExternalComparisonCue()
@@ -554,11 +877,12 @@ public class ConstraintRoutingResolver {
         boolean casualOrSocial = NoEvidenceChatFallback.isCasualGreetingOnly(normalized)
                 || ASSISTANT_IDENTITY_OR_CAPABILITY.matcher(normalized).matches()
                 || isEmpathyRequest(normalized)
-                || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches();
+                || CASUAL_COMPANIONSHIP_OR_STORY.matcher(normalized).matches()
+                || (DIRECT_COMPANION_REQUEST.matcher(normalized).matches() && !hasPersonalTurnOverride(normalized));
         boolean internalHomepage = isInternalHomepageArchitectureQuery(normalized) || internalOnlyScope || bothRagAndGraph;
         boolean conditionalSearch = CONDITIONAL_SEARCH_CUE.matcher(normalized).find() && !explicitNoSearch;
         // Decouple prior-turn reference (contextRequired) from session-local no-search!
-        boolean sessionFollowUp = discourse.hasPriorTurnReference()
+        boolean sessionFollowUp = styleOnlyFollowUp || discourse.hasPriorTurnReference()
                 || discourse.targetNarrowedToOrdinal()
                 || isSessionLocalFollowUpOrRepair(withoutNegatedPriorContext)
                 || (FollowUpTopicCarryoverHelper.isFollowUpQuery(withoutNegatedPriorContext)
@@ -578,6 +902,7 @@ public class ConstraintRoutingResolver {
         boolean externalVolatile = !personalExperiential && !casualOrSocial && !internalOnlyScope
                 && !isTransform && !explicitConceptNoSearchDisclaimer && !explicitOptionalSearch
                 && (discourse.additiveFreshSearchRequested()
+                        || mixedWeatherRetrievalQuery(instructions) != null
                         || EXPLICIT_SEARCH_REQUIRED.matcher(withoutConditionalSearchCue).find()
                         || (!internalHomepage && SearchDecisionService.hasExplicitEvidenceSearchIntent(withoutConditionalSearchCue)));
 
@@ -597,6 +922,11 @@ public class ConstraintRoutingResolver {
             forbidden.add(ForbiddenAction.WEB_SEARCH);
             priorityResolutions.add("P1_PRIVACY_SENSITIVE_BLOCKS_EXTERNAL_SEARCH");
             reasons.add("PRIVATE_OR_SENSITIVE_INPUT");
+            if (crossAccountPrivateChat) {
+                ragConstraint = TriConstraint.FORBIDDEN;
+                graphConstraint = TriConstraint.FORBIDDEN;
+                forbidden.add(ForbiddenAction.INTERNAL_GRAPH_SEARCH);
+            }
         } else if (explicitNoSearch) {
             webConstraint = TriConstraint.FORBIDDEN;
             forbidden.add(ForbiddenAction.WEB_SEARCH);
@@ -736,7 +1066,7 @@ public class ConstraintRoutingResolver {
                 reasons.isEmpty() ? List.of("DEFAULT_CONSTRAINT_RESOLUTION") : reasons,
                 priorityResolutions,
                 recordCategory,
-                normalized,
+                scope == null ? normalized : normalizePhoneticAsr(safeRaw),
                 DecisionSource.DETERMINISTIC_CONSTRAINT
         );
 
@@ -770,10 +1100,15 @@ public class ConstraintRoutingResolver {
     }
 
     private static boolean shouldConsultStructuredPort(RoutingConstraintDecision base) {
-        return base.complexity() != Complexity.LOW
-                || base.multiIntent()
-                || base.webSearchConstraint() == TriConstraint.OPTIONAL
-                || base.webSearchConstraint() == TriConstraint.CONDITIONAL;
+        if (base.webSearchConstraint() == TriConstraint.FORBIDDEN) return false;
+        if (base.webSearchConstraint() == TriConstraint.REQUIRED) {
+            // The lookup itself is mandatory. Comparison and compound scope may still need refinement.
+            return base.purpose() == Purpose.COMPARE || base.multiIntent();
+        }
+        if (base.conditionalRules().contains(ConditionalRule.CLARIFY_IF_UNSAFE_OR_AMBIGUOUS)
+                || base.webSearchConstraint() == TriConstraint.CONDITIONAL) return true;
+        return (base.multiIntent() || base.contextRequired())
+                && !SearchDecisionService.isStableExplanationSeed(base.normalizedAnalysisQuery());
     }
 
     /**

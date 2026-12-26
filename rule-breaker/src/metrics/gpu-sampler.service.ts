@@ -4,12 +4,26 @@ import * as fs from 'fs/promises';
 import { freemem } from 'os';
 import { MetricsService } from './metrics.service';
 
+// Only verified Muse requests may use this dedicated listener and package.
+export const MUSE = Object.freeze({
+  model: 'muse-glimmer-1.5:30b-q4_K', baseUrl: 'http://127.0.0.1:11459',
+  digest: '3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf',
+  uuid: 'GPU-4032bebe-fd12-b9cb-77fa-d4ac53a0e586', weightMiB: 18344, reserveMiB: 3072,
+  packageBytes: 19234564765,
+});
+
+export function museBudget(ctx = 8192): number {
+  return ctx === 16384 ? 20904 : 20000;
+}
+
 export interface GpuSample {
+  uuid?: string; freeMiB?: number;
   index: number; name: string; usedMiB: number; totalMiB: number; util: number;
   temperature: number; power: number;
 }
 
 export interface GpuAdmissionOptions {
+  museAnalysis?: boolean;
   gpuIndex?: number; vramBudgetMiB?: number; model?: string; estimatedWeightMiB?: number;
   numCtx?: number; alreadyResident?: boolean; competing11434Models?: string[]; ggufPath?: string;
 }
@@ -53,22 +67,24 @@ export class GpuSamplerService {
     const samples: GpuSample[] = [];
     for (const line of csv.split(/\r?\n/)) {
       const columns = line.split(',').map((field) => field.trim());
-      if (columns.length !== 5 && columns.length !== 7) continue;
-      const [i, name, u, t, g, temperature, power] = columns;
+      if (columns.length !== 5 && columns.length !== 7 && columns.length !== 9) continue;
+      const [i, name, u, t, g, temperature, power, uuid, free] = columns;
       const [index, usedMiB, totalMiB] = [i, u, t].map((value) => value ? Number(value) : NaN);
       if (!name || !Number.isInteger(index) || index < 0 || !Number.isFinite(usedMiB) ||
           !Number.isFinite(totalMiB) || usedMiB < 0 || totalMiB <= 0 || usedMiB > totalMiB) continue;
       const meter = (value?: string) => Number.isFinite(Number(value)) ? Number(value) : 0;
-      samples.push({ index, name, usedMiB, totalMiB, util: meter(g), temperature: meter(temperature), power: meter(power) });
+      if (columns.length === 9 && (!uuid || !free || !g || !Number.isFinite(Number(g)) || !Number.isFinite(Number(free)))) continue;
+      samples.push({ index, name, usedMiB, totalMiB, util: meter(g), temperature: meter(temperature), power: meter(power),
+        ...(uuid && { uuid, freeMiB: Number(free) }) });
     }
     return samples;
   }
 
-  async sample(): Promise<GpuSample[]> {
+  async sample(extended = false): Promise<GpuSample[]> {
     let out: string;
     try {
       out = await execProbe(this.smiBin, [
-        '--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw',
+        '--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw' + (extended ? ',uuid,memory.free' : ''),
         '--format=csv,noheader,nounits',
       ], 10_000);
     } catch {
@@ -92,21 +108,39 @@ export class GpuSamplerService {
     }
   }
 
+  // Dedicated Muse device only. Sensor errors deny both in-flight inference and the final result.
+  async museSafe(numCtx: number, loaded = false): Promise<boolean> {
+    const card = (await this.sample(true)).find(s => s.index === 1);
+    return !!card && card.uuid === MUSE.uuid && card.totalMiB === 24576 && card.name.includes('RTX 3090') &&
+      card.temperature > 0 && card.temperature < 81 && card.freeMiB! >= MUSE.reserveMiB &&
+      card.usedMiB + card.freeMiB! <= card.totalMiB && card.usedMiB <= museBudget(numCtx) &&
+      (!loaded || card.usedMiB >= MUSE.weightMiB);
+  }
+
+  async museIdleSafe(numCtx: number) {
+    if (!await this.museSafe(numCtx, true)) return false;
+    const card = (await this.sample(true)).find(s => s.uuid === MUSE.uuid);
+    return card?.util === 0 && !(await this.competingModels()).length;
+  }
+
   async precheckAdmission(
     opts: GpuAdmissionOptions,
     inspectModel?: () => Promise<GpuModelState>,
   ): Promise<{ ok: boolean; reason?: string; details?: Record<string, unknown> }> {
     const gpuIndex = opts.gpuIndex ?? 1;
-    const maxBudgetMiB = GPU_BUDGET_MIB[gpuIndex];
+    const advisory = opts.museAnalysis === true;
+    const maxBudgetMiB = advisory ? museBudget(opts.numCtx) : GPU_BUDGET_MIB[gpuIndex];
     const vramBudgetMiB = opts.vramBudgetMiB ?? maxBudgetMiB;
     const details: Record<string, unknown> = { gpuIndex, vramBudgetMiB };
     const block = (reason: string) => ({ ok: false, reason: 'gpu_resource_block:' + reason, details });
+    if (advisory && (opts.competing11434Models !== undefined || opts.ggufPath !== undefined || gpuIndex !== 1 || opts.model !== MUSE.model || !inspectModel ||
+        ![4096, 8192, 16384].includes(opts.numCtx ?? 0))) return block('invalid_muse_request');
     if (maxBudgetMiB === undefined || !Number.isFinite(vramBudgetMiB) || vramBudgetMiB <= 0 || vramBudgetMiB > maxBudgetMiB) {
       return block('invalid_vram_budget');
     }
 
     const [samples, host] = await Promise.all([
-      this.sample().catch(() => []),
+      this.sample(advisory).catch(() => []),
       this.hostHeadroom().catch((): HostHeadroom => ({ physicalFreeMiB: Number.NaN, commitProbeFailed: true })),
     ]);
     const gpu = samples.find((s) => s.index === gpuIndex);
@@ -159,6 +193,19 @@ export class GpuSamplerService {
     const additionalMiB = weightMiB + incrementalKvMiB + runtimeMiB;
     const projectedMiB = gpu.usedMiB + additionalMiB;
     Object.assign(details, { weightMiB, kvCacheMiB, incrementalKvMiB, runtimeMiB, additionalMiB, projectedMiB, competing11434Models });
+    if (advisory) {
+      if (gpu.uuid !== MUSE.uuid || gpu.totalMiB !== 24576 || !gpu.name.includes('RTX 3090') ||
+          !Number.isFinite(gpu.freeMiB) || gpu.freeMiB! < MUSE.reserveMiB ||
+          gpu.freeMiB! + gpu.usedMiB > gpu.totalMiB) return block('muse_device');
+      if (!(gpu.temperature > 0 && gpu.temperature <= 72) || gpu.util !== 0 ||
+          competing11434Models.length || (!modelState.alreadyResident && gpu.usedMiB > 0)) return block('muse_busy');
+      if (modelState.alreadyResident ? residentCtx !== numCtx || gpu.usedMiB < MUSE.weightMiB
+        : weightMiB !== MUSE.weightMiB) return block('muse_residency');
+      // NVIDIA reports driver-reserved memory separately. Subtract the reserve from actual free space.
+      const effectiveMiB = Math.min(vramBudgetMiB, gpu.usedMiB + gpu.freeMiB! - MUSE.reserveMiB);
+      Object.assign(details, { effectiveMiB, freeVramMiB: gpu.freeMiB });
+      if (projectedMiB > effectiveMiB) return block('vram_headroom');
+    }
     // The sampled usage already includes GPU allocations from :11434.
     if (projectedMiB > vramBudgetMiB || additionalMiB > gpu.totalMiB - gpu.usedMiB) {
       return block(competing11434Models.length ? 'vram_with_competing_11434' : 'vram_headroom');

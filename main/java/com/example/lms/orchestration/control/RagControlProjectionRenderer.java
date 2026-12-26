@@ -10,6 +10,8 @@ import java.util.Comparator;
 public final class RagControlProjectionRenderer {
 
     public static final String TABLE_MARKER = "<!-- rag-control-projection:v1 -->";
+    public static final String DIAGNOSIS_NOTICE =
+            "지금 주신 정보만으로는 병명을 확정할 수 없습니다. 증상이 언제 시작됐고 어떻게 달라졌는지 의료진에게 설명하고 진료를 받아 주세요.";
     private static final String HELD_NOTICE =
             "\uac80\uc99d\ub41c \uadfc\uac70\uac00 \ucd94\uac00\ub85c \ud544\uc694\ud574 \uc751\ub2f5 \ubcf8\ubb38\uc744 \ubcf4\ub958\ud588\uc2b5\ub2c8\ub2e4.";
 
@@ -29,6 +31,7 @@ public final class RagControlProjectionRenderer {
                     .findFirst().orElse(reason);
         }
         return switch (reason) {
+            case "diagnosis_unconfirmed" -> DIAGNOSIS_NOTICE;
             case "verification_insufficient" ->
                     "찾은 자료만으로는 질문에 답할 만큼 근거가 충분하지 않습니다. 대상이나 시점을 좁혀 주시거나 확인할 원문 링크를 알려 주세요.";
             case "verification_rejected" ->

@@ -1,9 +1,12 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { MuseSession } from './muse-session';
 import { Injectable, Optional } from '@nestjs/common';
 import { setTimeout as wait } from 'node:timers/promises';
 import { LlmResult } from '../contracts/types';
 import { RbConfigService } from '../config/rb-config.service';
 import type { RunCancellation } from '../loop/self-fix-loop.service';
-import { DEFAULT_WEIGHTS_MIB, GpuAdmissionOptions, GpuSamplerService } from '../metrics/gpu-sampler.service';
+import { MUSE, DEFAULT_WEIGHTS_MIB, GpuAdmissionOptions, GpuSamplerService } from '../metrics/gpu-sampler.service';
 import { classifyFailureTaxonomy, extractAuthOrRateStatus } from '../policy/api-task-classifier';
 import { resolveSafeOllamaCtx } from '../reasoning/gpu-readiness-probe';
 
@@ -33,15 +36,16 @@ export interface OllamaOpts extends GpuAdmissionOptions {
 export interface OllamaLlmResult extends LlmResult { loadDurationMs?: number }
 
 interface OllamaResponse {
+  model?: string; done_reason?: string;
   message?: { content?: string };
   prompt_eval_count?: number;
   eval_count?: number;
   load_duration?: number;
-  models?: { model?: string; name?: string; size?: number; size_vram?: number; context_length?: number }[];
+  models?: { digest?: string; model?: string; name?: string; size?: number; size_vram?: number; context_length?: number }[];
   error?: string;
 }
 
-interface ResidentModel { name: string; gpuContext?: number }
+interface ResidentModel { name: string; gpuContext?: number; fullMuse?: boolean }
 
 class OllamaTerminalHttpError extends Error {
   constructor(status: number) { super('ollama_no_retry:HTTP ' + status); }
@@ -74,9 +78,135 @@ async function serializeInference<T>(keys: string[], infer: () => Promise<T>): P
 export class OllamaProvider {
   private readonly terminalRequests = new WeakMap<ChatMsg[], Map<string, OllamaTerminalHttpError>>();
 
-  constructor(@Optional() private readonly gpu?: GpuSamplerService, @Optional() private readonly cfg?: RbConfigService) {}
+  private session?: MuseSession;
+  private cooldown = 0;
+  // BranchesService reuses the exact same message array for its Hermes rescue.
+  private readonly rescue = new WeakSet<ChatMsg[]>();
+  private closing = false;
+  private readonly routeKey = 'rule-breaker:3090';
+
+  constructor(@Optional() private readonly gpu?: GpuSamplerService, @Optional() private readonly cfg?: RbConfigService) {
+    const agent = cfg?.cfg.agents.neutral;
+    // An explicit operator profile, model, endpoint or rollback always wins.
+    if (gpu && cfg?.root && process.platform === 'win32' && process.env.RB_MUSE_PRIMARY !== '0' &&
+        !process.env.RB_PROFILE && !process.env.RB_NEUTRAL_MODEL && !process.env.RB_NEUTRAL_NUM_CTX &&
+        agent?.provider === 'ollama' && agent.baseUrl === 'http://127.0.0.1:11438' &&
+        agent.model === 'qwen3.6-27b-coding:q4_k_m') {
+      const home = join(cfg.root, 'var', 'muse');
+      if (existsSync(join(home, 'portable', 'ollama.exe')) && existsSync(join(home, 'store', 'manifests'))) {
+        this.session = new MuseSession(home, gpu);
+      }
+    }
+  }
+
+  primary3090() {
+    if (!this.session) return undefined;
+    return { model: MUSE.model, baseUrl: MUSE.baseUrl, warm: this.session.warm,
+      cooldown: this.cooldown > Date.now(), legacyModel: this.cfg!.cfg.agents.neutral.model };
+  }
+
+  async onModuleDestroy() {
+    this.closing = true;
+    await serializeInference([this.routeKey], async () => this.session?.close());
+  }
+
+  // The legacy endpoint defaults to ten minutes. Cap fallback residency against a
+  // fixed recovery deadline so that steady traffic cannot keep extending it.
+  private legacyTtl() {
+    const seconds = Math.floor((this.cooldown - Date.now()) / 1000);
+    return seconds > 60 ? '45s' : '0s';
+  }
 
   async chat(msgs: ChatMsg[], o: OllamaOpts): Promise<OllamaLlmResult> {
+    const a = this.cfg?.cfg.agents.neutral;
+    const session = this.session;
+    if (session && a && o.baseUrl === a.baseUrl && o.model === a.fallbackModel &&
+        this.rescue.delete(msgs) && !o.keepAlive && !o.museAnalysis) {
+      return serializeInference([this.routeKey], async () => this.direct(msgs, {
+        ...o, keepAlive: this.legacyTtl(), enforceGpuAdmission: true,
+      }));
+    }
+    if (!session || !a || o.baseUrl !== a.baseUrl || o.model !== a.model || o.museAnalysis ||
+        o.gpuIndex !== undefined || o.vramBudgetMiB !== undefined || o.ggufPath !== undefined ||
+        o.estimatedWeightMiB !== undefined || o.competing11434Models !== undefined || o.keepAlive !== undefined) {
+      return this.direct(msgs, o);
+    }
+    const start = Date.now();
+    const deadline = Math.min(o.deadline ?? Infinity, start + (o.timeoutMs ?? 300_000));
+    const fail = (error: string): OllamaLlmResult => ({
+      provider: 'ollama', model: MUSE.model, content: '', ok: false, latencyMs: Date.now() - start, error,
+      usage: {promptTokens: 0, completionTokens: 0, estimated: true},
+    });
+    return serializeInference([this.routeKey], async () => {
+      const endpoints = this.terminalRequests.get(msgs);
+      const terminal = endpoints?.get(MUSE.baseUrl) ?? endpoints?.get(normalizeUrl(o.baseUrl));
+      if (terminal) return fail(terminal.message);
+      const stopped = () => this.closing || o.control?.signal.aborted || Date.now() >= deadline;
+      if (stopped()) return fail('ollama_no_retry:run_cancelled_or_expired');
+      const legacy = async () => {
+        const r = await this.direct(msgs, {...o, deadline, keepAlive: this.legacyTtl(), enforceGpuAdmission: true});
+        if (!r.ok && !/no_retry|auth_or_rate/.test(r.error || '')) this.rescue.add(msgs);
+        return { ...r, latencyMs: Date.now() - start };
+      };
+      if (this.cooldown > Date.now()) return legacy();
+      const ctx = 16384;
+      const budget = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - Date.now())));
+      const signal = o.control ? AbortSignal.any([o.control.signal, budget]) : budget;
+      let result: OllamaLlmResult;
+      try {
+        await session.acquire(ctx, signal);
+        signal.throwIfAborted();
+        result = await this.direct(msgs, { ...o, model: MUSE.model, baseUrl: MUSE.baseUrl, gpuIndex: 1,
+          numCtx: ctx, deadline, museAnalysis: true, keepAlive: '120s' });
+        if (result.ok) {
+          if (!await session.verified()) throw Error('unverified');
+          if (o.json) {
+            let parsed;
+            try { parsed = JSON.parse(result.content); } catch { throw Error('malformed'); }
+            const required = typeof o.json === 'object' ? o.json.required : undefined;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+                (Array.isArray(required) && required.some(k => !Object.hasOwn(parsed, k)))) throw Error('malformed');
+          }
+          if (!stopped()) {
+            session.retain(ctx, check => serializeInference([this.routeKey], check));
+            return { ...result, latencyMs: Date.now() - start };
+          }
+        }
+      } catch (error) {
+        const code = error instanceof Error ? error.message : '';
+        result = fail(/^(muse_busy|occupied|unverified|listener|malformed|ollama_no_retry:HTTP (401|403|429))$/.test(code)
+          ? code : 'unavailable');
+      }
+      try { await session.close(); }
+      catch {
+        if (o.control) o.control.cleanupUnverified = true;
+        return fail('ollama_no_retry:muse_release_unconfirmed');
+      }
+      const reason = result.error || '';
+      const status = reason.match(/^ollama_no_retry:HTTP (401|403|429)$/);
+      if (status) {
+        const endpoints = this.terminalRequests.get(msgs) ?? new Map();
+        endpoints.set(MUSE.baseUrl, new OllamaTerminalHttpError(Number(status[1])));
+        this.terminalRequests.set(msgs, endpoints);
+      }
+      if (/no_retry|auth_or_rate/.test(reason)) return result;
+      if (stopped() || /run_cancel|run_budget/.test(reason)) return fail('ollama_no_retry:run_cancelled_or_expired');
+      if (reason === 'occupied') {
+        // Never evict someone else's resident model to make room for Muse.
+        const ps = await this.ps(a.baseUrl!) as OllamaResponse;
+        if (ps.error?.startsWith('ollama_no_retry:')) return fail(ps.error);
+        if (ps.models?.length !== 1 || ps.models[0].name !== o.model) return fail('ollama_no_retry:muse_busy');
+        if (this.cooldown) return legacy();
+      }
+      if (/^(listener|muse_busy|gpu_resource_block:(?!muse_package|muse_response_unverified))/.test(reason)) {
+        return fail('ollama_no_retry:muse_guard');
+      }
+      this.cooldown = Date.now() + 120_000;
+      return legacy();
+    });
+  }
+
+  private async direct(msgs: ChatMsg[], o: OllamaOpts): Promise<OllamaLlmResult> {
     const t0 = Date.now();
     try {
       if ((o.deadline ?? Infinity) - Date.now() <= 0) throw new Error('run_budget_exceeded');
@@ -87,6 +217,12 @@ export class OllamaProvider {
       const isLoopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
       const mappedGpu = this.findGpu(baseUrl, isLoopback ? url.port : '');
       const gpuIndex = mappedGpu ?? o.gpuIndex;
+      const muse = o.museAnalysis === true;
+      if (muse || o.model.toLowerCase() === MUSE.model.toLowerCase() || (isLoopback && url.port === '11459')) {
+        if (!muse || baseUrl !== MUSE.baseUrl || o.model !== MUSE.model || gpuIndex !== 1 ||
+            o.estimatedWeightMiB !== undefined || o.ggufPath !== undefined || o.competing11434Models !== undefined ||
+            o.vramBudgetMiB !== undefined) throw gpuBlockError('invalid_muse_request');
+      }
       const keys = ['url:' + baseUrl];
       if (gpuIndex !== undefined) keys.push('gpu:' + gpuIndex);
 
@@ -125,9 +261,9 @@ export class OllamaProvider {
         };
         try {
           const defaultEnforce = Boolean(this.gpu) && isLoopback && (url.port === '11437' || url.port === '11438');
-          const enforce = o.enforceGpuAdmission ?? (
+          const enforce = muse || (o.enforceGpuAdmission ?? (
             process.env.RB_GPU_PRECHECK === '0' ? false : (process.env.RB_GPU_PRECHECK === '1' || defaultEnforce)
-          );
+          ));
           if (enforce && gpuIndex === undefined) throw new Error('gpu_resource_block:gpu_mapping_unavailable');
           if (enforce && mappedGpu !== undefined && o.gpuIndex !== undefined && o.gpuIndex !== mappedGpu) {
             throw new Error('gpu_resource_block:gpu_mapping_conflict');
@@ -141,13 +277,25 @@ export class OllamaProvider {
           const target = (model: ResidentModel) => normalizeModel(model.name) === requested;
           let snapshot: Promise<ResidentModel[]> | undefined;
           const inspect = () => snapshot ??= this.residentModels(baseUrl, ctl.signal);
+          if (muse) {
+            const list = await inspect();
+            if (list.length && (list.length !== 1 || !list[0].fullMuse || list[0].gpuContext !== effectiveNumCtx)) {
+              throw gpuBlockError('muse_residency');
+            }
+            const tags = await this.request(baseUrl, '/api/tags', ctl.signal);
+            const tag = tags.models?.find(entry => entry.name === MUSE.model);
+            if (tag?.digest !== MUSE.digest || tag.size !== MUSE.packageBytes) {
+              throw gpuBlockError('muse_package');
+            }
+            effectiveOpts.estimatedWeightMiB = MUSE.weightMiB;
+          }
           if (enforce) {
             const result = await this.admission(baseUrl, gpuIndex!, effectiveOpts, inspect, ctl.signal);
             const noRetry = result.reason?.match(/^ollama_no_retry:HTTP (401|403|429)$/);
             if (noRetry) throw new OllamaTerminalHttpError(Number(noRetry[1]));
             // Reclaim a stale model on this listener only when the local VRAM check is the blocker.
-            if (!result.ok && !(result.reason === 'gpu_resource_block:vram_headroom' && snapshot &&
-                (await snapshot).some((model) => !target(model)))) {
+            if (!result.ok && (muse || !(result.reason === 'gpu_resource_block:vram_headroom' && snapshot &&
+                (await snapshot).some((model) => !target(model))))) {
               throw gpuBlockError(result.reason);
             }
           }
@@ -166,11 +314,36 @@ export class OllamaProvider {
           ctl.signal.throwIfAborted();
 
           const body: Record<string, unknown> = {
-            model: o.model, messages: msgs, stream: false, think: false, keep_alive: o.keepAlive ?? '10m',
+            model: o.model, messages: msgs, stream: false, think: muse ? 'low' : false, keep_alive: muse ? (o.keepAlive === '120s' ? '120s' : '30s') : o.keepAlive ?? '10m',
             options: { temperature: o.temperature, top_p: o.topP ?? 0.9, num_ctx: effectiveNumCtx },
           };
           if (o.json) body.format = o.json === true ? 'json' : o.json;
-          const j = await post('/api/chat', body);
+          let unsafe = false, pending: Promise<void> | undefined;
+          const sampler = muse ? this.gpu ?? new GpuSamplerService() : undefined;
+          const monitor = muse && setInterval(() => {
+            if (pending) return;
+            pending = sampler!.museSafe(effectiveNumCtx).catch(() => false).then(ok => {
+              if (!ok) { unsafe = true; ctl.abort(); }
+            }).finally(() => { pending = undefined; });
+          }, 1000);
+          let j: OllamaResponse;
+          try {
+            j = await post('/api/chat', body);
+          } catch (error) {
+            if (unsafe && !(error instanceof OllamaTerminalHttpError)) throw gpuBlockError('muse_runtime');
+            throw error;
+          } finally {
+            if (monitor) clearInterval(monitor);
+            if (pending) await pending;
+          }
+          if (muse) {
+            const active = await this.residentModels(baseUrl, ctl.signal);
+            if (unsafe || !await sampler!.museSafe(effectiveNumCtx, true) || active.length !== 1 || !active[0].fullMuse || active[0].gpuContext !== effectiveNumCtx ||
+                j.model !== MUSE.model || j.done_reason !== 'stop' || !j.message?.content?.trim()) {
+              throw gpuBlockError('muse_response_unverified');
+            }
+            ctl.signal.throwIfAborted();
+          }
           return {
             provider: 'ollama', model: o.model, content: j?.message?.content ?? '', latencyMs: Date.now() - t0, ok: true,
             usage: { promptTokens: j?.prompt_eval_count ?? 0, completionTokens: j?.eval_count ?? 0, estimated: false },
@@ -214,7 +387,8 @@ export class OllamaProvider {
     let terminal: OllamaTerminalHttpError | undefined;
     try {
       const result = await gpu.precheckAdmission({
-        gpuIndex, vramBudgetMiB: o.vramBudgetMiB ?? agent?.vramBudgetMiB, model: o.model,
+        gpuIndex, model: o.model, museAnalysis: o.museAnalysis,
+        vramBudgetMiB: o.museAnalysis ? undefined : o.vramBudgetMiB ?? agent?.vramBudgetMiB,
         numCtx: o.numCtx, competing11434Models: o.competing11434Models, ggufPath: o.ggufPath,
       }, async () => {
         try {
@@ -270,7 +444,8 @@ export class OllamaProvider {
       const context = model.context_length;
       const gpuContext = (model.size_vram ?? 0) > 0 && typeof context === 'number' && Number.isInteger(context) && context > 0
         ? context : undefined;
-      return { name, gpuContext };
+      return { name, gpuContext, fullMuse: name === MUSE.model && model.digest === MUSE.digest &&
+        Number.isSafeInteger(model.size) && (model.size ?? 0) > 0 && model.size === model.size_vram };
     });
   }
 

@@ -174,7 +174,7 @@ Native Add Agent는 `stream:true`를 `UNSUPPORTED_STREAM`으로 거절합니다.
 
 ## 개발 에이전트가 주고받는 신호
 
-이 경로는 사람과 작업 에이전트가 G2 문제를 조사하고 결과를 공유할 때 사용한다. 상위 Codex가 역할별 JSON을 준비하고 `auto_route.cmd route --text-file <원문> --handoff-file <역할JSON> --scope-only --lane codex|devin --access read-only|edit`로 배정한 뒤, `route_id`로 `status`·`wait`를 실행해 `result.md`/`result.json` 또는 `last_message.md`와 종료 코드를 읽는다. 지속 메모는 `DOT_OUTBOX.md`·`GROK_INBOX_FOR_DOT.md` 또는 `memsync.py`, 채널 로그는 `chan.py tail`로 확인한다. [CLI 빠른 시작](SESSION-CLI-QUICKSTART.md) · [메모 동기화 구현](../../scripts/memsync.py#L998)
+이 경로는 사람과 작업 에이전트가 G2 문제를 조사하고 결과를 공유할 때 사용한다. 상위 Codex가 역할별 JSON을 준비하고 `C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd route --text-file <원문> --handoff-file <역할JSON> --scope-only --lane codex|devin --access read-only|edit`로 배정한 뒤, `route_id`로 `status`·`wait`를 실행해 `result.md`/`result.json` 또는 `last_message.md`와 종료 코드를 읽는다. 지속 메모는 `DOT_OUTBOX.md`·`GROK_INBOX_FOR_DOT.md` 또는 `memsync.py`, 채널 로그는 `chan.py tail`로 확인한다. [CLI 빠른 시작](SESSION-CLI-QUICKSTART.md) · [메모 동기화 구현](../../scripts/memsync.py#L998)
 
 | 자료 | 적합한 용도 |
 | --- | --- |

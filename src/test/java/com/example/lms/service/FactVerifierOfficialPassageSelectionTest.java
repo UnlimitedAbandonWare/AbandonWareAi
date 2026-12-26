@@ -57,6 +57,57 @@ class FactVerifierOfficialPassageSelectionTest {
     }
 
     @Test
+    void publishedSectionsBindToTheirOwnNumberedHeadingInsteadOfTheDocumentTitle() {
+        String page = "RFC 9110 HTTP Semantics\n" + INTRO
+                + "\n15.5.2. 401 Unauthorized\nThe request lacks valid authentication credentials.\n"
+                + INTRO + "\n15.5.4. 403 Forbidden\nThe server understands but refuses the request.";
+        String question = "HTTP 401과 403의 차이를 RFC 9110으로 확인해 줘.";
+        for (String number : java.util.List.of("15.5.2", "15.5.4")) {
+            String url = "https://www.rfc-editor.org/rfc/rfc9110.html#section-" + number;
+            when(scraper.fetchEvidencePage(url, 1_000, false)).thenReturn(
+                    new PageContentScraper.EvidencePage(page, false));
+            Map<String, WebPassage> result = ReflectionTestUtils.invokeMethod(verifier, "fetchOfficialRepairSources",
+                    Map.of("W1", new WebPassage(url, "summary")), question);
+            var passage = result.get("W1");
+            assertEquals(url, passage.url());
+            boolean unauthorized = "15.5.2".equals(number);
+            assertTrue(passage.excerpt().contains(unauthorized ? "401 Unauthorized" : "403 Forbidden"));
+            assertTrue(passage.excerpt().contains(unauthorized ? "credentials" : "refuses"));
+            assertFalse(passage.excerpt().contains(unauthorized ? "refuses" : "credentials"));
+        }
+    }
+
+    @Test
+    void twoSectionReferencesShareOneReadButNotEachOthersClaims() {
+        String document = "https://www.rfc-editor.org/rfc/rfc9110.html#section-";
+        String first = document + "15.5.2", other = document + "15.5.4";
+        var doc = org.jsoup.Jsoup.parse("""
+                <main><nav><a href="#section-15.5.2">Contents</a></nav>
+                <section id="section-15.5.2"><h4><a href="#section-15.5.2">15.5.2. </a><a>Authentication</a></h4>
+                <p>Valid credentials required.</p><p hidden>refused</p></section>
+                <section id="section-15.5.4"><h4>15.5.4. Denial</h4><p>Request refused.</p></section></main>
+                """);
+        String page = ReflectionTestUtils.invokeMethod(PageContentScraper.class, "numberedStandardBody", doc);
+        assertTrue(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(PageContentScraper.class,
+                "isNumberedStandard", first)));
+        assertFalse(Boolean.TRUE.equals(ReflectionTestUtils.invokeMethod(PageContentScraper.class,
+                "isNumberedStandard", first.replace(".org/", ".org.invalid/"))));
+        when(scraper.fetchEvidencePage(first, 1_000, false)).thenReturn(
+                new PageContentScraper.EvidencePage(page, false));
+        var sources = Map.of("W1", new WebPassage(first, ""), "W2", new WebPassage(other, ""));
+        Map<String, WebPassage> result = ReflectionTestUtils.invokeMethod(verifier,
+                "fetchOfficialRepairSources", sources, "RFC 9110 원문");
+        assertEquals(2, result.size());
+        assertTrue(result.get("W1").excerpt().contains("credentials"));
+        assertFalse(result.get("W1").excerpt().contains("refused"));
+        assertTrue(result.get("W2").excerpt().contains("refused"));
+        assertFalse(result.get("W2").excerpt().contains("credentials"));
+        org.junit.jupiter.api.Assertions.assertNull(ReflectionTestUtils.invokeMethod(verifier, "numberedSectionExcerpt", document + "15.5.9", page));
+        verify(scraper).fetchEvidencePage(first, 1_000, false);
+        verifyNoMoreInteractions(scraper);
+    }
+
+    @Test
     void recognizesNodeOfficialPublicationHostWithoutTrustingLookalikes() {
         var profiles = new DomainProfileLoader(new DomainWhitelist());
         profiles.load();

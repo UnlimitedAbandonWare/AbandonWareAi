@@ -24,6 +24,8 @@ class RagControlHoldNoticeTest {
 
     @Test
     void distinguishesVerificationReasonsInVisibleAndPersistableHold() {
+        assertHold(releaseHold("diagnosis_unconfirmed"),
+                "지금 주신 정보만으로는 병명을 확정할 수 없습니다. 증상이 언제 시작됐고 어떻게 달라졌는지 의료진에게 설명하고 진료를 받아 주세요.");
         assertHold(releaseHold("verification_rejected"), REJECTED);
         assertHold(releaseHold("verification_state_inconsistent"), INCONSISTENT);
         assertHold(releaseHold("verification_insufficient"),
@@ -49,7 +51,7 @@ class RagControlHoldNoticeTest {
         var input = new RagControlRuntimeAdapter.RuntimeInput(true, 3, 3, false,
                 true, false, true, true, true);
         try {
-            for (String reason : List.of("claim_source_binding_unresolved", "verification_partial_withheld",
+            for (String reason : List.of("diagnosis_unconfirmed", "claim_source_binding_unresolved", "verification_partial_withheld",
                     "unclassified_release")) {
                 TraceStore.put("finalAnswer.releaseReason", reason);
                 var finding = adapter.collect(input, null, List.of(), List.of()).stream()

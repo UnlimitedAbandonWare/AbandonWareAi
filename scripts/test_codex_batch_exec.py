@@ -55,6 +55,43 @@ class CodexBatchExecTests(unittest.TestCase):
         self.assertFalse(doc["slices"][2]["ok"])
         self.assertEqual(doc["slices"][2]["error"], "blocked-secret-path")
 
+    def test_ranges_share_only_an_unchanged_file_in_one_batch(self):
+        from unittest.mock import patch
+        source = self.root / "scripts/a.py"
+        reads = []
+        original = Path.read_text
+
+        def counted(path, *args, **kwargs):
+            if path == source:
+                reads.append(path)
+
+            return original(path, *args, **kwargs)
+
+        args = ["--root", str(self.root), "--slice", "scripts/a.py:1:1",
+                "--slice", "scripts/b.py:2:2", "--slice", "scripts/a.py:3:4"]
+        with patch.object(Path, "read_text", counted):
+            rc, output = _run(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(json.loads(output)["slices"][2]["lines"], ["    3| l3", "    4| l4"])
+            source.write_text("modified", encoding="utf-8")
+            self.assertIn("modified", _run(args)[1])
+            self.assertEqual(len(reads), 2)
+
+    def test_changed_file_is_reread_between_slices(self):
+        from unittest.mock import patch
+        original = cbe.read_slice_entry
+
+        def read(*args, **kwargs):
+            row = original(*args, **kwargs)
+            (self.root / "scripts/a.py").write_text("modified", encoding="utf-8")
+            return row
+
+        with patch.object(cbe, "read_slice_entry", read):
+            _, output = _run(["--root", str(self.root), "--slice", "scripts/a.py:1",
+                              "--slice", "scripts/a.py:1"])
+        self.assertEqual(json.loads(output)["slices"][1]["lines"], ["    1| modified"])
+
     def test_exists_and_hashes_batch(self):
         rc, out = _run([
             "--root", str(self.root),

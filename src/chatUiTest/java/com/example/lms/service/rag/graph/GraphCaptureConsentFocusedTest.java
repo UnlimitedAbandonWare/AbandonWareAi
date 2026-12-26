@@ -17,6 +17,16 @@ import com.example.lms.repository.ChatSessionRepository;
 import com.example.lms.search.TraceStore;
 import com.example.lms.service.AttachmentOwnerIdentity;
 import com.example.lms.service.AttachmentSourceStore;
+import com.example.lms.service.VectorMetaKeys;
+import com.example.lms.service.VectorStoreService;
+import com.example.lms.vector.EmbeddingFingerprint;
+import com.example.lms.vector.InMemoryVectorSnapshots;
+import dev.langchain4j.data.embedding.Embedding;
+import dev.langchain4j.data.segment.TextSegment;
+import dev.langchain4j.model.embedding.EmbeddingModel;
+import dev.langchain4j.model.output.Response;
+import dev.langchain4j.store.embedding.EmbeddingSearchRequest;
+import dev.langchain4j.store.embedding.inmemory.InMemoryEmbeddingStore;
 import com.example.lms.service.AttachmentService;
 import com.example.lms.service.ChatHistoryServiceImpl;
 import com.example.lms.service.guard.CitationGate;
@@ -136,37 +146,51 @@ class GraphCaptureConsentFocusedTest {
             var fixture = new AttachmentGraphFixture(store, uploadRoot);
             var source = fixture.createSource(matchingUnit);
             var reference = new KgChunk.SourceRef("attachment:" + source.dto().id(), source.sourceRevision());
-            TimeBudgetContext.set(new TimeBudget(15_000));
+            try (var snapshots = fixture.snapshots()) {
+                fixture.connectVectors(snapshots);
+                TimeBudgetContext.set(new TimeBudget(15_000));
 
-            fixture.finish(reference, true, true, true);
-            fixture.finish(reference, false, true, false);
-            fixture.finish(reference, true, false, false, List.of());
-            assertThat(store.find(source.dto().id()).orElseThrow().consentEpoch()).isZero();
-            assertThat(store.find(source.dto().id()).orElseThrow().graphState()).isEqualTo("NOT_INDEXED");
-            assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8)).isEmpty();
+                fixture.finish(reference, true, true, true);
+                fixture.finish(reference, false, true, false);
+                fixture.finish(reference, true, false, false, List.of());
+                assertThat(store.find(source.dto().id()).orElseThrow().consentEpoch()).isZero();
+                assertThat(store.find(source.dto().id()).orElseThrow().graphState()).isEqualTo("NOT_INDEXED");
+                assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8)).isEmpty();
 
-            long started = System.nanoTime();
-            fixture.finish(reference, true, false, false);
-            long readyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
-            var indexed = store.find(source.dto().id()).orElseThrow();
-            assertThat(indexed.sourceRevision()).isEqualTo(2L);
-            assertThat(indexed.consentEpoch()).isEqualTo(fixture.scope.consentEpoch());
-            // The real local graph completed. The production aggregate records missing optional backends.
-            assertThat(indexed.graphState()).isEqualTo("PARTIAL_INDEXED");
-            assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8))
-                    .singleElement().satisfies(hit -> {
-                        assertThat(hit.sourceId()).isEqualTo(reference.sourceId());
-                        assertThat(hit.sourceRevision()).isEqualTo(reference.sourceRevision());
-                    });
-            fixture.assertOwnerCitation(reference, matchingUnit);
+                assertThat(fixture.vectors.bufferStats().queued()).isZero();
+                long started = System.nanoTime();
+                fixture.finish(reference, true, false, false);
+                System.out.printf("Attachment graph local index ready in %d ms%n", TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                var indexed = store.find(source.dto().id()).orElseThrow();
+                assertThat(indexed.sourceRevision()).isEqualTo(2L);
+                assertThat(indexed.consentEpoch()).isEqualTo(fixture.scope.consentEpoch());
+                // The real local graph completed. The production aggregate records missing optional backends.
+                assertThat(indexed.graphState()).isEqualTo("PARTIAL_INDEXED");
+                assertThat(fixture.brain.privateSources(fixture.scope, AttachmentGraphFixture.QUESTION, 8))
+                        .singleElement().satisfies(hit -> {
+                            assertThat(hit.sourceId()).isEqualTo(reference.sourceId());
+                            assertThat(hit.sourceRevision()).isEqualTo(reference.sourceRevision());
+                        });
+                fixture.assertOwnerCitation(reference, matchingUnit);
+                assertThat(indexed.vectorState()).isEqualTo("QUEUED");
+                assertThat(fixture.vectors.flush().durable()).isTrue();
+                assertThat(store.find(source.dto().id()).orElseThrow().vectorState()).isEqualTo("READY");
+            }
+            var segment = fixture.restoredSegment();
+            assertThat(segment.metadata().getString(VectorMetaKeys.META_SOURCE_TAG)).isEqualTo("ATTACHMENT");
+            assertThat(segment.metadata().getString(VectorMetaKeys.META_VERIFIED)).isEqualTo("false");
+            assertThat(GeneralGraphVectorGate.content(fixture.gate, fixture.scope, segment))
+                    .hasValueSatisfying(item -> assertThat(item.textSegment().text()).contains("RelayBoard"));
 
             var foreign = GeneralGraphScope.indexClaim(AttachmentOwnerIdentity.forAnonymous("foreign-owner").hash(),
                     fixture.scope.sessionId(), fixture.scope.consentEpoch());
             assertThat(fixture.authority.source(foreign, reference)).isEmpty();
             assertThat(fixture.handler.retrieve(fixture.query(foreign, AttachmentGraphFixture.QUESTION))).isEmpty();
+            assertThat(GeneralGraphVectorGate.content(fixture.gate, foreign, segment)).isEmpty();
             store.tombstone(source.dto().id());
+            assertThat(GeneralGraphVectorGate.content(fixture.gate, fixture.scope, segment)).isEmpty();
             assertThat(fixture.handler.retrieve(fixture.query(fixture.scope, AttachmentGraphFixture.QUESTION))).isEmpty();
-            System.out.printf("Attachment graph local index ready in %d ms%n", readyMs);
+
         } finally {
             TimeBudgetContext.clear();
             TraceStore.clear();
@@ -312,6 +336,38 @@ class GraphCaptureConsentFocusedTest {
         private final BrainStateService brain;
         private final KnowledgeGraphHandler handler;
         private final ChatApiController controller;
+        private final GraphRagChunkingService chunker;
+        private final GeneralGraphVectorGate gate;
+        private VectorStoreService vectors;
+
+        private InMemoryVectorSnapshots snapshots() {
+            return new InMemoryVectorSnapshots(uploadRoot.resolve("vectors").toString(),
+                    EmbeddingFingerprint.laneView("fixture", "attachment-test", 2, null));
+        }
+
+        private void connectVectors(InMemoryVectorSnapshots snapshots) {
+            EmbeddingModel model = segments -> Response.from(segments.stream()
+                    .map(s -> Embedding.from(s.text().contains("RelayBoard") ? new float[]{1, 0} : new float[]{0, 1}))
+                    .toList());
+            vectors = new VectorStoreService(model, snapshots.open("routed", new InMemoryEmbeddingStore<>()));
+            ReflectionTestUtils.setField(vectors, "batchSize", 100);
+            ReflectionTestUtils.setField(vectors, "queueMaxPending", 1000);
+            ReflectionTestUtils.setField(vectors, "flushGrouping", "session");
+            ReflectionTestUtils.setField(vectors, "generalGraphVectorGate", gate);
+            ReflectionTestUtils.setField(chunker, "vectorStoreService", vectors);
+            ReflectionTestUtils.setField(chunker, "vectorSnapshots", snapshots);
+            ReflectionTestUtils.setField(chunker, "attachmentIndexExecutor", (java.util.concurrent.Executor) Runnable::run);
+        }
+
+        private TextSegment restoredSegment() {
+            try (var reopened = snapshots()) {
+                var matches = reopened.open("routed", new InMemoryEmbeddingStore<>()).search(
+                        EmbeddingSearchRequest.builder().queryEmbedding(Embedding.from(new float[]{1, 0}))
+                                .maxResults(8).minScore(0.99).build()).matches();
+                assertThat(matches).hasSize(1);
+                return matches.get(0).embedded();
+            }
+        }
 
         private AttachmentGraphFixture(AttachmentSourceStore store, Path uploadRoot) {
             this.store = store;
@@ -332,7 +388,8 @@ class GraphCaptureConsentFocusedTest {
 
             var properties = new BrainStateProperties();
             brain = new BrainStateService(properties, null, null);
-            var chunker = new GraphRagChunkingService(properties, new DocumentChunkingService(), text -> List.of(),
+            gate = new GeneralGraphVectorGate(authority);
+            chunker = new GraphRagChunkingService(properties, new DocumentChunkingService(), text -> List.of(),
                     null, null, null, brain, messages);
             ReflectionTestUtils.setField(chunker, "sourceAuthority", authority);
             ReflectionTestUtils.setField(chunker, "attachmentSources", store);
@@ -378,7 +435,7 @@ class GraphCaptureConsentFocusedTest {
             var request = ChatRequestDto.builder().message(QUESTION).attachmentGraphConsent(consent)
                     .attachmentIds(selected).build();
             request.bindUsedAttachmentSources(List.of(reference));
-            ReflectionTestUtils.invokeMethod(controller, "captureFinalizedGraph", request, scope, 13L, 14L, held);
+            ReflectionTestUtils.invokeMethod(controller, "captureFinalizedGraph", request, scope, 13L, 14L, held, false, approved);
         }
 
         private dev.langchain4j.rag.query.Query query(GeneralGraphScope scope, String text) {

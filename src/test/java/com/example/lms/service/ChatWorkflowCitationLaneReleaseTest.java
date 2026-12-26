@@ -152,6 +152,30 @@ class ChatWorkflowCitationLaneReleaseTest {
                 unknown, state, true, false, false, promotion, contract, receipt, promotion.evidence()).releasedEvidence());
     }
 
+    @Test
+    void optionalSkipRetainsOnlyPreviouslyVerifiedBoundSubset() {
+        var contract = new ChatWorkflow.RetrievalReleaseContract(true, true, true, true, true, false, true, false);
+        var promotion = promotedWebOnly();
+        var receipt = optionalSkipReceipts(new ChatRequestDto(), contract, "web_evidence_ready", false, false);
+        var state = ChatWorkflow.deriveEvidenceReleaseState(
+                promotion, promotion.evidence(), false, contract, receipt, false, false);
+        assertEquals(ChatWorkflow.EvidenceReleaseState.OPTIONAL_RAG_SKIPPED, state);
+        for (String locator : List.of("other", "danika")) {
+            String body = "Schedule: [W1](https://example.org/" + locator + ")";
+            var base = new ChatWorkflow.FinalVerificationReleaseDecision(
+                    body, "UNVERIFIED", "verification_cited_supported_subset", true, false, false);
+            var released = ChatWorkflow.applyEvidenceReleasePolicy(
+                    base, state, false, false, false, promotion, contract, receipt, promotion.evidence());
+            assertEquals("danika".equals(locator) ? promotion.evidence() : List.of(), released.releasedEvidence());
+            assertEquals(body, released.content());
+            assertEquals(base.reasonCode(), released.reasonCode());
+            assertFalse(released.knowledgeWriteAllowed());
+            assertTrue(ChatWorkflow.applyEvidenceReleasePolicy(
+                    base, state, true, false, false, promotion, contract, receipt, promotion.evidence())
+                    .releasedEvidence().isEmpty());
+        }
+    }
+
     private static ChatWorkflow.RetrievalLaneReceipts optionalSkipReceipts(ChatRequestDto request,
             ChatWorkflow.RetrievalReleaseContract contract, String reason, boolean staleRequest, boolean secondExecution) {
         TraceStore.clear();

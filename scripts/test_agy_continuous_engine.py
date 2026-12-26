@@ -1041,21 +1041,35 @@ class CoordinatorAndHookIntegrationTests(unittest.TestCase):
             self.assertEqual(ev_hyd["taskDecisions"]["t-glue"]["dealer"], "agy")
             self.assertIn("hydrogen_selective_bounded", ev_hyd["taskDecisions"]["t-glue"]["reason"])
 
-            with self.assertRaisesRegex(ValueError, "blocked-neon-model"):
-                ace.append_followup_wave(
-                    store, "wave-neon-m",
-                    [{"worker": "wn1", "access": "read-only", "model": "gemini-4-neon", "goal": "x", "acceptance": ["ok"]}],
-                    repo_root=root,
-                )
-            with self.assertRaisesRegex(ValueError, "blocked-neon-dealer"):
+            # Neon is now allowed as a model (2026-12-24 revocation), while model names in dealer field are rejected
+            ace.append_followup_wave(
+                store, "wave-neon-m",
+                [{"worker": "wn1", "access": "read-only", "model": "gemini-4-neon", "goal": "x", "acceptance": ["ok"]}],
+                repo_root=root,
+            )
+            self.assertEqual(store.load()["tasks"]["wn1"]["model"], "gemini-4-neon")
+            with self.assertRaisesRegex(ValueError, "model-name-not-allowed-in-dealer"):
                 ace.append_followup_wave(
                     store, "wave-neon-d",
                     [{"worker": "wn2", "access": "read-only", "dealer": "Neon", "goal": "x", "acceptance": ["ok"]}],
                     repo_root=root,
                 )
+            for bad_model_dealer in ("agy-native", "codex-subdealer"):
+                with self.assertRaisesRegex(ValueError, "model-name-not-allowed-in-dealer"):
+                    ace.append_followup_wave(
+                        store, f"wave-{bad_model_dealer}",
+                        [{"worker": "wn3", "access": "read-only", "dealer": bad_model_dealer, "goal": "x", "acceptance": ["ok"]}],
+                        repo_root=root,
+                    )
+            with self.assertRaisesRegex(ValueError, "invalid-dealer"):
+                ace.append_followup_wave(
+                    store, "wave-pg-d",
+                    [{"worker": "wn4", "access": "read-only", "dealer": "neon-postgres", "goal": "x", "acceptance": ["ok"]}],
+                    repo_root=root,
+                )
             overridden = ace.route_agent_specialty({"assignedDealer": "Neon", "access": "read-only", "goal": "check"}, devin_effective_slots=5)
             self.assertNotEqual(overridden["dealer"], "neon")
-            self.assertIn("neon_excluded_", overridden["reason"])
+            self.assertNotIn("neon_excluded_", overridden["reason"])
 
             tx1 = ace.begin_patch_unit(store, "u-idem", ["src/alpha.py"], repo_root=root)
             tx2 = ace.begin_patch_unit(store, "u-idem", ["src/alpha.py"], repo_root=root)

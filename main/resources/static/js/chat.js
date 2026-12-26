@@ -2275,8 +2275,10 @@ async function restorePersistedRunAnswer(expectedRun, answer, exactAssistantId =
     model: message.model,
     executionTrace: projectExecutionTraceForEvidence(message.executionTrace)
   };
+  const exactTrace = exactAssistantId === null ? null : turnTracesByTurnId(detail.turnTraces).get(exactAssistantId);
   if (target) {
     enhanceAnswerPresentation(target, message);
+    if (exactTrace) renderRestoredTurnTrace(target, exactTrace);
     const exactEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
     if (exactEvidenceInput.render) {
       renderEvidenceRail(exactEvidenceInput.evidence, target, {
@@ -2302,6 +2304,7 @@ async function restorePersistedRunAnswer(expectedRun, answer, exactAssistantId =
     liveFinal.dataset.turnId = turnId;
     liveFinal.dataset.sessionId = String(sid);
     if (exactAssistantId !== null) {
+      if (exactTrace) renderRestoredTurnTrace(liveFinal, exactTrace);
       const liveEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
       if (liveEvidenceInput.render) {
         renderEvidenceRail(liveEvidenceInput.evidence, liveFinal, {

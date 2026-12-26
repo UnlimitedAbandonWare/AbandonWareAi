@@ -1,5 +1,5 @@
 """Command ownership and manual handoff for an existing continuous campaign."""
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -141,7 +141,7 @@ def _observation_fields(observation):
         value = observation.get(key)
         if type(value) in (int, float) and 0 <= value <= 100:
             result[key] = value
-    for key in ("carbonAvailable", "hydrogenAvailable", "sharedGeminiExhausted"):
+    for key in ("neonAvailable", "carbonAvailable", "hydrogenAvailable", "sharedGeminiExhausted"):
         if type(observation.get(key)) is bool:
             result[key] = observation[key]
     return result
@@ -324,12 +324,22 @@ def _cancel_pending(doc, handoff, reason):
     return {"ok": True, "executionOwner": doc.get("executionOwner", "agy"), "handoff": handoff}
 
 
-def _newer_observation(observation, pending):
+def _newer_observation(observation, pending, *, now=None, observed_now=False):
     try:
         new = datetime.fromisoformat(observation["observedAtUtc"].replace("Z", "+00:00"))
         old = datetime.fromisoformat(pending["observation"]["observedAtUtc"].replace("Z", "+00:00"))
-        return new > old
-    except (KeyError, TypeError, ValueError):
+        if new <= old or new.utcoffset() is None or old.utcoffset() is None:
+            return False
+        reference = now or datetime.now(timezone.utc)
+        if reference.utcoffset() is None:
+            return False
+        if "validUntilUtc" not in observation:
+            return bool(observed_now and new == reference)
+        expires = datetime.fromisoformat(observation["validUntilUtc"].replace("Z", "+00:00"))
+        if expires.utcoffset() is None:
+            return False
+        return new <= reference < expires
+    except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
 
@@ -352,7 +362,7 @@ def cancel_handoff(store, handoff_id, *, commander):
 def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
                     safe_boundary=False, now: datetime | None = None, observed_now=False):
     """Record observed usage and freeze new registration before emitting a request."""
-    from agy_native_policy import evaluate_native_policy
+    from agy_native_policy import OBSERVATION_SOURCES, evaluate_native_policy
     from agy_continuous_engine import utc_now_iso
     from fleet_exec_trace import redact_obj
 
@@ -362,8 +372,9 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         doc = store.load()
         owner = doc.get("executionOwner", "agy")
         has_open_patch = any(row.get("status") == "OPEN" for row in (doc.get("patchTransactions") or {}).values())
+        policy_now = now or datetime.now(timezone.utc)
         decision = evaluate_native_policy(observation, current_commander=owner, safe_boundary=safe_boundary and not has_open_patch,
-                                          now=now, observed_now=observed_now)
+                                          now=policy_now, observed_now=observed_now)
         if stop_reference is not None:
             stop = _desktop_stop(doc, repo_root)
             if owner != "agy" or stop is None or stop_reference != stop:
@@ -373,15 +384,36 @@ def request_handoff(store, observation, *, repo_root: Path, remote_commit: str,
         advised = decision["recommendedCommander"]
         pending = _pending(doc)
         if advised == owner:
-            recovered = (owner == "agy" and decision["reason"] == "quota_above_or_at_threshold"
-                         and observation.get("carbonAvailable") is True
-                         and decision.get("selectedModel") != "gemini-4-hydrogen")
+            valid_source = observation.get("source") in OBSERVATION_SOURCES
+            model_exec = decision.get("modelExecutionPolicy") or {}
+            active_model = model_exec.get("activeModel")
+            is_neon = active_model == "gemini-4-neon"
+            lead_ok = (observation.get("neonAvailable") is True) if is_neon else (observation.get("carbonAvailable") is True)
+            recovered = (valid_source and owner == "agy" and decision["reason"] == "quota_above_or_at_threshold"
+                         and lead_ok
+                         and active_model != "gemini-4-hydrogen")
+            nonrestricted_evidence = valid_source and (
+                decision.get("remainingPct") is not None
+                or str(model_exec.get("policySource") or "").startswith("runtime_")
+                or observation.get("neonAvailable") is True
+                or observation.get("carbonAvailable") is True
+                or observation.get("hydrogenAvailable") is True
+                or observation.get("sharedGeminiExhausted") is False
+            )
+            stale_neon_handoff = (
+                pending
+                and pending.get("reason") == "neon_excluded_codex_takeover"
+                and owner == "agy"
+                and decision["reason"] in {"quota_unknown", "quota_above_or_at_threshold"}
+                and nonrestricted_evidence
+            )
             still_restricted = owner == "codex" and decision["reason"] in {
                 "quota_below_threshold", "shared_gemini_exhausted", "carbon_unavailable",
-                "hydrogen_selected_codex_commander", "hydrogen_unavailable", "neon_excluded_codex_takeover",
+                "neon_unavailable", "hydrogen_selected_codex_commander", "hydrogen_unavailable",
             }
-            if pending and (recovered or still_restricted) and _newer_observation(observation, pending):
-                result = _cancel_pending(doc, pending, "newer_contrary_observation")
+            if pending and (recovered or stale_neon_handoff or still_restricted) and _newer_observation(observation, pending, now=policy_now, observed_now=observed_now):
+                cancel_reason = "neon_exclusion_revoked" if stale_neon_handoff else "newer_contrary_observation"
+                result = _cancel_pending(doc, pending, cancel_reason)
                 store.save(doc)
                 return {"decision": decision, **result}
             return {"ok": True, "decision": decision, "handoff": pending}
@@ -418,7 +450,7 @@ def acknowledge_handoff(store, handoff_id, *, receiver, receiver_ref, repo_root:
                         now: datetime | None = None, observation=None, observed_now=False):
     """Accept a local acknowledgement of the exact snapshot and designated receiver."""
     from agy_continuous_engine import SECRET_GUARD_RE, utc_now_iso
-    from agy_native_policy import evaluate_native_policy
+    from agy_native_policy import OBSERVATION_SOURCES, evaluate_native_policy
 
     if (not isinstance(receiver_ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,95}", receiver_ref)
             or SECRET_GUARD_RE.search(receiver_ref)):

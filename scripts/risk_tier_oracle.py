@@ -347,6 +347,7 @@ def find_foreign_lease_conflict(
     own_topic: str = "",
     own_id: str = "",
     now: datetime | None = None,
+    verified_owner=None,
 ) -> str | None:
     """Single canonical lease conflict check using lease_lifetime + target overlap."""
     locks_dir = root / "__patch_drop__" / "source-edit-locks"
@@ -365,12 +366,13 @@ def find_foreign_lease_conflict(
         if state != "active" or doc is None:
             continue
         lease_id = str(doc.get("leaseId") or "").strip().lower()
-        if own_topic_l and topic == own_topic_l:
-            continue
-        if own_id_l and lease_id and lease_id == own_id_l:
+        # Topics are reusable. Only the current generation identifies an owner.
+        if own_id_l and lease_id == own_id_l and (not own_topic_l or topic == own_topic_l):
             continue
         for target in lease_targets(locks_dir, doc):
             if paths_overlap(rel_canon, target):
+                if verified_owner and verified_owner(lock_dir, doc):
+                    break
                 return (
                     f"source-edit guard: source-target-overlap on [{rel_canon}] - "
                     "an active foreign source-edit lease covers this target; hold this file, continue unrelated work"

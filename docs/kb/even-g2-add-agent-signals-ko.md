@@ -32,7 +32,7 @@
 
 이 경로는 사람과 작업 에이전트가 G2의 문제를 조사하고 결과를 공유할 때 사용한다.
 
-1. 상위 Codex가 역할별 JSON을 준비한다. 같은 작업에는 같은 `scopeId`, 각 작업자에는 다른 `laneId`를 지정한다. `assignment`에 역할과 검증 조건, `files`에 자료 경로를 적는다. `auto_route.cmd route --text-file <원문> --handoff-file <역할JSON> --scope-only --lane codex|devin --access read-only|edit`에서 역할에 해당하는 값을 하나씩 선택한다. 수정 역할은 `--allow`와 `VERIFY:` 검증 명령을 명시한다. [CLI 빠른 시작](SESSION-CLI-QUICKSTART.md)
+1. 상위 Codex가 역할별 JSON을 준비한다. 같은 작업에는 같은 `scopeId`, 각 작업자에는 다른 `laneId`를 지정한다. `assignment`에 역할과 검증 조건, `files`에 자료 경로를 적는다. `C:\Users\nninn\grokbot-tools\auto-route\auto_route.cmd route --text-file <원문> --handoff-file <역할JSON> --scope-only --lane codex|devin --access read-only|edit`에서 역할에 해당하는 값을 하나씩 선택한다. 수정 역할은 `--allow`와 `VERIFY:` 검증 명령을 명시한다. [CLI 빠른 시작](SESSION-CLI-QUICKSTART.md)
 2. 자동 배정의 `route_id`로 `status` 또는 `wait`를 실행한다. 접수·실행·결과 수신·검수는 서로 다른 상태다. Devin의 `result.md`/`result.json` 또는 Codex의 `last_message.md`와 종료 코드를 읽고, 결과에 연결된 파일·검증을 다시 확인한다. 이 작업에서 Devin은 HTTP·설정 조사, SOL 6.1은 문서와 소스의 정확도를 맡았다.
 3. Dot–Grok 간 지속 메모가 필요하면 정해진 `DOT_OUTBOX.md`와 `GROK_INBOX_FOR_DOT.md` 또는 `memsync.py`를 쓴다. `print --agent dot`으로 요약을 조회할 수 있고, `tick --agent dot --print`는 병합·자동 ACK를 동반한다. ACK는 읽었다는 신호다. 채널 로그는 Windows 로컬 운영 환경의 `chan.py tail`에서 확인한다. [메모 동기화 구현](../../scripts/memsync.py#L998)
 

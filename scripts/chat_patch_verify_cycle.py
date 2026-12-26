@@ -556,6 +556,17 @@ def archive_source_proof(jar, head):
     return None
 
 
+def _completed_build(doc):
+    if not isinstance(doc, dict) or type(doc.get('tests')) is not int or doc['tests'] <= 0:
+        return False
+    try:
+        started = datetime.fromisoformat(doc.get('startedAt'))
+        verified = datetime.fromisoformat(doc.get('verifiedAt'))
+        return started <= verified <= datetime.now(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def reuse_prior_build(ctx, source):
     cycles = ctx['cfg']['state_dir'] / 'cycles'
     if not cycles.is_dir():
@@ -563,6 +574,8 @@ def reuse_prior_build(ctx, source):
     for path in sorted(cycles.glob('*/build.json'),
                        key=lambda p: p.stat().st_mtime, reverse=True):
         doc = read_json(path)
+        if not _completed_build(doc):
+            continue
         jar = Path(str(doc.get('jar') or ''))
         src_sha, pkg_sha, head = source
         if (doc.get('sourceSha256'), doc.get('packagedDigestsSha256')) != (src_sha, pkg_sha):
@@ -574,6 +587,7 @@ def reuse_prior_build(ctx, source):
         provenance = doc.get('sourceProvenance')
         if doc.get('target') == ctx['cfg']['target'] and doc.get('startedAt') and doc.get('sha256') \
                 and isinstance(provenance, dict) and provenance.get('headCommit') == head \
+                and (not ctx['cfg'].get('prepare_only') or provenance.get('archiveCommit') == head) \
                 and archive_source_proof(jar, head) == (doc['sha256'], provenance):
             return dict(doc, reusedFrom=path.parent.name)
     return None
@@ -1155,6 +1169,7 @@ def step_browser(ctx):
     argv = ['node', str(cfg['root'] / 'scripts/chat_public_browser_verify.mjs'),
             '--url', TARGETS[cfg['target']]['url'], '--out', str(out),
             '--screenshot']
+    expected_bid = None
     if (ctx.get('build') or {}).get('jar'):
         argv += ['--boot-jar', ctx['build']['jar']]
         expected_bid = (
@@ -1183,6 +1198,11 @@ def step_browser(ctx):
     if isinstance(hb_blk, dict) and hb_blk.get('match') is False:
         fail(ctx, 'browser', 'browser-heartbeat-mismatch', {'exit': res['exit'], 'heartbeat': hb_blk})
     if res['exit'] == 0 and doc.get('verdict') == 'PASS':
+        if expected_bid:
+            release = hb_blk.get('runtimeRelease') if isinstance(hb_blk, dict) else None
+            if (not isinstance(release, dict) or hb_blk.get('match') is not True
+                    or release.get('buildId') != str(expected_bid)):
+                fail(ctx, 'browser', 'browser-heartbeat-unverified', {'exit': res['exit']})
         mark(ctx, 'browser', 'PASS', evidence={'report': doc.get('out')})
         return
     nav = (read_json(out).get('navigation') or {}).get('httpStatus')

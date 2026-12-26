@@ -793,6 +793,56 @@ def load_rec(rid):
         self.assertEqual((result["status"], result["jobs"]["first"]["stage"]), ("HOLD", "REGISTRATION_HOLD"))
         self.assertEqual(fleet._claim_and_delegate.call_count, 1)
 
+    def test_structured_429_with_run_id_stops_admission_and_keeps_collection(self):
+        self.write_plan(task("active", priority=0), task("blocked", priority=1), task("ready", priority=2))
+        with patch.object(fleet, "REPO_ROOT", self.root):
+            self.assertEqual(self.advance("--slots", "3", "--admission-slots", "1")[0], 0)
+            fleet._claim_and_delegate.side_effect = lambda spec, args: {
+                "delegated": False, "run_id": run_id("blocked"), "state": "FAILED",
+                "reason": "dispatch rejected", "httpStatus": 429, "retryAfterSec": 45,
+            }
+            first_attempt = time.time()
+            self.assertEqual(self.advance()[0], 0)
+            manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+            self.assertEqual(fleet._claim_and_delegate.call_count, 2)
+            job = manifest["jobs"]["blocked"]
+            self.assertEqual((job["run_id"], job["failureClass"], job["httpStatus"]),
+                             (run_id("blocked"), "RATE_LIMIT", 429))
+            from scripts.orch.dyn import resilience_governor as gov
+            breaker = gov.DevinCircuitBreaker(Path(manifest["store"])).load()
+            self.assertGreaterEqual(breaker["openUntilEpoch"], first_attempt + 45)
+            self.complete("active")
+            result = self.advance()[1]
+            self.assertEqual(result["jobs"]["active"]["stage"], "PASS")
+            self.assertEqual(result["jobs"]["blocked"]["run_id"], run_id("blocked"))
+            self.assertIn(("status", [run_id("active"), run_id("blocked")]), self.queried)
+            self.assertEqual(fleet._claim_and_delegate.call_count, 2)
+
+    def test_structured_429_without_run_id_recovers_original_edit_claim(self):
+        self.write_plan(task("first", access="edit", allowed_paths=["scripts/advance-429.py"], priority=0),
+                        task("next", priority=1))
+
+        def interrupted_receipt(spec, args):
+            if spec["title"] != "first":
+                return self.delegate(spec, args)
+            self.claim(spec, args)
+            return {"delegated": False, "state": "DELIVERY_UNKNOWN",
+                    "reason": "receipt incomplete", "httpStatus": 429}
+
+        with patch.object(fleet, "REPO_ROOT", self.root):
+            fleet._claim_and_delegate.side_effect = interrupted_receipt
+            self.assertEqual(self.advance("--slots", "2")[0], 0)
+            self.assertEqual(fleet._claim_and_delegate.call_count, 1)
+            job = json.loads(self.manifest.read_text(encoding="utf-8"))["jobs"]["first"]
+            self.assertEqual((job["stage"], job["claim"]["generation"], job["failureClass"]),
+                             ("SUBMITTING", 1, "RATE_LIMIT"))
+            self.assertEqual(job["registrationAttemptId"], job["claim"]["registrationAttemptId"])
+            with patch.object(progress, "lookup_registrations", return_value={"first": run_id("first")}) as recover:
+                result = self.advance()[1]
+            recover.assert_called_once()
+            self.assertEqual(result["jobs"]["first"]["run_id"], run_id("first"))
+            self.assertEqual(fleet._claim_and_delegate.call_count, 1)
+
     def test_terminal_429_review_observation_never_dispatches_or_retries(self):
         rid = run_id("blocked")
         job = {"access": "read-only", "run_id": rid}

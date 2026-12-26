@@ -38,7 +38,7 @@ from virtual_chat.mock_chat_server import start_mock_server  # noqa: E402
 from virtual_chat.persona_engine import generate_turn_prompt, load_personas, load_scenarios  # noqa: E402
 from virtual_chat.quality_evaluator import evaluate_scenario_bundle  # noqa: E402
 from virtual_chat.recovery_manager import RecoveryCheckpoint, wait_for_target_reconnect  # noqa: E402
-from virtual_chat.redaction import atomic_write_json, redact_obj, safe_var_path  # noqa: E402
+from virtual_chat.redaction import atomic_write_json, hash12, redact_obj, safe_var_path  # noqa: E402
 from virtual_chat.regression_gate import compare_against_baseline, save_baseline  # noqa: E402
 from virtual_chat.reproducer import reproduce_from_file  # noqa: E402
 from virtual_chat.session_manager import SessionTracker, verify_cross_session_isolation  # noqa: E402
@@ -90,13 +90,15 @@ def observed_test_build(base_url: str, mock: bool) -> dict[str, Any]:
 class BrowserRpcClient:
     """Thin line-JSON client over scripts/virtual_chat_browser_driver.mjs."""
 
-    def __init__(self, *, url: str, allow_public: bool = False, profile_dir: str | None = None, headful: bool = False, browser_channel: str | None = None) -> None:
+    def __init__(self, *, url: str, allow_public: bool = False, profile_dir: str | None = None, headful: bool = False, browser_channel: str | None = None, visitor_default: bool = False) -> None:
         node = shutil.which("node")
         if not node:
             raise RuntimeError("node_unavailable")
         cmd = [node, str(BROWSER_DRIVER), "--rpc", "--url", url]
         if allow_public:
             cmd.append("--public")
+        if visitor_default:
+            cmd.append("--visitor-default")
         if profile_dir:
             cmd.extend(["--user-data-dir", profile_dir])
         if headful:
@@ -160,9 +162,16 @@ def _sync_api_turn(base_url: str, session_id: str | None, prompt: str, model: st
         method="POST",
     )
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-        status = resp.status
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (401, 403, 429):
+            raise
+        exc.close()
+        return {"ok": False, "httpStatus": exc.code, "completed": False,
+                "totalMs": int((time.monotonic() - t0) * 1000)}
     elapsed = int((time.monotonic() - t0) * 1000)
     return {
         "ok": True,
@@ -183,6 +192,30 @@ def _sync_api_turn(base_url: str, session_id: str | None, prompt: str, model: st
     }
 
 
+def _reserve_public_send(run_dir: Path) -> bool:
+    """Claim a slot before sending. Resume and interruptions share this limit."""
+    for number in range(1, 4):
+        try:
+            (run_dir / f"public-send-{number}").touch(exist_ok=False)
+            return True
+        except FileExistsError:
+            continue
+    return False
+
+
+def _pseudonymize_ids(row: dict[str, Any]) -> None:
+    for key, value in row.items():
+        if isinstance(value, dict):
+            _pseudonymize_ids(value)
+        elif isinstance(value, list):
+            for child in value:
+                if isinstance(child, dict):
+                    _pseudonymize_ids(child)
+        elif key in {"chatSessionId", "sessionId", "sessionAId", "sessionBId", "isolatedChatSessionId",
+                     "codexSessionId", "requestId", "traceTurnId"} and value is not None:
+            row[key] = hash12(str(value))
+
+
 def execute_scenario(
     scenario: dict[str, Any],
     persona: dict[str, Any],
@@ -198,20 +231,25 @@ def execute_scenario(
     headful: bool = False,
     browser_channel: str | None = None,
     target_build: dict[str, Any] | None = None,
+    visitor_default: bool = False,
     git_head: str = "",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Execute one multi-turn adaptive scenario and evaluate its quality & defect signals."""
     selected_model = explicit_model
-    if not selected_model and driver_mode == "browser":
+    if visitor_default and (driver_mode != "browser" or explicit_model or profile_dir):
+        raise ValueError("visitor_default_requires_fresh_unconfigured_browser")
+    if not visitor_default and not selected_model and driver_mode == "browser":
         pol = check_model_policy(base_url, purpose=scenario.get("modelPurpose", "quality"))
         if pol.get("verdict") == "RESOLVED":
             selected_model = pol.get("selected")
 
     chat_url = base_url.rstrip("/") + "/chat"
     rpc: BrowserRpcClient | None = None
-    if driver_mode == "browser" and selected_model:
+    stopped = run_dir / "provider-stopped"
+    blocked = stopped.exists() or (allow_public and (run_dir / "public-send-3").exists())
+    if driver_mode == "browser" and (selected_model or visitor_default) and not blocked:
         rpc = BrowserRpcClient(url=chat_url, allow_public=allow_public, profile_dir=profile_dir, headful=headful,
-                               browser_channel=browser_channel)
+                               browser_channel=browser_channel, visitor_default=visitor_default)
 
     turns_obs: list[dict[str, Any]] = []
     codex_session_id: str | None = None
@@ -223,7 +261,9 @@ def execute_scenario(
 
     try:
         scenario_turns = scenario.get("turns") or []
-        if driver_mode == "browser" and not selected_model:
+        if blocked:
+            scenario_turns = []
+        if driver_mode == "browser" and not selected_model and not visitor_default:
             turns_obs.append({"turn": 1, "streamError": "MODEL_SELECTION_UNAVAILABLE"})
             scenario_turns = []
         if rpc:
@@ -244,8 +284,6 @@ def execute_scenario(
                 })
 
         for idx, tspec in enumerate(scenario_turns, start=1):
-            if allow_public and idx > 3:
-                break
             if tspec.get("newSessionIsolationCheck") and rpc:
                 rpc.call("new-chat")
             gen = generate_turn_prompt(
@@ -257,12 +295,14 @@ def execute_scenario(
             )
             codex_session_id = gen.get("codexSessionId") or codex_session_id
 
+            if stopped.exists() or (allow_public and not _reserve_public_send(run_dir)):
+                break
             if rpc:
                 obs = rpc.call("send-turn", {
                     "turn": int(tspec.get("turn") or idx),
                     "prompt": gen["message"],
                     "requestedModel": selected_model,
-                    "searchMode": scenario.get("searchMode"),
+                    "searchMode": None if visitor_default else scenario.get("searchMode"),
                     "cancelMidStreamAfterMs": int(tspec.get("cancelMidStreamAfterMs") or 0),
                 })
             else:
@@ -282,16 +322,16 @@ def execute_scenario(
             elif obs.get("chatSessionId"):
                 chat_session_id = obs.get("chatSessionId")
 
+            turns_obs.append(obs)
+            if obs.get("httpStatus") in (401, 403, 429) or obs.get("streamError") == "chatgpt_oauth_not_configured":
+                stopped.touch()
+                break
             if rpc and scenario.get("reloadAfterTurn") == obs.get("turn"):
                 reload_info = rpc.call("reload-verify", {"chatSessionId": chat_session_id})
                 obs["reloadCheck"] = reload_info
                 reload_verified = reload_info.get("citationsPreserved")
 
-            turns_obs.append(obs)
-            if obs.get("httpStatus") in (401, 403, 429) or obs.get("streamError") == "chatgpt_oauth_not_configured":
-                break
-
-        if rpc and scenario.get("deleteProbeSessionAfter") and chat_session_id:
+        if rpc and not allow_public and not stopped.exists() and scenario.get("deleteProbeSessionAfter") and chat_session_id:
             del_res = rpc.call("delete-session", {"chatSessionId": chat_session_id})
             deleted_after = bool(del_res.get("deleted"))
             if isolated_session_id and str(isolated_session_id) != str(chat_session_id):
@@ -311,6 +351,7 @@ def execute_scenario(
         "driver": driver_mode,
         "generatorMode": generator_mode,
         "selectedModel": selected_model,
+        "visitorDefault": visitor_default,
         "codexSessionId": codex_session_id,
         "chatSessionId": chat_session_id,
         "isolatedChatSessionId": isolated_session_id,
@@ -319,6 +360,8 @@ def execute_scenario(
     }
     eval_result = evaluate_scenario_bundle(bundle, scenario)
     bundle["bugsDetected"] = eval_result.get("bugsDetected") or []
+    _pseudonymize_ids(bundle)
+    _pseudonymize_ids(eval_result)
     bundle_path = save_scenario_bundle(run_dir, scenario["id"], bundle)
     bundle["bundlePath"] = str(bundle_path)
 
@@ -327,10 +370,10 @@ def execute_scenario(
         virtual_run_id=run_id,
         scenario_id=scenario["id"],
         persona_id=scenario.get("personaId", ""),
-        chat_session_id=chat_session_id,
-        codex_session_id=codex_session_id,
+        chat_session_id=bundle["chatSessionId"],
+        codex_session_id=bundle["codexSessionId"],
         request_ids=[str(t.get("requestId")) for t in turns_obs if t.get("requestId")],
-        isolated_session_id=isolated_session_id,
+        isolated_session_id=bundle["isolatedChatSessionId"],
         reload_verified=reload_verified,
         deleted_after_test=deleted_after,
     )
@@ -363,6 +406,7 @@ def _run_suite(args: argparse.Namespace, *, resume: bool = False) -> int:
         return 3
     ckpt = RecoveryCheckpoint(run_dir, run_id, base_url.rstrip("/") + "/chat", git_head)
     allow_public = bool(getattr(args, "public", False))
+    pending = [s for s in targets if ckpt.should_run(s["id"], resume=resume, only_failed=bool(getattr(args, "only_failed", False)))]
     results: list[dict[str, Any]] = []
     handoffs: list[dict[str, Any]] = []
 
@@ -373,10 +417,8 @@ def _run_suite(args: argparse.Namespace, *, resume: bool = False) -> int:
                 print(json.dumps({"ok": False, "status": "TARGET_UNREACHABLE", "detail": conn}))
                 return 3
 
-        for scen in targets:
+        for scen in pending:
             sid = scen["id"]
-            if not ckpt.should_run(sid, resume=resume, only_failed=bool(getattr(args, "only_failed", False))):
-                continue
             persona = personas.get(scen.get("personaId", ""), {})
             bundle, ev = execute_scenario(
                 scen, persona,
@@ -386,7 +428,8 @@ def _run_suite(args: argparse.Namespace, *, resume: bool = False) -> int:
                 driver_mode=args.driver,
                 generator_mode=args.generator,
                 allow_public=allow_public,
-                explicit_model=args.model or (MOCK_MODEL if args.mock else None),
+                explicit_model=args.model or (MOCK_MODEL if args.mock and not args.visitor_default else None),
+                visitor_default=args.visitor_default,
                 profile_dir=args.profile_dir,
                 headful=bool(args.headful),
                 browser_channel=args.browser_channel,
@@ -408,7 +451,8 @@ def _run_suite(args: argparse.Namespace, *, resume: bool = False) -> int:
             if ev["status"] in {"FAIL", "ERROR"} and args.auto_handoff:
                 ho = build_defect_handoff(bundle, ev, out_dir=run_dir / "handoffs")
                 handoffs.append({"defectId": ho["defectId"], "jsonPath": ho["jsonPath"], "mdPath": ho["mdPath"]})
-            if ev["status"] == "STOPPED_LIMIT":
+            if (ev["status"] == "STOPPED_LIMIT" or (run_dir / "provider-stopped").exists()
+                    or (allow_public and (run_dir / "public-send-3").exists())):
                 break
         ckpt.mark_finished()
     finally:
@@ -416,11 +460,15 @@ def _run_suite(args: argparse.Namespace, *, resume: bool = False) -> int:
             mock_srv.shutdown()
             mock_srv.server_close()
 
-    end_build = observed_test_build(base_url, args.mock)
+    end_build = {} if (run_dir / "provider-stopped").exists() else observed_test_build(base_url, args.mock)
     build_stable = bool(start_build["buildId"] and start_build == end_build)
+    missing = [s["id"] for s in pending[len(results):]]
     summary = {
         "schema": "awx.virtual-chat-run-summary.v1",
-        "ok": build_stable and bool(results) and all(r["status"] == "PASS" for r in results),
+        "ok": build_stable and bool(results) and not missing and all(r["status"] == "PASS" for r in results),
+        "notRun": missing,
+        "visitorDefault": args.visitor_default,
+        "publicReservations": sum((run_dir / f"public-send-{n}").exists() for n in range(1, 4)),
         "runId": run_id,
         "runDir": str(run_dir),
         "baseUrl": base_url,
@@ -459,6 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--run-id", required=(name == "resume"))
         sp.add_argument("--base", default=DEV_BASE)
         sp.add_argument("--public", action="store_true")
+        sp.add_argument("--visitor-default", action="store_true", help="Fresh browser, no model, strategy or RAG override")
         sp.add_argument("--scenarios", help="Comma-separated scenario IDs")
         sp.add_argument("--driver", choices=("browser", "sync"), default="browser")
         sp.add_argument("--generator", choices=("deterministic", "codex-cli"), default="deterministic")
@@ -504,6 +553,9 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
+    if getattr(args, "visitor_default", False) and (args.driver != "browser" or args.model or args.profile_dir):
+        print(json.dumps({"ok": False, "status": "VISITOR_DEFAULT_CONFLICT"}))
+        return 2
     if args.command in {"run", "resume", "repro"} and not args.mock:
         try:
             args.base = validated_test_base(args.base, getattr(args, "public", False))
@@ -584,7 +636,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "regression-save":
         doc = json.loads(Path(args.summary).read_text(encoding="utf-8-sig"))
         git_head = check_git_and_leases().get("gitHead", "")
-        out = save_baseline(doc.get("results") or [], baseline_name=args.name, git_head=git_head)
+        try:
+            out = save_baseline(doc.get("results") or [], baseline_name=args.name, git_head=git_head)
+        except ValueError as error:
+            print(json.dumps({"ok": False, "reason": str(error)}))
+            return 1
         print(json.dumps({"ok": True, "baselinePath": str(out)}, ensure_ascii=False))
         return 0
 

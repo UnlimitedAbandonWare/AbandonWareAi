@@ -206,9 +206,6 @@ def check_native_scope(root, store, sig):
     from orchestra_resume import safe_file
 
     profile = sig["nativeProfile"]
-    if sig["from"] == "codex" and native_model_excluded(
-            f"agy:{profile['requestedModel']}", f"agy:{profile.get('requestedExecutorModel', '')}"):
-        raise ValueError("native-model-policy-excluded")
     for name in sig["files"]:
         safe_file(Path(root).resolve(), name)
     if profile["role"] in NATIVE_WRITE_ROLES and any(
@@ -239,13 +236,17 @@ def _catalog_handoff_hint(root, sig):
     return ""
 
 
-def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None):
+def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, root=None, state_out=None):
     """Render a manual development handoff using an existing Orchestra signal."""
     sender = validate_continuation(agent, sig, parent)
+    if root is not None:
+        current = check_current_continuation(root, signal_store, sig)
+        if state_out is not None:
+            state_out.update(current)
     if "nativeProfile" in sig:
         if root is None:
             raise ValueError("native-continuation-root-required")
-        if not check_current_continuation(root, signal_store, sig)["current"]:
+        if not current["current"]:
             raise ValueError("native-continuation-not-current")
         check_native_scope(root, signal_store, sig)
 
@@ -260,6 +261,8 @@ def render_continuation(agent, sig, parent=None, *, signal_store=DEFAULT_STORE, 
         "[개발 작업 수동 인계]\n" + signal_block(sig)
         + f"\n## 작업 연결\n- 이전 환경 {sender} / 받을 환경 {agent}\n{context}\n"
         + f"- signalStore: {json.dumps(signal_store, ensure_ascii=False)}\n"
+        + "- Codex / Antigravity / Skydive: run --check-current before resuming. If current=false, use this for review only. "
+        + "Match original task/run IDs and input hashes. Reuse valid checks and never resubmit a pending run.\n"
         + (native_work_block(sig["nativeProfile"]) if agent == "agy" and "nativeProfile" in sig else "")
         + "\n## 재개 기록\n" + sig["notes"].strip() + "\n"
         + "\n## 외부 보조 기억 진입점\n"
@@ -556,7 +559,9 @@ def main():
                     check_native_scope(args.root, signal_store, sig)
                 print(json.dumps({"schemaVersion": SCHEMA, **current}, ensure_ascii=False))
                 return 0 if current["current"] else 1
-            body = render_continuation(args.agent, sig, parent, signal_store=signal_store, root=args.root)
+            continuation_state = {}
+            body = render_continuation(args.agent, sig, parent, signal_store=signal_store,
+                                       root=args.root, state_out=continuation_state)
             agent_label = f"{agent_label}_{sig['id']}_CONTINUATION"
         elif args.agent == "agy":
             signal_id = sig.get("id")
@@ -593,6 +598,9 @@ def main():
         }
         if args.continuation:
             receipt["signalStore"] = signal_store
+            receipt["continuationState"] = continuation_state
+            if not continuation_state["current"]:
+                receipt["mallowLine"] = None
             if "nativeProfile" in sig:
                 receipt.update(nativeProfile=sig["nativeProfile"], observedModel=None)
         print(json.dumps(receipt, ensure_ascii=False, indent=2))

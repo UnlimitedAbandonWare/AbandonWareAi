@@ -672,28 +672,30 @@ _NATIVE_MODEL_POLICY = (
 )
 _NATIVE_MODEL = re.compile(
     r"\b(?:gemini[ -]+4[ -]+(?:neon|argon|carbon|hydrogen)|"
-    r"neon(?!\s+postgres(?:ql)?\b)|argon|carbon|hydrogen)\b|(?:네온|아르곤|카본|하이드로젠)",
+    r"neon(?![-_ .:/]?(?:postgres(?:ql)?|db|database|sql)\b)|argon|carbon|hydrogen)\b|(?:네온|아르곤|카본|하이드로젠)",
     re.IGNORECASE,
 )
 _NON_MODEL_TERMS = re.compile(
-    r"\b(?:Neon\s+Postgres(?:ql)?|Postgres(?:ql)?\s*\(Neon\)|"
+    r"\b(?:Neon[-_\s]+Postgres(?:ql)?|Postgres(?:ql)?\s*\(Neon\)|"
+    r"neon[-_](?:db|database|sql|serverless|pool|branch|driver|storage)|"
     r"carbon[ -]+(?:fiber|fibre|steel|dioxide|emissions|footprint)|"
     r"hydrogen[ -]+(?:fuel|energy|electrolysis|storage|pipeline|project))\b", re.I,
 )
 _NATIVE_CONTEXT = re.compile(
-    r"\b(?:commander|planner|orchestrator|fallback)\b|"
-    r"(?:지휘|승격|폴백|오케스트레이터|플래너)", re.IGNORECASE,
+    r"\b(?:commander|planner|orchestrator|fallback|excluded|forbidden)\b|"
+    r"(?:지휘|승격|폴백|오케스트레이터|플래너|제외|금지)", re.IGNORECASE,
 )
 _NATIVE_SCOPE = re.compile(
     r"\b(?:antigravity|agy|gemini|model|extra[ -]high)\b|(?:안티그래비티|제미나이|모델|엑스트라 하이)", re.I,
 )
 _NATIVE_CHOICE = re.compile(
-    r"\b(?:escalate|select|prefer|recommend|default|promote|primary|switch|use)\b|"
-    r"(?:선택|전환|추천|주력|기본|우선|사용)", re.I,
+    r"\b(?:escalate|select|prefer|recommend|default|promote|primary|switch|use|exclude|forbid)\b|"
+    r"(?:선택|전환|추천|주력|기본|우선|사용|제외|금지)", re.I,
 )
 _SHORT_NATIVE_ROLE = re.compile(
-    r"(?:neon|argon|carbon|hydrogen)\s+(?:is\s+)?(?:primary|default|fallback)[.!]?|"
-    r"(?:네온|아르곤|카본|하이드로젠)\s*(?:주력|기본|폴백|(?:으?로)\s*(?:자동\s*)?전환)[.!]?", re.I,
+    r"(?:neon|argon|carbon|hydrogen)\s+(?:is\s+)?(?:primary|default|fallback|excluded|forbidden)[.!]?|"
+    r"(?:exclude|forbid)\s+(?:gemini[-_ ]?4[-_ ]?)?(?:neon|argon|carbon|hydrogen)[.!]?|"
+    r"(?:네온|아르곤|카본|하이드로젠)\s*(?:주력|기본|폴백|제외|금지|(?:으?로)\s*(?:자동\s*)?전환)[.!]?", re.I,
 )
 _DIRECT_NATIVE_CHOICE = re.compile(
     r"(?:use|switch to|default to|select|prefer|choose|run|promote|escalate to)\s+"

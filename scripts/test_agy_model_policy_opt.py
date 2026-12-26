@@ -39,11 +39,17 @@ class ModelPolicyOptTests(unittest.TestCase):
         self.assertTrue(pair["modelExecutionPolicy"]["isOrchestratorPair"])
         self.assertEqual(pair["modelExecutionPolicy"]["executionProfile"], npol.EXEC_PROFILE_HYDROGEN)
 
-    def test_hook_exclusion_applies_to_commander_as_well_as_execution_profile(self):
-        policy = npol.evaluate_native_policy(selected_model=npol.CARBON, hook_model_name="gemini-4-neon")
-        self.assertTrue(policy["neonExcluded"])
-        self.assertEqual(policy["recommendedCommander"], "codex")
-        self.assertEqual(policy["modelExecutionPolicy"]["executionProfile"], npol.EXEC_PROFILE_NEON_BLOCKED)
+    def test_hook_selection_precedes_conflicting_hook_model_for_neon_and_carbon(self):
+        policy_neon = npol.evaluate_native_policy(selected_model=npol.CARBON, hook_model_name="gemini-4-neon")
+        self.assertFalse(policy_neon["neonExcluded"])
+        self.assertEqual(policy_neon["recommendedCommander"], "agy")
+        self.assertEqual(policy_neon["requestedModel"], npol.CARBON)
+        self.assertEqual(policy_neon["modelExecutionPolicy"]["executionProfile"], npol.EXEC_PROFILE_CARBON)
+        self.assertEqual(policy_neon["modelExecutionPolicy"]["activeModel"], npol.CARBON)
+        policy_c_hook = npol.evaluate_native_policy(selected_model=npol.NEON, hook_model_name=npol.CARBON)
+        self.assertEqual(policy_c_hook["requestedModel"], npol.NEON)
+        self.assertEqual(policy_c_hook["modelExecutionPolicy"]["executionProfile"], npol.EXEC_PROFILE_NEON)
+        self.assertEqual(policy_c_hook["modelExecutionPolicy"]["activeModel"], npol.NEON)
 
     def test_01_unidentified_model_refuses_to_guess_unless_explicitly_configured(self):
         with tempfile.TemporaryDirectory() as td:
@@ -268,11 +274,15 @@ class ModelPolicyOptTests(unittest.TestCase):
         self.assertEqual(trig_h["agentAllocation"]["owner"], "hydrogen-orchestrator -> devin")
         self.assertEqual(trig_c["agentAllocation"]["owner"], "carbon-active-dev")
 
-        # MCP core selectors support challenger:policy and challenger:plan:hydrogen
+        # MCP core selectors support challenger:policy and challenger:plan for Hydrogen and Neon (including canonical aliases)
         mcp_pol_h = mcp_core.dispatch_continuity_selector("challenger:policy:hydrogen", REPO_ROOT)
         self.assertEqual(mcp_pol_h["modelPolicy"]["executionProfile"], npol.EXEC_PROFILE_HYDROGEN)
         mcp_plan_h = mcp_core.dispatch_continuity_selector("challenger:plan:hydrogen:Refactor hook", REPO_ROOT)
         self.assertEqual(mcp_plan_h["executionProfile"], npol.EXEC_PROFILE_HYDROGEN)
+        mcp_pol_n = mcp_core.dispatch_continuity_selector("challenger:policy:gemini-4-neon", REPO_ROOT)
+        self.assertEqual(mcp_pol_n["modelPolicy"]["executionProfile"], npol.EXEC_PROFILE_NEON)
+        mcp_plan_n = mcp_core.dispatch_continuity_selector("challenger:plan:gemini-4-neon:Refactor hook", REPO_ROOT)
+        self.assertEqual(mcp_plan_n["executionProfile"], npol.EXEC_PROFILE_NEON)
 
     def test_05_session_banner_and_patterns_breakdown_preserve_honesty(self):
         banner_h = hook.build_session_banner(REPO_ROOT, event={"modelName": "gemini-4-hydrogen-high"})

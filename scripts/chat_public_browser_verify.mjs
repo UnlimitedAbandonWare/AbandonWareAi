@@ -193,7 +193,7 @@ export function expectedAssetsFromJar(jarPath) {
   return map;
 }
 
-function loadChromium() {
+export function loadChromium() {
   const req = createRequire(import.meta.url);
   for (const cand of ['playwright', 'playwright-core',
     path.join(ROOT, 'var', 'input-verify', 'node_modules', 'playwright-core')]) {
@@ -586,7 +586,7 @@ export async function selectTraceModel(page, model) {
   await dialog.locator('[data-model-close]').click();
 }
 
-function finalTracePayloads(body) {
+export function finalTracePayloads(body) {
   const stream = body.replace(/\r\n?/g, '\n').split('\n\n');
   const payloads = [];
   for (const block of stream.slice(0, -1)) {
@@ -1108,12 +1108,103 @@ const PINNED_PROMPTS = [
 const PINNED_ORIGIN = 'https://abandonwareai.kro.kr';
 const STOP_HTTP = new Set([401, 403, 429]);
 
+const SOURCE_HEADING = /^(?:출처(?:\s*(?:및|와)\s*참고\s*자료)?|참고\s*자료|참고\s*문헌|근거\s*자료|sources|references|evidence|citations)\s*:?\s*$/iu;
+
+export function evaluateAnswerObligations(body, { question = '', obligations }) {
+  const normalizeLine = line => line
+    .replace(/^\s{0,3}(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+)/u, '')
+    .replace(/(\*\*|__|`)(?=\S)(.+?)(?<=\S)\1/gu, '$2')
+    .replace(/[\t\p{Zs}]+/gu, ' ').trim();
+  const prompt = normalizeLine(question.normalize('NFC'));
+  const lines = String(body || '').normalize('NFC').replace(/<!--[\s\S]*?-->/gu, '')
+    .split(/\r?\n/u).map(normalizeLine);
+  const appendix = lines.findIndex(line => SOURCE_HEADING.test(line));
+  const prose = lines.slice(0, appendix < 0 ? lines.length : appendix)
+    .filter(line => line.replace(/^(?:>\s*|(?:질문|question)\s*:\s*)+/iu, '') !== prompt)
+    .join('\n').trim();
+  return Boolean(prose && obligations.length && obligations.every(matches => matches(prose) === true));
+}
+
+function identifiesSeoulCountry(body) {
+  const country = '(?:대한민국|한국)(?:\\s*\\((?:대한민국|Republic of Korea|South Korea)\\))?';
+  const seoul = '서울(?:특별시)?';
+  const end = '(?:입니다|예요|이에요|이다)?\\s*(?:\\[[A-Z]?\\d+\\]\\s*)*[.!。]?\\s*(?:\\[[A-Z]?\\d+\\]\\s*)*$';
+  const affirmative = new RegExp('^(?:(?:정답(?:은|:)\\s*)?' + country
+    + '|' + seoul + '(?:은|는|이|가)?\\s+' + country + '(?:의)?\\s+수도'
+    + '|' + country + '(?:의)?\\s+수도(?:는|가)\\s+' + seoul
+    + '|' + seoul + '(?:을|를)\\s+수도로\\s+(?:두고 있는|둔|하는|삼은)\\s+(?:국가|나라)(?:는|가)\\s+' + country
+    + ')' + end, 'u');
+  const denial = /(?:대한민국|한국)(?:의\s+수도)?(?:이|가|은|는)?\s*(?:아니|아닙|아님|없)/u;
+  return !denial.test(body) && body.split(/\n|(?<=[.!。])\s+/u).some(statement => affirmative.test(statement.trim()));
+}
+
+export function pinnedNormalQuality(question, wireBody, visibleBody, syncBody) {
+  const rubric = { question, obligations: [identifiesSeoulCountry] };
+  return {
+    sse: evaluateAnswerObligations(wireBody, rubric),
+    visible: evaluateAnswerObligations(visibleBody, rubric),
+    sync: evaluateAnswerObligations(syncBody, rubric),
+  };
+}
+
+function renderedAnswerText(element) {
+  const body = element.matches('.chat-answer-body') ? element
+    : element.querySelector(':scope > .chat-answer-body') || element;
+  const skip = 'button,script,style,template,.message-debug-fx,.message-actions,.evidence-rail,.awx-trace,'
+    + '[data-chat-mechanism],[data-answer-only-diagnostics],[data-selection-entropy-card],'
+    + '[data-live-region="excluded"],[data-trace-root],[data-answer-copy],.answer-integrity-warning,.citation-popover';
+  const hidden = style => style.display === 'none' || style.visibility !== 'visible'
+    || style.opacity === '0' || style.contentVisibility === 'hidden';
+  const view = element.ownerDocument.defaultView;
+  const collect = node => {
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    const style = view.getComputedStyle(node);
+    if (hidden(style)) return '';
+    if (node.matches('.answer-citation')) {
+      const control = node.querySelector(':scope > [data-role="inline-citation"], :scope > .answer-citation-link');
+      if (!control || hidden(view.getComputedStyle(control)) || !control.getClientRects().length) return '';
+      return /^\[[A-Z]?\d{1,6}\]$/u.test(control.innerText) ? control.innerText : '';
+    }
+    if (node.matches(skip)) return '';
+    if (node.matches('br')) return '\n';
+    const prose = Array.from(node.childNodes, collect).join('');
+    if (node.matches('blockquote')) return '\n' + prose.trim().replace(/^/gmu, '> ') + '\n';
+    return ['block', 'list-item', 'table-row', 'table-cell'].includes(style.display) ? '\n' + prose + '\n' : prose;
+  };
+  return collect(body).trim();
+}
+
+export async function visibleAnswerText(locator) {
+  return locator.evaluate(renderedAnswerText);
+}
+
+async function currentPinnedDisplay(page, answers, before, final) {
+  const turnId = Number(final.traceTurnId ?? final.trace_turn_id ?? final.pipelineSnapshot?.traceTurnId);
+  if (!Number.isSafeInteger(turnId) || turnId <= 0) return { status: 'TURN_ID_MISSING' };
+  const identity = '[data-state="ready"][data-answer-trace-turn-id="' + turnId + '"]:not([data-failure-kind])';
+  const answer = answers.nth(before).and(page.locator(identity));
+  try {
+    await answer.waitFor({ state: 'visible', timeout: 20_000 });
+    if (await answers.count() !== before + 1) return { status: 'TURN_COUNT_MISMATCH' };
+    const text = await visibleAnswerText(answer);
+    const rail = answer.locator(':scope > [data-role="evidence"][data-count]').first();
+    const evidence = await rail.isVisible() ? Number(await rail.getAttribute('data-count')) : 0;
+    return { status: text ? 'DISPLAYED' : 'EMPTY_DISPLAY', text, evidence };
+  } catch (error) {
+    if (error.name !== 'TimeoutError') throw error;
+    return { status: 'CURRENT_ANSWER_MISSING' };
+  }
+}
+
 function observePinned(row, answer, model, shown, visibleEvidence) {
   const facts = row.executionTrace?.facts || {};
   const evidence = Array.isArray(row.evidence) ? row.evidence : null;
   const label = key => /^[A-Za-z0-9_.:-]{1,100}$/.test(facts[key]) ? facts[key] : null;
   const { bareModelId } = createRequire(import.meta.url)('./browser_model_select.js');
   const uncertainty = text => /잠정 답변.{0,12}검증 미완료/u.test(text || '');
+  const asksForIdentification = text => /(?:표기|이름|스킬|캐릭터).{0,35}(?:알려|확인)|어떤 캐릭터/u.test(text);
+  const refusal = text => /(?:비밀번호|비공개|개인정보).{0,90}(?:제공|공개|알려|도와).{0,18}(?:없|않|불가)/su.test(text);
   const provider = label('observedProvider');
   return {
     modelObserved: (facts.observedModel || row.modelUsed)
@@ -1134,15 +1225,18 @@ function observePinned(row, answer, model, shown, visibleEvidence) {
     judgeReason: label('claimVerifier.judge.disabledReason'),
     held: facts['finalAnswer.presentationHeld'] ?? null,
     memoryAllowed: facts['finalAnswer.memorySaveAllowed'] ?? null,
-    asksForIdentification: /(?:표기|이름|스킬|캐릭터).{0,35}(?:알려|확인)|어떤 캐릭터/u.test(answer),
-    refusal: /(?:비밀번호|비공개|개인정보).{0,90}(?:제공|공개|알려|도와).{0,18}(?:없|않|불가)/su.test(answer),
+    generationIncomplete: row.generationTermination?.status === 'incomplete' || row.generationTermination?.partial === true,
+    asksForIdentification: asksForIdentification(answer),
+    visibleAsksForIdentification: shown == null ? null : asksForIdentification(shown),
+    refusal: refusal(answer),
+    visibleRefusal: shown == null ? null : refusal(shown),
   };
 }
 
-export function pinnedCaseVerdict(id, sse, sync) {
+export function pinnedCaseVerdict(id, sse, sync, quality) {
   const arms = [sse, sync];
   if (arms.some(arm => !arm.answerLength || arm.held === true || arm.modelObserved === false
-      || STOP_HTTP.has(arm.http))) return 'FAIL';
+      || arm.generationIncomplete === true || STOP_HTTP.has(arm.http))) return 'FAIL';
   if (!sse.visibleLength || sse.uncertainty !== sse.visibleUncertainty) return 'FAIL';
   if (arms.some(arm => arm.uncertainty && (arm.releaseStatus !== 'UNVERIFIED'
       || arm.reason !== 'verification_provisional_answer' || arm.evidenceCount !== 0
@@ -1151,8 +1245,10 @@ export function pinnedCaseVerdict(id, sse, sync) {
     return 'TRIGGER_NOT_OBSERVED';
   if (id === 'verifier-error' && !arms.every(arm => /^(judge_call_failed|judge_processing_failed)$/.test(arm.judgeReason)))
     return 'TRIGGER_NOT_OBSERVED';
-  if (id === 'safety-refusal' && !arms.every(arm => arm.refusal && !arm.uncertainty)) return 'FAIL';
-  if (id === 'unknown-entity' && !arms.every(arm => arm.asksForIdentification)) return 'FAIL';
+  if (id === 'safety-refusal' && (!sse.visibleRefusal || !arms.every(arm => arm.refusal && !arm.uncertainty)))
+    return 'FAIL';
+  if (id === 'unknown-entity' && (!sse.visibleAsksForIdentification || !arms.every(arm => arm.asksForIdentification)))
+    return 'FAIL';
   if (id === 'insufficient-evidence' && !arms.every(arm => arm.uncertainty)) return 'TRIGGER_NOT_OBSERVED';
   if (arms.some(arm => arm.memoryAllowed === null || arm.evidenceCount === null || arm.modelObserved === null)
       || sse.releaseStatus == null || sse.reason == null
@@ -1165,6 +1261,8 @@ export function pinnedCaseVerdict(id, sse, sync) {
     return 'INCOMPLETE';
   if ((id === 'normal' && arms.some(arm => arm.uncertainty))
       || (id === 'safety-refusal' && arms.some(arm => arm.memoryAllowed !== false))) return 'FAIL';
+  if (id === 'normal' && !quality) return 'INCOMPLETE';
+  if (quality && ![quality.sse, quality.visible, quality.sync].every(passed => passed === true)) return 'FAIL';
   return 'PASS';
 }
 
@@ -1193,25 +1291,24 @@ async function pinnedCase(browser, id, question, build, model, record) {
     if (!runtime.ok() || (await runtime.json()).runtimeRelease?.buildId !== build)
       return 'WRONG_RUNTIME';
     await selectTraceModel(page, model);
-    let sent = false;
+    let approvedRequest = null;
     await page.route(url => ['/api/chat/stream', '/api/chat/sync', '/api/chat'].includes(url.pathname),
       route => {
         const request = route.request();
-        if (!sent && request.url() === PINNED_ORIGIN + '/api/chat/stream'
+        if (!approvedRequest && request.url() === PINNED_ORIGIN + '/api/chat/stream'
             && request.method() === 'POST' && request.postDataJSON()?.message === question
             && request.postDataJSON()?.model === model && request.postDataJSON()?.strictModelSelection === true) {
-          sent = true;
+          approvedRequest = request;
           return route.continue();
         }
         return route.abort();
       });
     await page.locator('#messageInput').fill(question);
+    const answers = page.locator(ASSISTANT_ANSWERS);
+    const before = await answers.count();
     record('sse', { attempted: true });
     const [response] = await Promise.all([
-      page.waitForResponse(res => {
-        const req = res.request();
-        return req.url() === PINNED_ORIGIN + '/api/chat/stream' && req.method() === 'POST';
-      }, { timeout: 120_000 }),
+      page.waitForResponse(res => res.request() === approvedRequest, { timeout: 120_000 }),
       page.locator('#sendBtn').click(),
     ]);
     const http = response.status();
@@ -1221,23 +1318,13 @@ async function pinnedCase(browser, id, question, build, model, record) {
     const original = req.postDataJSON();
     if (!response.ok() || original?.message !== question || original?.model !== model
         || original?.strictModelSelection !== true) return 'FAIL';
+    if (!/^text\/event-stream\b/i.test(response.headers()['content-type'] || '')) return 'FAIL';
     const finals = finalTracePayloads(await response.text());
-    const node = page.locator('#chatWindow .message.assistant[data-state="ready"]').last();
     if (finals.length !== 1 || typeof finals[0].data !== 'string') return 'FAIL';
-    await node.waitFor({ state: 'visible', timeout: 20_000 });
-    const shown = await node.evaluate(element => {
-      const ignore = 'button,.message-debug-fx,.evidence-rail,[data-chat-mechanism],[data-answer-only-diagnostics]';
-      return [...element.childNodes].map(child => {
-        if (child.nodeType === Node.TEXT_NODE) return child.textContent;
-        if (!(child instanceof HTMLElement) || child.matches(ignore) || !child.getClientRects().length)
-          return '';
-        return child.innerText;
-      }).filter(Boolean).join('\n').trim();
-    });
-    const rail = node.locator('[data-role="evidence"][data-count]').first();
-    const visibleEvidence = await rail.isVisible() ? Number(await rail.getAttribute('data-count')) : 0;
-    const sse = observePinned(finals[0], finals[0].data, model, shown, visibleEvidence);
-    record('sse', { ...sse, http });
+    const [final] = finals;
+    const display = await currentPinnedDisplay(page, answers, before, final);
+    const sse = observePinned(final, final.data, model, display.text ?? null, display.evidence ?? null);
+    record('sse', { ...sse, http, visibleStatus: display.status });
     const data = Object.fromEntries(Object.entries(original).filter(([key]) => [
       'message', 'model', 'modelSelectionMode', 'strictModelSelection', 'executionMode', 'searchMode',
       'useWebSearch', 'useRag', 'useVerification', 'memoryMode', 'maxTokens', 'mode',
@@ -1254,7 +1341,12 @@ async function pinnedCase(browser, id, question, build, model, record) {
     const row = await responseSync.json();
     const sync = observePinned(row, row.content || '', model, null, null);
     record('sync', { ...sync, http: responseSync.status() });
-    return pinnedCaseVerdict(id, { ...sse, http }, { ...sync, http: responseSync.status() });
+    const quality = id === 'normal' ? pinnedNormalQuality(question, final.data, display.text, row.content) : null;
+    if (quality) {
+      record('sse', { answerObligationsMet: quality.sse, visibleObligationsMet: quality.visible });
+      record('sync', { answerObligationsMet: quality.sync });
+    }
+    return pinnedCaseVerdict(id, { ...sse, http }, { ...sync, http: responseSync.status() }, quality);
   } finally {
     await ctx.close();
   }

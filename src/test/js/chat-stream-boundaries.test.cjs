@@ -20,6 +20,57 @@ function loadFunctions(context,...names) {
 const eventLimitDeclaration=source.match(/^const MAX_SSE_EVENT_UTF8_BYTES = \d+;$/m)?.[0];
 assert.ok(eventLimitDeclaration,'chat.js defines the SSE payload byte limit');
 
+test('logical retry shares a volatile key while resend and attach stay distinct',()=>{
+  const context=vm.createContext({crypto:require('node:crypto').webcrypto});
+  loadFunctions(context,'normalizeSessionIdValue');
+  const start=source.indexOf('const chatAdmissionKeys = new WeakMap();');
+  const end=source.indexOf('async function streamChat(',start);
+  assert.ok(start>=0 && end>start);
+  const block=source.slice(start,end);
+  assert.doesNotMatch(block,/localStorage|sessionStorage|indexedDB/);
+  vm.runInContext(block,context);
+  const headers=context.generationIdempotencyHeaders;
+  const first={message:'synthetic'},second={message:'synthetic'};
+  const key=headers(first)['Idempotency-Key'];
+  assert.match(key,/^[a-f0-9]{32}$/);
+  assert.equal(key,headers(first)['Idempotency-Key']);
+  assert.notEqual(key,headers(second)['Idempotency-Key']);
+  assert.equal(Object.keys(headers({attach:true})).length,0);
+  assert.equal(JSON.stringify(first),'{"message":"synthetic"}');
+});
+
+test('persisted reconnect binds a unique execution snapshot only to the exact same-session turn',async()=>{
+  const seen=[];
+  const target={isConnected:true,dataset:{turnId:'12',sessionId:'77'}};
+  const detail={messages:[11,12].map(turnId=>({role:'assistant',turnId,content:'same'})),
+    turnTraces:[{turnId:11,snapshotId:'older'},{turnId:12,snapshotId:'right'}]};
+  const context=vm.createContext({
+    state:{currentSessionId:77}, dom:{chatMessages:{children:[]}}, visibleFinalRuns:new Map(),
+    apiCall:async()=>({json:async()=>detail}), chatTraceRequestUrl:url=>url,
+    validateSessionDetail:(_,value)=>value, projectExecutionTraceForEvidence:()=>null,
+    sameTurnEvidenceRailInput:()=>({render:false}), enhanceAnswerPresentation:()=>{},
+    sameActiveRunIdentity:run=>run?.sessionId===77,
+    window:{AwxChatTraceUi:{restore:(node,trace)=>seen.push([node,trace.snapshotId])}},
+  });
+  vm.runInContext(source.match(/^const TURN_TRACE_SNAPSHOT_ID = .*;$/m)[0],context);
+  loadFunctions(context,'normalizeSessionIdValue','normalizeMessageTurnId','turnTracesByTurnId',
+    'renderRestoredTurnTrace','restorePersistedRunAnswer');
+  const recover=(id,node)=>context.restorePersistedRunAnswer({sessionId:77},'same',id,node);
+  assert.equal(await recover(11,target),false);
+  assert.equal(await recover(12,target),true);
+  assert.deepEqual(seen,[[target,'right']]);
+  const live={dataset:{}};
+  context.dom.chatMessages.children=[live];
+  context.visibleFinalRuns.set(live,{sessionId:77});
+  assert.equal(await recover(12,null),true);
+  assert.deepEqual(seen,[[target,'right'],[live,'right']]);
+  detail.turnTraces.push({turnId:12,snapshotId:'ambiguous'});
+  await recover(12,target);
+  context.state.currentSessionId=88;
+  assert.equal(await recover(12,target),false);
+  assert.equal(seen.length,2);
+});
+
 function parserFixture() {
   const context=vm.createContext({
     TextEncoder,TextDecoder,

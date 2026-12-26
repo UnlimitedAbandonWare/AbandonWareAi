@@ -1127,7 +1127,7 @@ public class GraphRagChunkingService {
     private static String normalizeSourceTag(String sourceTag) {
         String raw = BrainStateText.nonBlank(sourceTag, "MANUAL").trim().toUpperCase(Locale.ROOT);
         return switch (raw) {
-            case "USER", "ASSISTANT", "SYSTEM", "MANUAL", "GRAPHDB_MANUAL", "UAW_THUMBNAIL", "KNOWLEDGE_DELTA" -> raw;
+            case "USER", "ASSISTANT", "SYSTEM", "MANUAL", "ATTACHMENT", "GRAPHDB_MANUAL", "UAW_THUMBNAIL", "KNOWLEDGE_DELTA" -> raw;
             default -> "MANUAL";
         };
     }

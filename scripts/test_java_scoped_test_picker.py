@@ -75,6 +75,21 @@ class JavaScopedTestPickerTest(unittest.TestCase):
     def plan_for(self, root, paths, **kwargs):
         return picker.build_plan(Path(root), paths, **kwargs)
 
+    def test_local_construction_survives_import_heavy_selector_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture(tmp)
+            package = "com.example.lms.service.chat"
+            write(root, "src/test/java/com/example/lms/service/chat/OwnershipTest.java",
+                  java_source(package, "OwnershipTest", "Slots slots = new Slots();"))
+            for i in range(12):
+                name = f"Consumer{i}Test"
+                write(root, f"src/test/java/com/example/lms/api/{name}.java",
+                      f"package com.example.lms.api;\nimport {package}.Slots;\n"
+                      f"class {name} {{ Slots a, b; Slots c, d; }}\n")
+            plan = self.plan_for(root, ["main/java/com/example/lms/service/chat/Slots.java"])
+            self.assertEqual(len(plan["selectedTests"]), 12)
+            self.assertIn(package + ".OwnershipTest", plan["commands"][0]["selectors"])
+
     def test_java_input_selects_direct_tests_and_groups_by_source_set(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_fixture(tmp)
@@ -202,6 +217,38 @@ class JavaScopedTestPickerTest(unittest.TestCase):
             self.assertEqual(first["buildHostId"], second["buildHostId"])
             self.assertTrue(first["buildHostId"].startswith("scoped-"))
 
+    def test_concurrent_tasks_pin_outputs_and_cache_even_for_identical_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture(tmp)
+            paths = ["main/java/com/example/lms/service/ChatWorkflow.java"]
+            out = Path(tmp).resolve() / "external build"
+            def plan(task, inputs=paths):
+                return self.plan_for(root, inputs, task_id=task, build_root_dir=str(out))
+
+            a, b = plan("lane-A"), plan("lane-B")
+            self.assertNotEqual(a["buildHostId"], b["buildHostId"])
+            self.assertEqual(a["buildHostId"], plan("lane-A", paths + ["README.md"])["buildHostId"])
+            self.assertEqual(a["selectedTests"], b["selectedTests"])
+            self.assertTrue(a["commands"])
+            for item in (a, b):
+                host = item["buildHostId"]
+                for command in item["commands"]:
+                    argv = command["argv"]
+                    self.assertIn("-Pawx.buildHostId=" + host, argv)
+                    self.assertIn("-Pawx.buildRootDir=" + str(out), argv)
+                    self.assertEqual(argv[argv.index("--project-cache-dir") + 1],
+                                     str(out / host / "project-cache"))
+                    self.assertIn("--tests", argv)
+                    self.assertFalse(set(argv) & {"bootRun", "--target", "--prepare-only"})
+                self.assertEqual(item["buildDir"], str(out / host / "root"))
+
+    def test_task_isolation_rejects_shared_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture(tmp)
+            for option in (dict(build_host_id="shared"), dict(project_cache_dir="shared")):
+                with self.assertRaises(ValueError):
+                    self.plan_for(root, [], task_id="parallel", **option)
+
     def test_absolute_and_legacy_src_prefixed_paths_are_normalized(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_fixture(tmp)
@@ -231,6 +278,37 @@ class JavaScopedTestPickerTest(unittest.TestCase):
             )
             self.assertEqual(plan["selectedTests"], [])
             self.assertEqual(plan["commands"], [])
+
+    def test_cli_distinguishes_siblings_even_when_thread_or_task_repeats(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture(tmp)
+            cmd = [sys.executable, "-B", str(Path(picker.__file__)), "--root", str(root),
+                   "main/java/com/example/lms/service/ChatWorkflow.java"]
+            for thread, flags in (("", []), ("shared", []), ("shared", ["--task-id", "same"])):
+                env = dict(os.environ, CODEX_THREAD_ID=thread, AWX_BUILD_ROOT_DIR=str(root / "out"))
+                with self.subTest(thread=thread, flags=flags):
+                    a, b = [json.loads(subprocess.check_output(cmd + flags, env=env)) for _ in range(2)]
+                    self.assertNotEqual(a["buildHostId"], b["buildHostId"])
+                    self.assertNotEqual(a["buildDir"], b["buildDir"])
+                    self.assertEqual(a["selectedTests"], b["selectedTests"])
+                    for p in (a, b):
+                        for item in p["commands"]:
+                            self.assertIn("-Pawx.buildHostId=" + p["buildHostId"], item["argv"])
+                            self.assertIn("--project-cache-dir", item["argv"])
+
+    def test_cli_refuses_shared_manual_output_or_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture(tmp)
+            cmd = [sys.executable, "-B", str(Path(picker.__file__)), "--root", str(root),
+                   "main/java/com/example/lms/service/ChatWorkflow.java"]
+            for manual in (["--build-host-id", "shared"], ["--project-cache-dir", "shared"],
+                           ["--build-host-id", "shared", "--project-cache-dir", "shared"]):
+                with self.subTest(manual=manual):
+                    result = subprocess.run(cmd + manual, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("--task-id", result.stderr)
+                    self.assertFalse(result.stdout)
 
     def test_cli_json_and_no_match_exit_codes(self):
         with tempfile.TemporaryDirectory() as tmp:

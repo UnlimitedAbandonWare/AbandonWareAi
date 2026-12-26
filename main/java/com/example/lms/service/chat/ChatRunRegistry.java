@@ -542,7 +542,7 @@ public class ChatRunRegistry {
         AtomicBoolean retryableConflict = new AtomicBoolean(false);
         Run run = runs.compute(sessionId, (id, existing) -> {
             if (existing == null || (isTerminal(existing.status) && !existing.deletionFence
-                    && !cancelledWorkerStillRunning(existing))) {
+                    && !hasRunningWorker(existing))) {
                 Run created = new Run(id, Sinks.many().replay().limit(replayCapacity), clock.getAsLong(), newAcceptedRunBudget());
                 created.workerLifecycle = new WorkerLifecycle(created);
                 if (existing != null) {
@@ -2313,8 +2313,9 @@ public class ChatRunRegistry {
         return status == Status.DONE || status == Status.CANCELLED;
     }
 
-    private static boolean cancelledWorkerStillRunning(Run run) {
-        return run.status == Status.CANCELLED && run.workerLifecycle != null && run.workerLifecycle.isRunning();
+    // DONE and CANCELLED can both precede the worker's outermost finally.
+    private static boolean hasRunningWorker(Run run) {
+        return run.workerLifecycle != null && run.workerLifecycle.isRunning();
     }
 
     private void touchProgress(Run run) {
@@ -2375,7 +2376,7 @@ public class ChatRunRegistry {
         }
         synchronized (expectedRun.gate) {
             if (!isTerminal(expectedRun.status) || expectedRun.terminalWriteInProgress
-                    || expectedRun.terminalEvictionScheduled || cancelledWorkerStillRunning(expectedRun)) {
+                    || expectedRun.terminalEvictionScheduled || hasRunningWorker(expectedRun)) {
                 return;
             }
         }

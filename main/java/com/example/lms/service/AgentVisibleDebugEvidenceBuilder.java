@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.debug.ai.DebugAiMetricsService;
+import com.example.lms.gptsearch.decision.ConstraintRoutingResolver;
 import com.example.lms.search.TraceStore;
 import com.example.lms.trace.SafeRedactor;
 import com.example.lms.trace.SelectionEntropyTraceSupport;
@@ -36,38 +37,28 @@ public final class AgentVisibleDebugEvidenceBuilder {
             Path.of("data/db-gap-report/supabase-schema-snapshot.json");
     private static final TraceMemoryFingerprintProbe FALLBACK_TRACE_MEMORY_PROBE =
             new TraceMemoryFingerprintProbe(null, null, null);
-    private static final String[] DIRECT_DEBUG_SUBJECT_MARKERS = {
-            "debug", "trace", "heartbeat", "browser", "computer", "supabase", "matrix",
-            "evidence_needed",
-            "\uB514\uBC84\uADF8", "\uB514\uBC84\uAE45", "\uD750\uC801",
-            "\uBE0C\uB77C\uC6B0\uC800", "\uCEF4\uD4E8\uD130", "\uC288\uD37C\uBCA0\uC774\uC2A4",
-            "\uB9E4\uD2B8\uB9AD\uC2A4"
-    };
-    private static final Pattern DIRECT_DEBUG_UI_TOKEN_PATTERN =
-            Pattern.compile("(?<![\\p{L}\\p{N}_])ui(?![\\p{L}\\p{N}_])");
+    private static final String DEBUG_STATUS_SUBJECT =
+            "(?:debug|trace|heartbeat|browser|computer|supabase|matrix|ui|chat(?:bot)?|model|llm|provider)";
+    private static final String DEBUG_STATUS_TERM = "(?:status|state|health|diagnostics?|report)";
+    private static final Pattern ENGLISH_DEBUG_STATUS_REQUEST = Pattern.compile(
+            "(?iu)(?:^|[.!?;]\\s+)(?:please\\s+)?(?:(?:can|could|would)\\s+you\\s+)?"
+                    + "(?:(?:show|give)\\s+(?:me\\s+)?|tell\\s+me\\s+(?:about\\s+)?"
+                    + "|(?:check|inspect|report|what\\s+is|what['’]s)\\s+)?"
+                    + "(?:(?:the|our|this)\\s+)?(?:"
+                    + "(?:current\\s+)?" + DEBUG_STATUS_SUBJECT
+                    + "(?:\\s+(?:smoke(?:\\s+test)?|current))?\\s+" + DEBUG_STATUS_TERM
+                    + "|" + DEBUG_STATUS_TERM + "\\s+of\\s+(?:(?:the|our|this)\\s+)?" + DEBUG_STATUS_SUBJECT
+                    + "|current\\s+(?:trace|heartbeat))"
+                    + "(?=\\s*(?:$|[.!?,;:]|(?:right\\s+now|now|please)\\b))");
+    private static final Pattern KOREAN_DEBUG_STATUS_REQUEST = Pattern.compile(
+            "(?iu)(?:디버그|디버깅|흔적|브라우저|컴퓨터|수파베이스|슈퍼베이스|매트릭스|챗봇|채팅|모델|공급자|프로바이더|"
+                    + DEBUG_STATUS_SUBJECT + ")\\s*(?:(?:현재|스모크(?:\\s*테스트)?)\\s*)?"
+                    + "(?:상태(?:\\s*리포트)?|(?:점검|진단)(?:\\s*결과)?|리포트)"
+                    + "(?=(?:를|을|은|는|이|가)?\\s*(?:$|[.!?,;:]|알려|알고|보여|확인|점검|진단|어때|어떤|뭐|무엇|조회|보고|말해))");
     private static final Pattern HYPOTHETICAL_INCIDENT_LEAD_PATTERN = Pattern.compile(
             "^(?:\\[[^\\]\\r\\n]{1,40}\\]\\s*)?"
                     + "(?:(?:(?:in|for) this |consider (?:this |the following )?)?(?:hypothetical|simulated) incident\\b"
                     + "|(?:(?:\uB2E4\uC74C|\uC544\uB798)\\s+)?\uAC00\uC0C1\\s+\uC7A5\uC560)");
-    private static final String[] DIRECT_CHAT_STATUS_PHRASES = {
-            "chatbot status", "chat status", "chatbot state", "chat state",
-            "chatbot health", "chat health", "chatbot current status", "chat current status",
-            "\uCC57\uBD07 \uC0C1\uD0DC", "\uCC44\uD305 \uC0C1\uD0DC", "\uCC57\uBD07 \uC810\uAC80", "\uCC44\uD305 \uC810\uAC80",
-            "\uCC57\uBD07 \uD604\uC7AC \uC0C1\uD0DC", "\uCC44\uD305 \uD604\uC7AC \uC0C1\uD0DC"
-    };
-    private static final String[] DIRECT_MODEL_STATUS_PHRASES = {
-            "model health", "model status", "model state",
-            "llm health", "llm status", "llm state",
-            "provider health", "provider status", "provider state",
-            "\uBAA8\uB378 \uC0C1\uD0DC", "llm \uC0C1\uD0DC",
-            "\uACF5\uAE09\uC790 \uC0C1\uD0DC", "\uD504\uB85C\uBC14\uC774\uB354 \uC0C1\uD0DC"
-    };
-    private static final String[] DIRECT_DEBUG_STATUS_MARKERS = {
-            "status", "state", "health", "diagnostic", "diagnostics", "inspect", "inspection",
-            "report", "check", "show", "tell", "current", "stale", "operator", "why",
-            "\uC0C1\uD0DC", "\uC810\uAC80", "\uAC80\uC0AC", "\uBCF4\uC5EC", "\uC54C\uB824",
-            "\uD604\uC7AC", "\uC6E8", "\uC65C", "\uB9AC\uD3EC\uD2B8"
-    };
     private static final String[] DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS = {
             "without debug", "no debug", "debug-free",
             "\uB514\uBC84\uADF8 \uC124\uBA85 \uC5C6\uC774",
@@ -1399,16 +1390,10 @@ public final class AgentVisibleDebugEvidenceBuilder {
 
     static boolean isAgentDebugPromptEvidenceQuery(String query) {
         String text = query == null ? "" : query.toLowerCase(Locale.ROOT);
-        boolean statusIntent = containsAny(text,
-                "status", "state", "health", "heartbeat", "check current", "show current",
-                "current debug", "current trace", "current browser", "current computer", "current supabase",
-                "상태", "점검", "현재 디버그", "현재 흔적", "현재 브라우저", "현재 컴퓨터",
-                "현재 수파베이스", "현재 슈파베이스");
         return !containsAny(text, DIRECT_DEBUG_OUTPUT_SUPPRESSION_MARKERS)
                 && !containsAny(text, DIRECT_DEBUG_CITATION_OUTPUT_MARKERS)
                 && !asksHypotheticalIncidentAnalysis(text)
-                && hasDirectDebugSubject(text)
-                && statusIntent;
+                && requestsOperationalDebugStatus(text);
     }
 
     public static boolean isDirectDebugAnswerQuery(String query) {
@@ -1417,8 +1402,7 @@ public final class AgentVisibleDebugEvidenceBuilder {
                 && !asksBodyOutputInsteadOfDebugStatus(text)
                 && !asksRetrievalQualityProbeInsteadOfDebugStatus(text)
                 && !asksHypotheticalIncidentAnalysis(text)
-                && hasDirectDebugSubject(text)
-                && containsAny(text, DIRECT_DEBUG_STATUS_MARKERS);
+                && requestsOperationalDebugStatus(text);
     }
 
     private static boolean asksHypotheticalIncidentAnalysis(String text) {
@@ -1426,11 +1410,10 @@ public final class AgentVisibleDebugEvidenceBuilder {
                 && containsAny(text, "debugging steps", "reproduce", "reproduction", "\uB514\uBC84\uAE45 \uB2E8\uACC4", "\uC7AC\uD604");
     }
 
-    private static boolean hasDirectDebugSubject(String text) {
-        return containsAny(text, DIRECT_DEBUG_SUBJECT_MARKERS)
-                || DIRECT_DEBUG_UI_TOKEN_PATTERN.matcher(text).find()
-                || containsAny(text, DIRECT_CHAT_STATUS_PHRASES)
-                || containsAny(text, DIRECT_MODEL_STATUS_PHRASES);
+    private static boolean requestsOperationalDebugStatus(String text) {
+        String unquoted = ConstraintRoutingResolver.stripQuotedAndCodeSpans(text);
+        return ENGLISH_DEBUG_STATUS_REQUEST.matcher(unquoted).find()
+                || KOREAN_DEBUG_STATUS_REQUEST.matcher(unquoted).find();
     }
 
     private static boolean asksBodyOutputInsteadOfDebugStatus(String text) {

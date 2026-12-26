@@ -50,6 +50,105 @@ class ChatTerminalReplayFocusedTest {
         }
     }
 
+    @Test void fiveOverlappingSendsDispatchOnceAndAttachDoesNotReserveAnotherGeneration() throws Exception {
+        try (var fixture = new Fixture()) {
+            String path = "/api/chat/stream";
+            String key = "overlap";
+            var dispatches = new java.util.concurrent.atomic.AtomicInteger();
+            var reads = new java.util.concurrent.atomic.AtomicInteger();
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            var first = new MockHttpServletResponse();
+            try {
+                fixture.initial.doFilter(fixture.request(path, key), first, (r, s) -> {
+                    dispatches.incrementAndGet();
+                    var pending = new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+                    for (int i = 0; i < 4; i++) {
+                        pending.add(pool.submit(() -> fixture.retry(path, key).getStatus()));
+                    }
+                    for (var result : pending) {
+                        try {
+                            assertEquals(409, result.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(interrupted);
+                        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failed) {
+                            throw new AssertionError(failed);
+                        }
+                    }
+                    ChatGenerationAdmissionFilter.completion((HttpServletRequest) r)
+                            .accept(receipt(path, AnswerPersistence.PERSISTED));
+                });
+            } finally {
+                pool.shutdownNow();
+            }
+            assertEquals(200, first.getStatus());
+            assertEquals("true", fixture.retry(path, key).getHeader("X-Idempotent-Replay"));
+            var attach = fixture.request(path, key);
+            attach.setParameter("attach", "true");
+            assertTrue(fixture.restarted.shouldNotFilter(attach));
+            fixture.restarted.doFilter(attach, new MockHttpServletResponse(), (r, s) -> reads.incrementAndGet());
+            assertEquals(1, reads.get());
+            assertEquals(1, dispatches.get());
+            assertEquals(1, fixture.db.queryForObject("SELECT COUNT(*) FROM awx_chat_requests", Integer.class));
+            fixture.restarted.doFilter(fixture.request(path, "explicit-new"), new MockHttpServletResponse(),
+                    (r, s) -> dispatches.incrementAndGet());
+            assertEquals(2, dispatches.get());
+        }
+    }
+
+    @Test void disconnectBeforeWorkerReceiptDoesNotRedispatchOrLoseCommittedAnswer() throws Exception {
+        String path = "/api/chat/stream";
+        try (Fixture fixture = new Fixture()) {
+            for (var persisted : List.of(AnswerPersistence.PERSISTED, AnswerPersistence.EPHEMERAL,
+                    AnswerPersistence.FAILED)) {
+                String key = UUID.randomUUID().toString();
+                var request = Fixture.request(path, key);
+                request.setAsyncSupported(true);
+                initialDisconnect(fixture, request);
+                assertEquals(409, fixture.retry(path, key).getStatus());
+                var callback = ChatGenerationAdmissionFilter.completion(request);
+                callback.accept(receipt(path, persisted));
+                callback.accept(receipt(path, persisted));
+                var retry = fixture.retry(path, key);
+                if (persisted == AnswerPersistence.PERSISTED) {
+                    assertEquals(200, retry.getStatus());
+                    assertEquals("true", retry.getHeader("X-Idempotent-Replay"));
+                    assertTrue(retry.getContentAsString().contains("synthetic"));
+                    var mismatch = Fixture.request(path, key);
+                    mismatch.setAttribute("chat.admission.bodySha256", DigestUtils.sha256Hex("other"));
+                    var response = new MockHttpServletResponse();
+                    fixture.restarted.doFilter(mismatch, response, (r, s) -> fail("mismatch dispatched"));
+                    assertEquals(409, response.getStatus());
+                    assertFalse(response.getContentAsString().contains("synthetic"));
+                } else {
+                    assertEquals(409, retry.getStatus());
+                    assertFalse(retry.getContentAsString().contains("synthetic"));
+                }
+            }
+            assertEquals(1, fixture.db.queryForObject("SELECT COUNT(*) FROM awx_chat_request_results", Integer.class));
+        }
+    }
+
+    @Test void lateReceiptCannotCompleteAReplacedClaim() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            String path = "/api/chat/stream", key = UUID.randomUUID().toString();
+            var request = Fixture.request(path, key);
+            request.setAsyncSupported(true);
+            initialDisconnect(fixture, request);
+            assertEquals(1, fixture.db.update("UPDATE awx_chat_requests SET claim_token=?", UUID.randomUUID().toString()));
+            ChatGenerationAdmissionFilter.completion(request).accept(receipt(path, AnswerPersistence.PERSISTED));
+            assertEquals(409, fixture.retry(path, key).getStatus());
+            assertEquals(0, fixture.db.queryForObject("SELECT COUNT(*) FROM awx_chat_request_results", Integer.class));
+        }
+    }
+
+    private static void initialDisconnect(Fixture fixture, MockHttpServletRequest request) throws Exception {
+        fixture.initial.doFilter(request, new MockHttpServletResponse(), (req, res) -> req.startAsync(req, res));
+        var async = (org.springframework.mock.web.MockAsyncContext) request.getAsyncContext();
+        assertFalse(async.getListeners().isEmpty());
+        for (var listener : async.getListeners()) listener.onError(new jakarta.servlet.AsyncEvent(async));
+    }
+
     @Test void preUpgradeUntypedFinalFencesGenerationWithoutReplaying() throws Exception {
         try (Fixture fixture = new Fixture()) {
             String key = UUID.randomUUID().toString();

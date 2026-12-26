@@ -4,6 +4,7 @@ import * as path from 'path';
 import type { RunCancellation } from '../loop/self-fix-loop.service';
 import { AnalysisAxis, BranchOutput, Evidence, GateDecision, IterationRecord, LlmResult, ModelTier, NegativeOut, NeutralOut, PositiveOut, RbTask, ReverseOut, Risk } from '../contracts/types';
 import { RbConfigService } from '../config/rb-config.service';
+import { MUSE } from '../metrics/gpu-sampler.service';
 import { OllamaProvider, ChatMsg } from '../llm/ollama.provider';
 import { CodexOAuthProvider } from '../llm/codex-oauth.provider';
 import { OpenAICompatProvider } from '../llm/openai-compat.provider';
@@ -45,6 +46,16 @@ function normalizeCounterexamples(out: BranchOutput<NegativeOut>): BranchOutput<
   }).slice(0, 2) } };
 }
 const TEXT_LIST = { type: 'array', items: TEXT };
+
+// Match the arbiter's case-sensitive Candidate contract on both GPU paths.
+const POSITIVE_FORMAT = {
+  type: 'object', required: ['candidates'], properties: { candidates: {
+    type: 'array', minItems: 1, items: {
+      type: 'object', required: ['id', 'idea'],
+      properties: { id: TEXT, idea: TEXT, why: TEXT, verify: TEXT, risk: TEXT, sources: TEXT_LIST },
+    },
+  } },
+};
 
 const REVERSE_FORMAT = {
   type: 'object', required: ['invertedAssumptions', 'sequenceInversion', 'causalChain', 'problemReframe', 'alternativePaths'], properties: {
@@ -463,8 +474,8 @@ export class BranchesService {
       { role: 'system', content: this.cfg.persona('positive') },
       { role: 'user', content: `GOAL:\n${goal}\n\nVERIFICATION:\n${testContext(task)}\n\nWEB RESULTS:\n${hits.map((h) => `- ${h.title} <${h.url}> ${h.snippet}`).join('\n') || '(none)'}\n\nLEDGER (previous iterations):\n${ledger(iters)}\n\nGive ${this.cfg.cfg.loop.positiveCandidates} distinct candidates as JSON.` },
     ];
-    let llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: temp, topP: a.topP, numCtx: a.numCtx, json: true, deadline, control });
-    llm = await this.failoverGpuHeadroom(llm, msgs, { temperature: temp, topP: a.topP, numCtx: a.numCtx, json: true, deadline, control });
+    let llm = await this.ollama.chat(msgs, { baseUrl: a.baseUrl!, model: a.model, temperature: temp, topP: a.topP, numCtx: a.numCtx, json: POSITIVE_FORMAT, deadline, control });
+    llm = await this.failoverGpuHeadroom(llm, msgs, { temperature: temp, topP: a.topP, numCtx: a.numCtx, json: POSITIVE_FORMAT, deadline, control });
     const out = this.wrap<PositiveOut>('positive', llm, temp);
     if (webGated) out.llm.provider = `${out.llm.provider}${webGated}`;
     return { out, hits };
@@ -556,14 +567,22 @@ export class BranchesService {
     return out;
   }
 
-  async failureAnalysis(goal: string, it: IterationRecord, correction?: string, deadline?: number, control?: RunCancellation): Promise<{ text: string; llm: LlmResult }> {
-    const a = this.cfg.cfg.agents.neutral;
+  async failureAnalysis(goal: string, it: IterationRecord, correction?: string, deadline?: number, control?: RunCancellation,
+                        advisory?: { model: 'muse'; numCtx: 4096 | 8192 | 16384 }): Promise<{ text: string; llm: LlmResult }> {
+    // The manual tool supplies its own server. Regular calls use the managed 3090 route.
+    const a = advisory?.model === 'muse' ? MUSE : this.cfg.cfg.agents.neutral;
     const verdict = it.verdict && { ...it.verdict, evidence: it.verdict.evidence.map(e => ({ ...e, summary: modelEvidence(e) })) };
     const llm = await this.ollama.chat([
       { role: 'system', content: 'You are a root-cause analyst. In <=6 short lines: what failed, the evidence, the single most likely root cause, and the concrete change for the next iteration. No speculation without marking it.' + (correction ? `\n${correction}` : '') },
       { role: 'user', content: `GOAL: ${goal}\nVERDICT: ${JSON.stringify(verdict)}\nNEUTRAL PLAN: ${it.neutral?.parsed?.plan || it.neutral?.parseError}\nNEGATIVE: ${JSON.stringify(it.negative?.parsed?.risks || []).slice(0, 3000)}` },
-    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.1, numCtx: 8192, deadline, control });
+    ], { baseUrl: a.baseUrl!, model: a.model, temperature: 0.1, numCtx: 8192, deadline, control,
+      ...(advisory?.model === 'muse' && { gpuIndex: 1, museAnalysis: true, numCtx: advisory.numCtx }) });
     return { text: llm.content.trim(), llm };
+  }
+
+  warmNeutralEndpoint() {
+    const state = this.ollama.primary3090?.();
+    return state?.warm ? state.baseUrl : undefined;
   }
 
   usesLocalConversationProviders(needsNeutral: boolean): boolean {
@@ -713,7 +732,7 @@ export class BranchesService {
       if (noRetryPattern.test(midLlm.error || '')) {
         return { llm: midLlm, answer: '', selectedTier: 'mid', fallbackPath };
       }
-      fallbackPath.push(`ollama:${neu.model}(${midLlm.error || 'unavailable'})->local`);
+      fallbackPath.push(`ollama:${midLlm.model}(${midLlm.error || 'unavailable'})->local`);
     }
 
     const pos = this.cfg.cfg.agents.positive;
