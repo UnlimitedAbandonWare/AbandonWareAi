@@ -87,10 +87,10 @@ AbandonWareAi는 질문 의도에 맞춰 필요한 근거를 검색하고, 본�
 
 ### 클론 및 빌드
 
-저장소 루트 디렉터리에서 아래 명령을 실행합니다.
+저장소를 복제할 디렉터리에서 아래 명령을 실행합니다.
 
 ```powershell
-git clone [https://github.com/UnlimitedAbandonWare/AbandonWareAi.git](https://github.com/UnlimitedAbandonWare/AbandonWareAi.git)
+git clone https://github.com/UnlimitedAbandonWare/AbandonWareAi.git
 cd AbandonWareAi
 java -version
 .\gradlew.bat --no-daemon --console=plain :compileJava :bootJar
@@ -151,7 +151,7 @@ Spring 서버를 먼저 띄운 뒤 새 터미널에서 실행합니다. 아래�
 
 ```powershell
 cd frontend
-$env:RAG_BACKEND_URL = "[http://127.0.0.1:18180](http://127.0.0.1:18180)"
+$env:RAG_BACKEND_URL = "http://127.0.0.1:18180"
 npm install
 npm run dev
 ```
