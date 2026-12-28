@@ -1,0 +1,124 @@
+.labShell {
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: clamp(16px, 4vw, 48px);
+}
+
+.labHero,
+.labToolbar,
+.labComposer .composerActions,
+.labShell .sourceSwitch,
+.labShell .modeSwitch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.labHero {
+  justify-content: space-between;
+  margin-bottom: 24px;
+}
+
+.labStats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  margin: 0;
+}
+
+.labStats dt,
+.labShell .messageMeta,
+.labShell .drawerBody small {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.labStats dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.labLayout {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.labConversation,
+.labDrawer {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.labToolbar button.active {
+  border-color: var(--accent);
+  color: var(--accent-dark);
+  background: var(--panel-soft);
+}
+
+.labMessages {
+  display: grid;
+  gap: 12px;
+  min-height: 220px;
+  margin: 16px 0;
+}
+
+.labMessage,
+.labEmpty {
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--panel-soft);
+  overflow-wrap: anywhere;
+}
+
+.labShell .messageMeta,
+.labEmpty {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.labShell .markdownText,
+.labShell .userText {
+  white-space: pre-wrap;
+}
+
+.labShell .markdownPreview pre {
+  overflow: auto;
+}
+
+.labComposer .composerActions {
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+
+.labDrawers {
+  display: grid;
+  gap: 12px;
+}
+
+.labShell .drawerToggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.labShell .drawerBody {
+  overflow-wrap: anywhere;
+}
+
+.labShell .drawerBody li > * {
+  display: block;
+}
+
+@media (max-width: 760px) {
+  .labLayout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
