@@ -9,6 +9,8 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  readlink,
+  symlink,
   rm,
   writeFile
 } from "node:fs/promises";
@@ -185,6 +187,8 @@ async function hardlinkTree(source, target) {
       await hardlinkTree(sourcePath, targetPath);
     } else if (entry.isFile()) {
       await link(sourcePath, targetPath);
+    } else if (entry.isSymbolicLink()) {
+      await symlink(await readlink(sourcePath), targetPath);
     } else {
       throw new Error(`unsupported node_modules entry type: ${sourcePath}`);
     }
