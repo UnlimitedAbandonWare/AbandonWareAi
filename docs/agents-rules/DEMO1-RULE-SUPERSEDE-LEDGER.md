@@ -137,3 +137,13 @@
 - **대체된 구 규칙**: 2026-12-06/12-07의 Neon 일괄 제외(`excluded:neon`, `neon_excluded_codex_takeover`, `blocked-neon-model`, `neon_policy_excluded`, `retired_neon_model` 톰스톤 및 5경로 차단).
 - **현행 정본**: Antigravity 개발에서 Gemini Neon을 사용한다. 명시적으로 선택한 모델을 우선하고 Neon을 일괄 제외하거나 Carbon으로 교정하지 않는다. 지원되는 조합에서는 Neon이 계획과 통합을, Hydrogen이 범위가 분명한 실행을 맡을 수 있다. 사용자가 고른 다른 모델도 유지한다. 계획 담당, 실제 실행 모델, 외부 작업의 담당자는 따로 확인한다.
 - **보존되는 제한**: 실제 Gemini 한도(`<30%`), `sharedGeminiExhausted`, 모델별 가용성 중단(`neonAvailable=false`/`carbonAvailable=false`), `401/403/429` 재시도 금지, `dealer`/`provider` 칸에 모델명 기입 거절, `neon-postgres` 비모델 식별자 분리, `fallbackPolicy="auto"` 무추측 원칙은 그대로 유지한다. 과거 실행 영수증과 해시 고정 신호 원본은 변경하지 않는다.
+
+## 2026-12-29 에이전트 간 인계
+- Codex 재개에는 `AGENTS.md`의 Shared project context가 MEMSYNC-HOOK v1보다 우선한다. `memsync.py print --agent codex`에 현재 작업의 `--receipt` 또는 `--task`를 붙여 같은 입력과 개정의 근거를 확인한다. DOT용 tick·ack는 자동 실행하지 않는다. 게시 성공과 로컬 ACK만으로 다른 소비자의 수신을 판정하지 않는다. 같은 개정에서 지문이 달라지거나 결과가 유실되면 해당 ID를 먼저 대조하고 미확인 전송은 보류한다.
+
+## 2026-12-29 MAIN_CHAT 제품 작업과 편성의 적용 범위
+
+- **제품 원칙**은 [제품 정책 §7](DEMO1-PRODUCT-SURFACE-POLICY.md#7-main_chat-제품-우선)이 소유한다. 검증과 보호는 같은 문서 §4를 유지한다.
+- **편성**은 [SWE21/SOL의 2026-12-13 정정](DEMO1-SWE21-SOL-ORCHESTRATION.md)과 [모델별 배정 §5](DEMO1-CODEX-MODEL-STAMINA-ORCHESTRATION.md)를 적용한다. SWE21/SOL의 기존 SOL 2·Devin 20 기본 편성과 AGENTS의 CODEX-ROTATION 쓰기 3+판정 1을 일괄 의무로 읽지 않는다. 2026-12-29 제품 우선 전환 작업의 SOL 5·Devin 20은 해당 작업의 상한이다. 역편성은 명시한 SOL 주도 캠페인에 한한다. 단순 작업은 직접 처리하고, 같은 작업의 기존 ID와 검증을 먼저 확인한다.
+- **실행 조건**은 현재 사용자 범위·모델 가용성·Free 자격·리스·실제 입장을 따른다. 과거 시간대·체험 기한·실행 수치는 해당 시점과 대상에만 적용한다. 이 정정으로 유료 호출·재시도·운영 배포 권한을 늘리거나 작업별 중단 조건을 바꾸지 않는다.
+- **시작 분류는 한 번**만 한다. 같은 요청·작업 루트·입력 버전에서 `UserPromptSubmit`이 이미 `dot_tool_pick`의 일치하는 intent·skill을 반환했다면 AGENTS의 세션 시작 단계와 [라우팅 표](DEMO1-ROUTING-TABLE.md) 첫 단계에서 그 판정을 재사용한다(`scripts/codex_turn_start_cli.py:994–1008`). 판정이 없거나 불명확하면 기존 선택기를 실행한다. 실행 명령이 필요하면 해당 recipe를 확인한다. 스킬 본문 확인·권한·리스·검증은 그대로 수행한다.

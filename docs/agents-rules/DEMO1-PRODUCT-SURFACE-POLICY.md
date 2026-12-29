@@ -47,3 +47,9 @@
 ## 6. 후속 코드 수렴 기록 (2026-12-09 append-only)
 
 - §5(`2026-10-25`) 시점의 `NovaFocusState.java:87,90` 차이는 후속 반영되어, 현행 `NovaFocusState.forTarget(surface)`(`main/java/com/example/lms/assist/NovaFocusState.java:91-105`)가 `lens`와 `fold` 모두에 `displayText`·`grounding=null`·`modelOutcome=null`을 적용하며 `DisplayConversateController.java:371-375`가 이를 투영한다. (`lensHeadline` 280자 제한은 `lens`에만 적용된다.)
+
+## 7. MAIN_CHAT 제품 우선
+
+- 답변·검색·생성·저장·복구 문제는 같은 요청으로 활성 소스의 정의와 호출부를 따라 최초 실패를 재현한다. 응답 엔진이면 Java를 우선 최소 수정한다. 표시·SSE 처리, 배포, DB, 도구가 원인이면 해당 계층만 다룬다. 이미 해결된 건은 같은 입력의 검증 결과를 재사용한다.
+- 기존 검사와 도구를 먼저 쓴다. 규칙이나 도구가 제품 작업을 막는 사실이 확인되면 그 원인만 바로잡고 원래 요청의 §4 검증으로 돌아간다. 보조 도구 추가나 파일 변경 비율을 제품 성과로 세지 않는다.
+- 보안·권한·비용 제한과 프로토콜의 의미는 기존 소유 규칙·타입·회귀 검사에 유지한다. 기본값과 단위는 기존 설정 및 소비자를 대조한다. 사용자·요청별 남은 시간과 검색량은 해당 요청 문맥에서, 작업별 편성과 실행 결과는 현재 작업 기록에서 확인한다. 예를 들어 `ChatApiController.java:1195–1198`은 요청과 검색의 제한을 `TimeBudget`에 적용한다. 과거 실행값을 전역 기본값으로 옮기지 않는다.
