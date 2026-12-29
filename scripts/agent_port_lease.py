@@ -18,11 +18,12 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,11 +42,11 @@ CONTRACT = (
     "port.release",
 )
 PROTECTED_PORTS = frozenset({
-    80, 443, 3000,
-    11434, 11435,
+    80, 443, 3000, 3306, 7474, 7687,
+    11434, 11435, 11437, 11438,
     18180, 18181, 18182,
     18190, 18191, 18192,
-    18290, 18310, 18790,
+    18290, 18310, 18789, 18790, 18791,
     19950, 19951, 19952,
     25080, 25081, 25082, 25083,
 })
@@ -216,6 +217,7 @@ class AgentPortLease:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.store = self.root / "var" / "agent-port-lease"
+        self._allocation = threading.local()
 
     def lease_path(self, lease_id):
         require_id(lease_id, "lease")
@@ -254,7 +256,15 @@ class AgentPortLease:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
                 locked = True
-            yield
+            # Both acquire and release use the same bind probe. Keep its sockets
+            # through the durable write, then close before unlocking. A concurrent
+            # read-only probe must never join another thread's allocation.
+            with ExitStack() as sockets:
+                self._allocation.sockets = sockets
+                try:
+                    yield
+                finally:
+                    del self._allocation.sockets
         finally:
             if locked:
                 try:
@@ -307,8 +317,12 @@ class AgentPortLease:
             probes = self._hold_exclusive_probes(int(port))
             if probes is None:
                 return False
+            stack = getattr(self._allocation, "sockets", None)
             for p in probes:
-                p.close()
+                if stack is None:
+                    p.close()
+                else:
+                    stack.callback(p.close)
             return True
         except OSError:
             # nmb1110: best-effort — probe contract: bind failure IS the answer
@@ -379,7 +393,7 @@ class AgentPortLease:
                     continue
         return sorted(pids)
 
-    def _owned_pid_tree(self, root_pid, root_create_time=None):
+    def _owned_pid_tree(self, root_pid, root_create_time=None, *, direct_only=False):
         """Return PIDs in the live descendant tree rooted at root_pid, creation-time fenced."""
         owned = {int(root_pid)}
         if os.name != "nt":
@@ -433,7 +447,8 @@ class AgentPortLease:
                 cct = None if c_ident is None else c_ident.get("createTime")
                 if cct is not None and (pct is None or int(cct) >= int(pct)):
                     owned.add(cpid)
-                    queue.append((cpid, cct))
+                    if not direct_only:
+                        queue.append((cpid, cct))
         return owned
 
     def listen_owner(self, port):
@@ -568,7 +583,6 @@ class AgentPortLease:
             if err == 87:
                 return "already-exited"
             return "access-denied"
-        child_handles = []
         try:
             wait_rc = kernel.WaitForSingleObject(root_handle, 0)
             if wait_rc == 0:
@@ -592,28 +606,14 @@ class AgentPortLease:
                     return "identity-unproven"
                 if _norm_exe_path(buf.value) != _norm_exe_path(expected_exe):
                     return "pid-reused"
-            descendants = [p for p in self._owned_pid_tree(root_pid, expected_ct) if int(p) != int(root_pid)]
-            for cpid in descendants:
-                if cpid <= 4 or cpid == os.getpid():
-                    continue
-                ch = kernel.OpenProcess(access, False, int(cpid))
-                if not ch:
-                    continue
-                if kernel.WaitForSingleObject(ch, 0) == 0x0102:
-                    cc, ce, ck, cu = filetime(), filetime(), filetime(), filetime()
-                    if kernel.GetProcessTimes(ch, ctypes.byref(cc), ctypes.byref(ce), ctypes.byref(ck), ctypes.byref(cu)):
-                        cct = int((cc.dwHighDateTime << 32) | cc.dwLowDateTime)
-                        if cct >= int(expected_ct):
-                            child_handles.append(ch)
-                            continue
-                kernel.CloseHandle(ch)
-            for ch in child_handles:
-                kernel.TerminateProcess(ch, 1)
-            kernel.TerminateProcess(root_handle, 1)
+            # Ancestry is not a task receipt. Never terminate a descendant
+            # (a daemon, shared builder or re-used PID) via this root lease.
+            if self._owned_pid_tree(root_pid, expected_ct) != {int(root_pid)}:
+                return "descendant-owner-unproven"
+            if not kernel.TerminateProcess(root_handle, 1):
+                return "already-exited" if kernel.WaitForSingleObject(root_handle, 0) == 0 else "access-denied"
             return "terminated-handle"
         finally:
-            for ch in child_handles:
-                kernel.CloseHandle(ch)
             kernel.CloseHandle(root_handle)
 
     def kill_process(self, pid):
@@ -621,18 +621,14 @@ class AgentPortLease:
         if pid <= 4 or pid == os.getpid():
             raise LeaseError("refuse-protected-pid", 3)
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True, timeout=15, check=False,
-            )
-            return "taskkill"
+            raise LeaseError("identity-unproven", 3)
         os.kill(pid, 15)
         return "sigterm"
 
     def holds_port(self, lease, now=None):
         # An interrupted verify has no proven shutdown. Keep its reservation
         # until the recorded owner explicitly resolves it, regardless of TTL.
-        if lease.get("state") == "cleanup_pending":
+        if lease.get("state") == "cleanup_pending" or (lease.get("state") == "failed" and lease.get("pid")):
             return True
         if lease.get("state") not in ACTIVE_STATES:
             return False
@@ -720,10 +716,11 @@ class AgentPortLease:
         if os.name == "nt":
             try:
                 import ctypes
-                uptime_s = ctypes.windll.kernel32.GetTickCount64() / 1000.0
-                return int(round(time.time() - uptime_s))
-            except Exception:
-                return int(time.time())
+                uptime = ctypes.windll.kernel32.GetTickCount64
+                uptime.restype = ctypes.c_ulonglong
+                return int(round(time.time() - uptime() / 1000.0))
+            except (OSError, AttributeError):
+                return 0
         try:
             with open("/proc/stat", "r", encoding="utf-8") as fh:
                 for line in fh:
@@ -926,7 +923,7 @@ class AgentPortLease:
             now = utc_now()
             taken = set()
             for lease in self.list_leases():
-                if (lease.get("state") == "cleanup_pending"
+                if ((lease.get("state") == "cleanup_pending" or (lease.get("state") == "failed" and lease.get("pid")))
                         and self._owned(lease, owner, session)
                         and lease.get("service") == service):
                     return result(False, "cleanup-pending", 3,
@@ -1052,17 +1049,33 @@ class AgentPortLease:
                 return stale
             if lease.get("state") == "cleanup_pending":
                 return result(False, "cleanup-pending", 3, lease=self._public_lease(lease))
-            if lease.get("state") in {"running", "starting", "unhealthy"} and lease.get("pid"):
+            if lease.get("pid") or lease.get("state") in {"running", "starting", "unhealthy"}:
                 return result(False, "process-still-running", 3, lease=self._public_lease(lease))
             if lease.get("state") == "released":
-                return result(True, lease=self._public_lease(lease))
+                # A reconciler racing close must not claim another release.
+                return result(not expired_only, "already-released", 3 if expired_only else 0,
+                              lease=self._public_lease(lease), alreadyReleased=True)
             if expired_only:
                 if lease.get("state") not in {"stopped", "expired"}:
                     expires = parse_iso(lease.get("expiresAt"))
                     if expires is None or expires >= utc_now():
                         return result(False, "lease-heartbeat-live-or-unverified", 3, lease=self._public_lease(lease))
-                if lease.get("pid") or not self.port_bindable(int(lease["port"])):
-                    return result(False, "port-release-unconfirmed", 3, lease=self._public_lease(lease))
+            if lease.get("launcherPid"):
+                # The venv launcher normally exits when its interpreter exits.
+                # Observe it only. A reused or unobservable PID is never targeted.
+                deadline = time.monotonic() + 1
+                while True:
+                    parent = self._probe_process(lease["launcherPid"])
+                    if parent.get("status") == "exited":
+                        break
+                    if (parent.get("status") != "alive" or time.monotonic() >= deadline
+                            or parent.get("createTime") != lease.get("launcherPidStart")):
+                        return result(False, "launcher-exit-unconfirmed", 3, lease=self._public_lease(lease))
+                    time.sleep(0.025)
+            # Keep exclusive IPv4/IPv6 binds until the release is durable.
+            # No listener alone is insufficient (reservation or TIME_WAIT).
+            if not self.port_bindable(int(lease["port"])):
+                return result(False, "port-release-unconfirmed", 3, lease=self._public_lease(lease))
             lease["state"] = "released"
             lease["endedAt"] = iso(utc_now())
             lease["cause"] = None
@@ -1092,8 +1105,12 @@ class AgentPortLease:
         if lease.get("state") == "cleanup_pending":
             return result(False, "cleanup-pending", 3, lease=self._public_lease(lease))
         pid = lease.get("pid")
+        if lease.get("state") in {"stopped", "released"} and not pid:
+            return result(True, lease=self._public_lease(lease), alreadyStopped=True)
+        if lease.get("state") == "starting" or (not pid and lease.get("state") in {"running", "unhealthy"}):
+            return result(False, "process-identity-unknown", 3, lease=self._public_lease(lease))
         if not pid:
-            lease["state"] = "stopped" if lease.get("state") != "released" else lease["state"]
+            lease["state"] = "stopped"
             lease["killAllowed"] = False
             lease["endedAt"] = iso(utc_now())
             self.save_lease(lease)
@@ -1103,6 +1120,11 @@ class AgentPortLease:
             ))
             return result(True, cause="process-missing", lease=self._public_lease(lease),
                           traceId=trace["traceId"])
+        boot = self._current_boot_ticks()
+        if not boot or not lease.get("bootTicks") or not self._same_boot(lease["bootTicks"], boot):
+            return result(False, "boot-unverified", 3, lease=self._public_lease(lease))
+        if lease.get("port") in PROTECTED_PORTS or lease.get("state") not in {"running", "unhealthy", "failed"}:
+            return result(False, "identity-unproven", 3, lease=self._public_lease(lease))
         probe = self._probe_process(pid)
         if probe.get("status") == "exited":
             lease["state"] = "stopped"
@@ -1161,8 +1183,7 @@ class AgentPortLease:
                 return result(False, "listener-ownership-unproven", 3,
                               lease=self._public_lease(lease), traceId=trace["traceId"])
             if owners_found:
-                owned_tree = self._owned_pid_tree(pid, expected)
-                foreign_listeners = [lp for lp in owners_found if lp not in owned_tree]
+                foreign_listeners = [lp for lp in owners_found if int(lp) != int(pid)]
                 if foreign_listeners:
                     trace = self.append_trace(self._trace(
                         lease, owner, session, lease.get("service"), port, pid,
@@ -1197,9 +1218,9 @@ class AgentPortLease:
             ))
             return result(False, cause, 3, lease=self._public_lease(lease),
                           traceId=trace["traceId"])
-        if os.name == "nt" and "kill_process" not in self.__dict__:
+        if os.name == "nt":
             term_outcome = self._terminate_verified_tree_win32(pid, expected, expected_exe)
-            if term_outcome in ("pid-reused", "identity-unproven", "access-denied"):
+            if term_outcome not in ("terminated-handle", "already-exited"):
                 mapped = "process-identity-unknown" if term_outcome == "access-denied" else term_outcome
                 trace = self.append_trace(self._trace(
                     lease, owner, session, lease.get("service"), lease.get("port"), pid,
@@ -1209,13 +1230,16 @@ class AgentPortLease:
         else:
             self.kill_process(pid)
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and self.process_identity(pid) is not None:
-            current = self.process_identity(pid)
-            if current is None or current.get("createTime") != expected:
+        while True:
+            current = self._probe_process(pid)
+            if current.get("status") == "exited":
+                break
+            if current.get("status") != "alive" or current.get("createTime") != expected:
+                return result(False, "stop-unconfirmed", 4, lease=self._public_lease(lease))
+            if time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
-        still = self.process_identity(pid)
-        if still is not None and still.get("createTime") == expected:
+        if current.get("status") != "exited":
             trace = self.append_trace(self._trace(
                 lease, owner, session, lease.get("service"), lease.get("port"), pid,
                 "stop", "failed", "stop-failed", exception_type="StopFailed",
@@ -1234,22 +1258,29 @@ class AgentPortLease:
         ))
         return result(True, lease=self._public_lease(lease), traceId=trace["traceId"], stoppedPid=pid)
 
-    def stop(self, owner, session, lease_id, expected_generation=None):
+    def stop(self, owner, session, lease_id, expected_generation=None, *, expected_snapshot=None):
         try:
             with self.allocation_lock():
                 lease = self._require_owned(lease_id, owner, session)
                 stale = self._check_expected_generation(lease, expected_generation)
                 if stale is not None:
                     return stale
+                if expected_snapshot is not None:
+                    fields = ("leaseId", "generation", "bootTicks", "taskId", "service", "port",
+                              "pid", "processCreateTime", "processExe")
+                    if any(lease.get(k) != expected_snapshot.get(k) for k in fields):
+                        return result(False, "lease-changed", 3, lease=self._public_lease(lease))
                 return self._stop_locked(lease, owner, session)
         except LeaseError as exc:
             return result(False, exc.cause, exc.exit_code)
 
-    def close(self, owner, session, lease_id, expected_generation=None):
-        stopped = self.stop(owner, session, lease_id, expected_generation=expected_generation)
-        if not stopped["ok"] and stopped.get("cause") not in {"process-missing"}:
+    def close(self, owner, session, lease_id, expected_generation=None, *, expected_snapshot=None):
+        stopped = self.stop(owner, session, lease_id, expected_generation=expected_generation,
+                            expected_snapshot=expected_snapshot)
+        if not stopped["ok"]:
             return stopped
-        released = self.release(owner, session, lease_id, expected_generation=expected_generation)
+        generation = stopped["lease"].get("generation")
+        released = self.release(owner, session, lease_id, expected_generation=generation)
         released["stopped"] = stopped
         return released
 
@@ -1330,6 +1361,9 @@ class AgentPortLease:
                 return stale
             if lease.get("state") != "reserved":
                 return result(False, "lease-not-reserved", 3, lease=self._public_lease(lease))
+            boot = self._current_boot_ticks()
+            if not boot or not lease.get("bootTicks") or not self._same_boot(lease["bootTicks"], boot):
+                return result(False, "boot-unverified", 3, lease=self._public_lease(lease))
             snap_gen = lease.get("generation")
             port = int(lease["port"])
             url = self._health_url(health_url, port)
@@ -1400,7 +1434,8 @@ class AgentPortLease:
         identity = self.process_identity(proc.pid)
         with self.allocation_lock():
             lease = self.load_lease(lease_id)
-            if self._owned(lease, owner, session) and lease.get("generation") == snap_gen:
+            if (self._owned(lease, owner, session) and lease.get("generation") == snap_gen
+                    and lease.get("state") == "starting" and not lease.get("pid")):
                 lease["pid"] = int(proc.pid)
                 lease["processCreateTime"] = None if identity is None else identity.get("createTime")
                 lease["processExe"] = None if identity is None else identity.get("exe")
@@ -1409,28 +1444,37 @@ class AgentPortLease:
                 lease["logPath"] = "var/agent-port-lease/logs/" + lease["leaseId"] + ".log"
                 self.save_lease(lease)
         probe = self._wait_healthy(proc, url, float(health_timeout), lease_id)
-        if probe.get("ok") and os.name == "nt":
+        child_receipt = None
+        if os.name == "nt" and proc.poll() is None:
             complete, observed_owners = self._inspect_listeners(port)
-            if not complete:
-                probe = {
-                    "ok": False,
-                    "cause": "listener-ownership-unproven",
-                    "exceptionType": "ListenerProbeIncomplete",
-                    "httpStatus": probe.get("httpStatus"),
-                }
-            elif observed_owners:
-                owned_pids = {int(proc.pid)}
-                if not all(p in owned_pids for p in observed_owners):
-                    owned_pids = self._owned_pid_tree(
-                        proc.pid, None if identity is None else identity.get("createTime")
-                    )
-                if not all(p in owned_pids for p in observed_owners):
-                    probe = {
-                        "ok": False,
-                        "cause": "foreign-port-hijack",
-                        "exceptionType": "ForeignListenerError",
-                        "httpStatus": probe.get("httpStatus"),
-                    }
+            # CPython's Windows venv redirector waits for a separate interpreter.
+            # Record the one listener while the original Popen is still live.
+            base = _norm_exe_path(getattr(sys, "_base_executable", None))
+            launcher = _norm_exe_path(sys.executable)
+            if (complete and len(observed_owners) == 1 and observed_owners[0] != proc.pid
+                    and sys.prefix != sys.base_prefix and base and base != launcher
+                    and identity and identity.get("exe") == launcher
+                    and _norm_exe_path(expanded[0]) == launcher):
+                issued = self.issue_launch_receipt(owner, session, proc, port, lease["service"],
+                                                   task_id=lease.get("taskId") or lease_id,
+                                                   listener_pid=observed_owners[0])
+                candidate = issued.get("receipt") or {}
+                if (issued["ok"] and candidate.get("exe")
+                        and candidate["launcherPidStart"] == identity.get("createTime")
+                        and candidate["pid"] in self._owned_pid_tree(proc.pid, identity["createTime"], direct_only=True)):
+                    try:
+                        # Windows reports the resolved image path. The venv's
+                        # interpreter path may reach the same file via a junction.
+                        if os.path.samefile(candidate["exe"], base):
+                            child_receipt = candidate
+                    except OSError:
+                        pass  # No file identity means no delegated stop.
+            if probe["ok"] and (not complete or not observed_owners or not identity):
+                probe.update(ok=False, cause="listener-ownership-unproven", exceptionType="ListenerProbeIncomplete")
+            elif probe["ok"] and not child_receipt and set(observed_owners) != {int(proc.pid)}:
+                probe.update(ok=False, cause="foreign-port-hijack", exceptionType="ForeignListenerError")
+        elif os.name == "nt" and probe["ok"]:
+            probe.update(ok=False, cause="process-missing", exceptionType="ProcessExited")
         if proc.poll() is None:
             # Lease stop uses pid plus create time. Drop this handle so the
             # starter can exit without reaping a server that is still in use.
@@ -1442,12 +1486,18 @@ class AgentPortLease:
                 raise LeaseError("owner-mismatch", 3)
             stale_after = self._check_expected_generation(lease, expected_generation)
             if stale_after is not None or lease.get("generation") != snap_gen:
-                if identity is not None and identity.get("createTime") is not None:
-                    live_now = self.process_identity(proc.pid)
-                    if live_now is not None and live_now.get("createTime") == identity.get("createTime"):
-                        self.kill_process(proc.pid)
-                return result(False, "stale-generation", 3, lease=self._public_lease(lease))
-            end_status = "ok" if probe["ok"] else "failed"
+                # The PID may now be in use by a different task. Keep the original
+                # launch evidence, never target a stale PID or a replacement lease.
+                return result(False, "stale-generation", 3, lease=self._public_lease(lease),
+                              cleanup="HOLD", launchPid=proc.pid)
+            if lease.get("state") != "starting" or lease.get("pid") != proc.pid:
+                return result(False, "lease-changed", 3, lease=self._public_lease(lease),
+                              cleanup="HOLD", launchPid=proc.pid)
+            if child_receipt:
+                lease.update(pid=child_receipt["pid"], processCreateTime=child_receipt["pidStart"],
+                             processExe=child_receipt["exe"], receiptId=child_receipt["receiptId"],
+                             launcherPid=child_receipt["launcherPid"],
+                             launcherPidStart=child_receipt["launcherPidStart"])
             lease["state"] = "running" if probe["ok"] else "failed"
             lease["cause"] = probe.get("cause")
             if not probe["ok"]:
@@ -1723,7 +1773,11 @@ class AgentPortLease:
                 continue
             if lease.get("state") not in ACTIVE_STATES or self.holds_port(lease):
                 continue
-            outcome = self.close(owner, session, lease["leaseId"], expected_generation=expected_generation)
+            # Expiry alone cannot authorize a stop. Recheck heartbeat and
+            # generation under the allocation lock before returning a vacancy.
+            generation = expected_generation if expected_generation is not None else lease.get("generation")
+            outcome = self.release(owner, session, lease["leaseId"], expired_only=True,
+                                   expected_generation=generation)
             (closed if outcome["ok"] else skipped).append({
                 "leaseId": lease["leaseId"],
                 "port": lease.get("port"),
@@ -2068,9 +2122,15 @@ class AgentPortLease:
                 if state not in ACTIVE_STATES:
                     continue
                 pid = lease.get("pid")
-                boot_mismatch = (lease.get("bootTicks") is not None
-                                 and not self._same_boot(lease.get("bootTicks"), cur_boot))
-                pid_dead = pid is not None and not self._same_process(pid, lease.get("processCreateTime"))
+                boot_mismatch = bool(cur_boot and lease.get("bootTicks")
+                                     and not self._same_boot(lease.get("bootTicks"), cur_boot))
+                if state == "starting" or (not pid and state != "reserved"):
+                    skipped.append({"leaseId": lease.get("leaseId"), "cause": "launch-unconfirmed"})
+                    continue
+                pid_dead = pid is not None and self._probe_process(pid).get("status") == "exited"
+                if pid is not None and not pid_dead:
+                    skipped.append({"leaseId": lease.get("leaseId"), "cause": "owner-live-or-unverified"})
+                    continue
                 ttl_expired = not self.holds_port(lease, now)
                 if not (boot_mismatch or pid_dead or ttl_expired):
                     continue
@@ -2080,21 +2140,19 @@ class AgentPortLease:
                         skipped.append({"leaseId": lease.get("leaseId"), "cause": "stale-generation"})
                         continue
                 port = lease.get("port")
-                if port is not None:
-                    owner_overridden = "listen_owner" in self.__dict__ and "listen_owners" not in self.__dict__
-                    live_owners = (
-                        [x for x in [self.listen_owner(int(port))] if x is not None]
-                        if owner_overridden
-                        else self.listen_owners(int(port))
-                    )
-                    if live_owners:
-                        quarantined.append({
-                            "leaseId": lease.get("leaseId"),
-                            "port": port,
-                            "occupantPids": live_owners,
-                            "cause": "occupied-foreign",
-                        })
-                        continue
+                if type(port) is not int or not 1 <= port <= 65535 or port in PROTECTED_PORTS:
+                    skipped.append({"leaseId": lease.get("leaseId"), "cause": "invalid-or-protected-port"})
+                    continue
+                if lease.get("launcherPid") and self._probe_process(lease["launcherPid"]).get("status") != "exited":
+                    skipped.append({"leaseId": lease.get("leaseId"), "cause": "launcher-exit-unconfirmed"})
+                    continue
+                complete, live_owners = self._inspect_listeners(port)
+                if not complete or live_owners or not self.port_bindable(port):
+                    quarantined.append({
+                        "leaseId": lease.get("leaseId"), "port": port, "occupantPids": live_owners,
+                        "cause": "occupied-foreign" if live_owners else "port-release-unconfirmed",
+                    })
+                    continue
                 lease["state"] = "released"
                 lease["pid"] = None
                 lease["killAllowed"] = False
@@ -2120,8 +2178,8 @@ class AgentPortLease:
             lease = self._require_owned(snapshot["leaseId"], owner, session)
             if snapshot.get("state") not in {"running", "unhealthy"}:
                 raise LeaseError("lease-changed", 3)
-            identity_fields = ("leaseId", "owner", "session", "service", "port",
-                               "processCreateTime")
+            identity_fields = ("leaseId", "owner", "session", "service", "port", "taskId",
+                               "generation", "bootTicks", "processCreateTime", "processExe")
             if any(lease.get(key) != snapshot.get(key) for key in identity_fields):
                 raise LeaseError("lease-changed", 3)
             if lease.get("state") in {"running", "unhealthy"}:
@@ -2151,11 +2209,11 @@ class AgentPortLease:
         error = None
         cause = "cleanup-unconfirmed"
         try:
-            closed = self.close(owner, session, snapshot["leaseId"])
+            closed = self.close(owner, session, snapshot["leaseId"], expected_snapshot=snapshot)
             if isinstance(closed, dict) and closed.get("ok") is True:
                 returned = closed.get("lease")
                 current = self._require_owned(snapshot["leaseId"], owner, session)
-                fields = ("leaseId", "owner", "session", "service", "port")
+                fields = ("leaseId", "owner", "session", "service", "port", "generation", "bootTicks", "taskId")
                 if (isinstance(returned, dict)
                         and returned.get("state") == current.get("state") == "released"
                         and "pid" in returned and "pid" in current
@@ -2218,29 +2276,37 @@ class AgentPortLease:
                     break
                 continue
             lease_id = acquired["lease"]["leaseId"]
+            generation = acquired["lease"]["generation"]
             try:
                 started = self.start(
                     owner, session, lease_id, argv, health_url=health_url,
-                    health_timeout=health_timeout, cwd=cwd,
+                    health_timeout=health_timeout, cwd=cwd, expected_generation=generation,
                 )
             except LeaseError as exc:
-                self.release(owner, session, lease_id)
-                return result(False, exc.cause, exc.exit_code, attempts=attempt_rows, kept=False)
+                returned = self.release(owner, session, lease_id, expected_generation=generation)
+                return result(False, exc.cause, exc.exit_code, attempts=attempt_rows, kept=False,
+                              cleanup="RELEASED" if returned["ok"] else "HOLD", lease=returned.get("lease"))
             started["attempt"] = number
             started["phase"] = "health.check"
             started["skipped"] = acquired.get("skipped")
             attempt_rows.append(started)
             last = started
             if not started["ok"]:
-                self.release(owner, session, lease_id)
+                returned = self.release(owner, session, lease_id, expected_generation=generation)
+                if not returned["ok"]:
+                    return result(False, started.get("cause"), 4, attempts=attempt_rows, kept=False,
+                                  cleanup="HOLD", cleanupCause=returned.get("cause"), lease=returned.get("lease"))
                 if started.get("cause") in RETRYABLE and number < attempts:
                     continue
                 break
             snapshot = self._require_owned(lease_id, owner, session)
+            if (snapshot.get("generation") != generation
+                    or snapshot.get("pid") != started["lease"].get("pid")):
+                return result(False, "lease-changed", 3, attempts=attempt_rows, cleanup="HOLD", kept=False)
             try:
                 verified = self.verify(
                     owner, session, lease_id, argv=verify_argv, health_url=health_url,
-                    timeout=verify_timeout,
+                    timeout=verify_timeout, expected_generation=generation,
                 )
             except BaseException as exc:
                 try:
@@ -2259,13 +2325,12 @@ class AgentPortLease:
             attempt_rows.append(verified)
             last = verified
             if not verified["ok"]:
-                cleanup_snapshot = self._require_owned(lease_id, owner, session)
-                closed = self._close_for_retry(owner, session, cleanup_snapshot)
+                closed = self._close_for_retry(owner, session, snapshot)
                 if not closed["ok"]:
                     return result(
                         False, closed.get("cause"), closed.get("exitCode", 4),
                         attempts=attempt_rows, kept=False, lease=closed.get("lease"),
-                        cleanupCause=closed.get("cleanupCause"),
+                        cleanup="HOLD", cleanupCause=closed.get("cleanupCause"),
                         cleanupRecorded=closed.get("cleanupRecorded"),
                     )
                 if number < attempts:
@@ -2274,17 +2339,19 @@ class AgentPortLease:
             if keep:
                 return result(
                     True, lease=self.load_public(owner, session, lease_id),
-                    attempts=attempt_rows, kept=True, traceId=verified.get("traceId"),
+                    attempts=attempt_rows, kept=True, cleanup="RETAINED", traceId=verified.get("traceId"),
                 )
-            closed = self.close(owner, session, lease_id)
+            closed = self.close(owner, session, lease_id, expected_snapshot=snapshot)
             return result(
                 closed["ok"], None if closed["ok"] else closed.get("cause"),
                 0 if closed["ok"] else closed.get("exitCode", 4),
                 attempts=attempt_rows, kept=False, lease=closed.get("lease"),
+                cleanup="RELEASED" if closed["ok"] else "HOLD",
                 traceId=verified.get("traceId"),
             )
         cause = None if last is None else last.get("cause")
-        return result(False, cause or "retries-exhausted", 4, attempts=attempt_rows, kept=False)
+        return result(False, cause or "retries-exhausted", 4, attempts=attempt_rows, kept=False,
+                      cleanup="RELEASED" if any(r.get("phase") == "health.check" for r in attempt_rows) else "RETAINED")
 
     def load_public(self, owner, session, lease_id):
         return self._public_lease(self._require_owned(lease_id, owner, session))

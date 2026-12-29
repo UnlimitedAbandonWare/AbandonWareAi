@@ -1,7 +1,10 @@
-"""Interrupted run ownership, using temporary leases and no real processes."""
+"""Interrupted runs and owner-fenced release with temporary leases."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import io
+import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -234,6 +237,8 @@ class RunCleanupPendingTest(unittest.TestCase):
                 self.assertEqual(ok, outcome["ok"])
                 self.assertFalse(outcome["kept"])
                 close.assert_called_once()
+                self.assertEqual(98765, close.call_args.kwargs["expected_snapshot"]["pid"])
+                self.assertTrue(close.call_args.kwargs["expected_snapshot"]["generation"])
         self.kill_process.assert_not_called()
         self.popen.assert_not_called()
 
@@ -251,7 +256,7 @@ class RunCleanupPendingTest(unittest.TestCase):
         self.process_identity.assert_not_called()
         return outcome, start.call_count, verify.call_count, close.call_count, stderr.getvalue()
 
-    def released_close(self, owner, session, lease_id):
+    def released_close(self, owner, session, lease_id, **fence):
         lease = self.rt._require_owned(lease_id, owner, session)
         lease.update(state="released", pid=None, killAllowed=False, endedAt=APL.iso(APL.utc_now()))
         self.rt.save_lease(lease)
@@ -267,7 +272,7 @@ class RunCleanupPendingTest(unittest.TestCase):
 
     def test_close_false_blocks_same_run_and_future_duplicate(self):
         outcome, starts, verifies, closes, _ = self.failed_verify_run(
-            lambda *args: APL.result(False, "stop-failed"))
+            lambda *args, **fence: APL.result(False, "stop-failed"))
         self.assertFalse(outcome["ok"])
         self.assertEqual("cleanup-pending", outcome["cause"])
         self.assertEqual((1, 1, 1), (starts, verifies, closes))
@@ -285,13 +290,13 @@ class RunCleanupPendingTest(unittest.TestCase):
         for index, closed in enumerate(results):
             with self.subTest(result=index):
                 self.rt.store = self.rt.root / str(index)
-                outcome, starts, verifies, closes, _ = self.failed_verify_run(lambda *args: closed)
+                outcome, starts, verifies, closes, _ = self.failed_verify_run(lambda *args, **fence: closed)
                 self.assertEqual((1, 1, 1), (starts, verifies, closes))
                 self.assertFalse(outcome["ok"])
                 self.assertEqual("cleanup_pending", self.rt.list_leases()[0]["state"])
         self.rt.store = self.rt.root / "incoherent"
 
-        def incoherent(*args):
+        def incoherent(*args, **fence):
             public = self.rt._public_lease(self.rt.list_leases()[0])
             public.update(state="released", pid=None)
             return APL.result(True, lease=public)
@@ -326,7 +331,7 @@ class RunCleanupPendingTest(unittest.TestCase):
                     self.rt.store = self.rt.root / (state + str(raises))
                     error = RuntimeError("private partial close")
 
-                    def partial(owner, session, lease_id):
+                    def partial(owner, session, lease_id, **fence):
                         lease = self.rt._require_owned(lease_id, owner, session)
                         lease.update(state=state, pid=None, killAllowed=False,
                                      endedAt=APL.iso(APL.utc_now()))
@@ -359,7 +364,7 @@ class RunCleanupPendingTest(unittest.TestCase):
                     self.assertEqual("cleanup-pending", blocked["cause"])
 
     def test_save_failure_after_close_false_still_blocks_this_run(self):
-        def fail_record(*args):
+        def fail_record(*args, **fence):
             self.rt.save_lease = mock.Mock(side_effect=OSError("private write failure"))
             return APL.result(False, "stop-failed")
 
@@ -378,7 +383,7 @@ class RunCleanupPendingTest(unittest.TestCase):
                 error = RuntimeError("original close exception")
                 original_save, original_trace = self.rt.save_lease, self.rt.append_trace
 
-                def fail_close(*args):
+                def fail_close(*args, **fence):
                     if mode == "trace":
                         self.rt.append_trace = mock.Mock(side_effect=OSError("private trace failure"))
                     else:
@@ -410,7 +415,7 @@ class RunCleanupPendingTest(unittest.TestCase):
                 self.rt.store = self.rt.root / field
                 error = RuntimeError("close failed")
 
-                def changed(*args):
+                def changed(*args, **fence):
                     lease = self.rt.list_leases()[0]
                     lease[field] = value
                     self.rt.save_lease(lease)
@@ -434,7 +439,7 @@ class RunCleanupPendingTest(unittest.TestCase):
             with self.subTest(missing=missing):
                 self.rt.store = self.rt.root / missing
 
-                def ambiguous(owner, session, lease_id):
+                def ambiguous(owner, session, lease_id, **fence):
                     closed = self.released_close(owner, session, lease_id)
                     if missing == "returned":
                         closed["lease"].pop("pid")
@@ -452,11 +457,162 @@ class RunCleanupPendingTest(unittest.TestCase):
 
     def test_malformed_close_reason_returns_failure_without_retry(self):
         outcome, starts, verifies, closes, diagnostic = self.failed_verify_run(
-            lambda *args: APL.result(False, {"unknown": "fixture"}))
+            lambda *args, **fence: APL.result(False, {"unknown": "fixture"}))
         self.assertFalse(outcome["ok"])
         self.assertEqual((1, 1, 1), (starts, verifies, closes))
         self.assertEqual("cleanup-failed", outcome["cleanupCause"])
         self.assertEqual("", diagnostic)
+
+
+class ReleaseFenceTest(unittest.TestCase):
+    """Only use fixture leases and dynamically selected loopback ports."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.rt = APL.AgentPortLease(Path(temp.name))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        row = self.rt.acquire("fixture", "run-one", "loopback", port=self.port)
+        self.assertTrue(row["ok"], row.get("cause"))
+        self.args = ("fixture", "run-one", row["lease"]["leaseId"])
+        self.lease = self.rt.load_lease(self.args[2])
+        self.gen = self.lease["generation"]
+
+    def test_shared_listener_blocks_normal_return_until_bindable(self):
+        with socket.socket() as other:
+            other.bind(("127.0.0.1", self.port))
+            other.listen()
+            result = self.rt.close(*self.args, expected_generation=self.gen)
+            self.assertFalse(result["ok"])
+            self.assertEqual("port-release-unconfirmed", result["cause"])
+            self.assertEqual("stopped", self.rt.load_lease(self.args[2])["state"])
+            self.assertEqual(self.port, other.getsockname()[1])
+        self.assertTrue(self.rt.close(*self.args, expected_generation=self.gen)["ok"])
+
+    def test_expiry_cannot_authorize_stopping_live_or_unknown_work(self):
+        self.lease.update(state="running", pid=90215, processCreateTime=93, killAllowed=True,
+                          expiresAt="2001-01-01T00:00:00+00:00")
+        for status in ("alive", "unknown"):
+            self.rt.save_lease(self.lease)
+            with self.subTest(status=status), \
+                    mock.patch.object(self.rt, "_probe_process", return_value={"status": status, "createTime": 93}), \
+                    mock.patch.object(self.rt, "listen_owners", return_value=[]), \
+                    mock.patch.object(self.rt, "close", return_value={"ok": False}) as close:
+                self.assertEqual([], self.rt.reap("fixture", "run-one")["closed"])
+                self.assertEqual([], self.rt.reap_stale()["reaped"])
+                close.assert_not_called()
+                self.assertEqual(self.lease, self.rt.load_lease(self.args[2]))
+
+    def test_stale_reap_requires_bind_even_without_a_listener(self):
+        self.lease.update(expiresAt="2001-01-01T00:00:00+00:00")
+        self.rt.save_lease(self.lease)
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", self.port))
+            self.assertEqual([], self.rt.reap_stale()["reaped"])
+            self.assertEqual("reserved", self.rt.load_lease(self.args[2])["state"])
+        self.assertEqual(1, len(self.rt.reap_stale()["reaped"]))
+        self.assertEqual([], self.rt.reap_stale()["reaped"])
+
+    def test_exclusive_bind_is_held_through_save_and_released_on_error(self):
+        self.rt.stop(*self.args)
+        def fail_save(row):
+            self.assertEqual("released", row["state"])
+            self.assertFalse(self.rt.port_bindable(self.port))
+            raise OSError("fixture write failure")
+        with mock.patch.object(self.rt, "save_lease", side_effect=fail_save):
+            with self.assertRaisesRegex(OSError, "fixture write failure"):
+                self.rt.release(*self.args)
+        self.assertTrue(self.rt.port_bindable(self.port))
+        self.assertEqual("stopped", self.rt.load_lease(self.args[2])["state"])
+
+    def test_failed_with_pid_or_starting_without_pid_cannot_release(self):
+        for state, pid in (("failed", 90215), ("starting", None), ("running", None)):
+            self.lease.update(state=state, pid=pid)
+            self.rt.save_lease(self.lease)
+            with self.subTest(state=state):
+                self.assertFalse(self.rt.release(*self.args)["ok"])
+                self.assertEqual(self.lease, self.rt.load_lease(self.args[2]))
+                if pid is None:
+                    self.assertFalse(self.rt.close(*self.args)["ok"])
+
+    def test_mismatched_boot_never_stops_or_probes_a_reused_pid(self):
+        self.lease.update(state="running", pid=90215, processCreateTime=93, killAllowed=True)
+        self.rt.save_lease(self.lease)
+        self.rt._boot_ticks_override = self.lease["bootTicks"] + 600
+        with mock.patch.object(self.rt, "_probe_process", return_value={"status": "exited"}) as probe:
+            self.assertFalse(self.rt.close(*self.args)["ok"])
+            probe.assert_not_called()
+        self.assertEqual(self.lease, self.rt.load_lease(self.args[2]))
+
+    def test_post_stop_unknown_never_means_exited(self):
+        self.lease.update(state="running", pid=90215, processCreateTime=93, killAllowed=True)
+        self.rt.save_lease(self.lease)
+        alive = {"status": "alive", "createTime": 93}
+        with mock.patch.object(self.rt, "_probe_process", side_effect=[alive, alive, {"status": "unknown"}]), \
+                mock.patch.object(self.rt, "_inspect_listeners", return_value=(True, [90215])), \
+                mock.patch.object(self.rt, "_owned_pid_tree", return_value={90215}), \
+                mock.patch.object(self.rt, "_terminate_verified_tree_win32", return_value="terminated-handle"), \
+                mock.patch.object(self.rt, "kill_process"):
+            self.assertFalse(self.rt.close(*self.args)["ok"])
+        self.assertEqual(self.lease, self.rt.load_lease(self.args[2]))
+
+    def test_foreign_descendant_cannot_authorize_termination(self):
+        self.lease.update(state="running", pid=90215, processCreateTime=93, killAllowed=True)
+        self.rt.save_lease(self.lease)
+        alive = {"status": "alive", "createTime": 93}
+        with mock.patch.object(self.rt, "_probe_process", return_value=alive), \
+                mock.patch.object(self.rt, "_inspect_listeners", return_value=(True, [90216])), \
+                mock.patch.object(self.rt, "_owned_pid_tree", return_value={90215, 90216}), \
+                mock.patch.object(self.rt, "_terminate_verified_tree_win32") as native, \
+                mock.patch.object(self.rt, "kill_process") as kill, \
+                mock.patch.object(self.rt, "process_identity", return_value=None):
+            self.assertFalse(self.rt.close(*self.args)["ok"])
+            native.assert_not_called()
+            kill.assert_not_called()
+
+    def test_concurrent_reconciler_and_duplicate_close_write_once(self):
+        self.rt.stop(*self.args)
+        gate = threading.Barrier(2)
+        def perform(reconcile):
+            gate.wait(timeout=5)
+            if reconcile:
+                return self.rt.release(*self.args, expired_only=True, expected_generation=self.gen)
+            return self.rt.close(*self.args, expected_generation=self.gen)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            owner, cleanup = list(pool.map(perform, (False, True)))
+        self.assertTrue(owner["ok"])
+        self.assertTrue(cleanup["ok"] or cleanup.get("cause") == "already-released")
+        self.assertFalse(self.rt.release(*self.args, expired_only=True, expected_generation=self.gen)["ok"])
+        self.assertTrue(self.rt.close(*self.args)["ok"])
+        phases = [row["phase"] for row in self.rt.read_traces()]
+        self.assertEqual(1, phases.count("release"))
+        self.assertEqual(1, phases.count("stop"))
+        self.assertEqual("released", self.rt.load_lease(self.args[2])["state"])
+
+    def test_generation_and_process_replacement_inside_verify_are_held(self):
+        for field, changed in (("generation", "next"), ("pid", 90216), ("processCreateTime", 94)):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as td:
+                manager = APL.AgentPortLease(Path(td))
+                def start(owner, session, key, *args, **kwargs):
+                    row = manager.load_lease(key)
+                    row.update(state="running", pid=90215, processCreateTime=93, killAllowed=True)
+                    manager.save_lease(row)
+                    return APL.result(True, lease=manager._public_lease(row))
+                def verify(owner, session, key, **kwargs):
+                    row = manager.load_lease(key)
+                    row[field] = changed
+                    manager.save_lease(row)
+                    return APL.result(True)
+                with mock.patch.object(manager, "start", side_effect=start), \
+                        mock.patch.object(manager, "verify", side_effect=verify), \
+                        mock.patch.object(manager, "_probe_process", return_value={"status": "exited"}) as probe:
+                    out = manager.run("fixture", "run-two", "loopback", ["mock"],
+                                      port_range=(self.port, self.port), attempts=1)
+                    self.assertFalse(out["ok"])
+                    probe.assert_not_called()
+                self.assertEqual("running", manager.list_leases()[0]["state"])
 
 if __name__ == "__main__":
     unittest.main()
