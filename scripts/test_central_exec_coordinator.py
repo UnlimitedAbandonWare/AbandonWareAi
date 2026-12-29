@@ -473,6 +473,30 @@ class CentralExecCoordinatorTests(unittest.TestCase):
             self.assertEqual(self.body(proc)["reason"],
                              "target-path-invalid")
 
+    def test_design_ticket_reservation_is_atomic_and_ends_with_port_authority(self):
+        for worker in ('style', 'other'):
+            self.assertEqual(self.run_cli('enqueue-verify', '--worker', worker).returncode, 0)
+        auth = self.run_cli('acquire-port-auth', '--worker', 'cycle', '--role', 'coordinator',
+                            '--pid', str(os.getpid()), '--fence-writers')
+        self.assertEqual(auth.returncode, 0)
+        store = coord.Store(Path(self.store))
+        style, other = store.load()['verifyQueue']
+        resolve = ('resolve-verify', '--role', 'coordinator', '--verdict', 'failed')
+        self.assertFalse(coord.reserve_rollout_tickets(store, 'wrong', [style]))
+        self.assertTrue(coord.reserve_rollout_tickets(store, 'cycle', [style]))
+        refresh = self.run_cli('acquire-port-auth', '--worker', 'cycle', '--role', 'coordinator',
+                               '--pid', str(os.getpid()), '--fence-writers')
+        self.assertEqual(self.body(refresh)['reason'], 'ticket-in-rollout')
+        self.assertEqual(self.run_cli(*resolve, '--ticket', other['id']).returncode, 0)
+        for command in (resolve, (*resolve, '--ticket', style['id']),
+                        ('reconcile-verify', '--role', 'coordinator', '--ticket', style['id'])):
+            self.assertEqual(self.body(self.run_cli(*command))['reason'], 'ticket-in-rollout')
+        self.assertEqual(self.run_cli('release-port-auth', '--worker', 'cycle').returncode, 0)
+        self.assertEqual(self.run_cli(*resolve, '--ticket', style['id']).returncode, 0)
+        self.assertEqual(self.run_cli('acquire-port-auth', '--worker', 'cycle', '--role', 'coordinator',
+                                      '--pid', str(os.getpid()), '--fence-writers').returncode, 0)
+        self.assertFalse(coord.reserve_rollout_tickets(store, 'cycle', [style]))
+
     def test_resolve_verify_requires_coordinator_and_drains_pending(self):
         self.run_cli("enqueue-verify", "--worker", "w1", "--note", "chat fix")
         self.run_cli("enqueue-verify", "--worker", "w2", "--note", "rag fix")

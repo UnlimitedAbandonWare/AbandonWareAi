@@ -48,6 +48,106 @@ class StaticReleaseTest(unittest.TestCase):
         self.intent = {'path': self.path, 'before': digest(self.before),
                        'after': digest(self.after), 'baseJarSha256': base_sha}
 
+    def design_fixture(self):
+        template = 'main/resources/templates/chat-ui.html'
+        self.html = self.root / template
+        self.html.parent.mkdir(parents=True)
+        body = (b'<link href="/css/chat-workspace.css?v=1" rel="stylesheet">'
+                b'<details class="rag-intro__details"><summary>Intro</summary><p>Old</p></details>'
+                b'<a href="/portfolio">Link</a>')
+        self.content = body.replace(b'Old', b'New')
+        self.html.write_bytes(self.content)
+        temp = self.root / 'repacked.jar'
+        with ZipFile(self.base) as before:
+            static.write_archive(before, temp, {static.TEMPLATE: body})
+        self.pin = static.digest(temp)
+        self.enterContext(patch.object(static, 'incumbent', return_value=(self.pin, temp)))
+        self.ticket = {'id': 't1', 'state': 'pending',
+                       'postimages': {self.path: digest(self.after), template: digest(self.content)},
+                       'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                      'runId': 'fixture-run', 'taskId': None}}
+        return template
+
+    def test_completed_design_ticket_binds_both_inputs_and_protects_unrelated_entries(self):
+        template = self.design_fixture()
+        intent = static.ticket_intent(self.root, self.ticket, self.pin)
+        self.assertEqual(static.postimages(intent), self.ticket['postimages'])
+        self.assertEqual(set(static.prepare(self.root, self.root / 'out.jar', intent, 'demo')['changedEntries']),
+                         {self.entry, self.meta, static.TEMPLATE})
+        ctx = {'cfg': {'static_overlay': intent, 'root': self.root}, 'verify_tickets': [self.ticket]}
+        self.assertEqual(cycle.matching_verify_tickets(ctx), ['t1'])
+        self.assertTrue(cycle.conflicting_writer(ctx, {'paths': [template]}))
+        self.assertFalse(cycle.conflicting_writer(ctx, {'paths': ['main/java/Engine.java']}))
+        self.html.write_bytes(b'changed')
+        self.assertEqual(cycle.matching_verify_tickets(ctx), [])
+        with self.assertRaises(static.StaticReleaseError):
+            static.prepare(self.root, self.root / 'out2.jar', intent, 'demo')
+
+    def test_design_rejects_unexpected_library_delta_before_publishing_archive(self):
+        self.design_fixture()
+        intent = static.ticket_intent(self.root, self.ticket, self.pin)
+        output = self.root / 'design.jar'
+        write = static.write_archive
+
+        def inject_library_change(before, path, replacements):
+            write(before, path, {**replacements, 'BOOT-INF/lib/sandbox.jar': b'unreviewed'})
+
+        with patch.object(static, 'write_archive', side_effect=inject_library_change):
+            with self.assertRaisesRegex(static.StaticReleaseError, 'static-overlay-unexpected-archive-delta'):
+                static.prepare(self.root, output, intent, 'demo')
+        self.assertFalse(output.exists())
+        self.assertFalse(output.with_suffix('.tmp').exists())
+
+    def test_design_scope_rejects_active_markup_link_loss_and_mixed_api(self):
+        template = self.design_fixture()
+        for bad in (b'<script>x</script>', b'<img onerror=x>', b'[[expression]]', b'{{unsafe}}'):
+            with self.subTest(bad=bad), self.assertRaises(static.StaticReleaseError):
+                static.verify_intro(self.content, self.content.replace(b'New', bad))
+        with self.assertRaises(static.StaticReleaseError):
+            static.verify_intro(self.content, self.content.replace(b'/portfolio', b'/other'))
+        for changes in ({'state': 'resolved'}, {'completion': None},
+                        {'paths': [self.path, template, 'main/java/A.java']},
+                        {'postimages': {self.path: digest(self.after), 'main/java/A.java': 'f'*64}},
+                        {'postimages': {template: digest(self.content)}}):
+            with self.subTest(change=changes), self.assertRaises(static.StaticReleaseError):
+                static.ticket_intent(self.root, {**self.ticket, **changes}, self.pin)
+
+    def test_preflight_cancels_on_unknown_state_or_pending_transaction(self):
+        self.design_fixture()
+        runtime = self.selection.parent
+        selected = json.loads(self.selection.read_bytes())
+        selected['pid'] = 42
+        cycle.save_json(self.selection, selected)
+        tx = {'phase': 'complete', 'release': selected['release'], 'pid': 42}
+        cycle.save_json(runtime/'transaction.json', tx)
+        state = self.root/'var/chat-vibe-refresh/automatic/state.json'
+        cfg = {'root': self.root, 'design_ticket': 't1', 'expected_incumbent_sha256': self.pin}
+        with patch.object(cycle, 'coord', return_value=({'verifyQueue': [self.ticket]}, 0)):
+            ctx = {'steps': [], 'cfg': cfg.copy()}
+            cycle.bind_design_ticket(ctx)
+            self.assertEqual(ctx['cfg']['tickets'], ['t1'])
+            self.assertEqual(ctx['cfg']['expected_packaged_sha'], auto.snapshot_digest(self.ticket['postimages']))
+            idle = {'target': 'main', 'baseline': {}}
+            for doc in ({}, {**idle, 'pendingAttempt': {'id': 'other'}},
+                        {**idle, 'pendingAttempt': []}, {**idle, 'pinnedRelease': {'hash': 'unknown'}}):
+                cycle.save_json(state, doc)
+                with self.assertRaises(cycle.CycleAbort):
+                    cycle.bind_design_ticket({'steps': [], 'cfg': cfg.copy(), 'classification': None})
+            state.unlink()
+            cycle.save_json(runtime/'transaction.json', {**tx, 'phase': 'verified-candidate'})
+            with self.assertRaises(cycle.CycleAbort):
+                cycle.bind_design_ticket({'steps': [], 'cfg': cfg.copy(), 'classification': None})
+
+    def test_design_ticket_requires_native_main_and_pinned_incumbent(self):
+        parser = cycle.build_parser()
+        argv = ['--target', 'main', '--role', 'coordinator', '--design-ticket', 't1',
+                '--expected-incumbent-sha256', self.intent['baseJarSha256']]
+        self.assertEqual(cycle.build_config(cycle.validated_args(parser, argv))['design_ticket'], 't1')
+        for extra in (['--verify-only'], ['--store', 'other'], ['--test', 'A'], ['--prepare-only'],
+                      ['--target', 'dev'], ['--role', 'worker'], ['--ticket', 'other']):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit):
+                cycle.validated_args(parser, argv + extra)
+
     def test_only_stylesheet_and_build_stamp_change(self):
         jar = self.root / 'candidate.jar'
         proof = static.prepare(self.root, jar, self.intent, 'static-fixture')

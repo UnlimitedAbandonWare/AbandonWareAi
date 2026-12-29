@@ -457,16 +457,28 @@ function Start-RagOllama {
     param([int]$Port, [string]$RunDirectory, [int]$TimeoutSeconds)
     if (Test-RagOllama -Port $Port) { return }
     if ($null -ne (Get-RagPortOwner -Port $Port)) { throw 'ollama-port-conflict' }
-    $executable = Get-Command ollama.exe -ErrorAction SilentlyContinue
-    $file = if ($executable) { $executable.Source } else { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe' }
+    $desktopStore = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains 'E:\Ollama\program'
+    if ($desktopStore) {
+        $file = 'E:\Ollama\program\ollama.exe'
+        if (-not (Test-Path -LiteralPath 'E:\models\blobs' -PathType Container) -or
+            -not (Test-Path -LiteralPath 'E:\models\manifests' -PathType Container)) { throw 'ollama-model-store-missing' }
+    } else {
+        $executable = Get-Command ollama.exe -ErrorAction SilentlyContinue
+        $file = if ($executable) { $executable.Source } else { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe' }
+    }
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'ollama-executable-missing' }
+    $oldModels = $env:OLLAMA_MODELS
     $oldHost = $env:OLLAMA_HOST
     $launchAt = Get-Date
     try {
+        if ($desktopStore) { $env:OLLAMA_MODELS = 'E:\models' }
         $env:OLLAMA_HOST = "127.0.0.1:$Port"
         $child = Start-Process -FilePath $file -ArgumentList 'serve' -WorkingDirectory $script:RagRoot -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput (Join-Path $RunDirectory 'ollama.out.log') -RedirectStandardError (Join-Path $RunDirectory 'ollama.err.log')
-    } finally { $env:OLLAMA_HOST = $oldHost }
+    } finally {
+        $env:OLLAMA_HOST = $oldHost
+        if ($desktopStore) { $env:OLLAMA_MODELS = $oldModels }
+    }
     $identity = Get-AwxProcessIdentity -ProcessId $child.Id
     $deadline = (Get-Date).AddSeconds([Math]::Min($TimeoutSeconds,60))
     try {

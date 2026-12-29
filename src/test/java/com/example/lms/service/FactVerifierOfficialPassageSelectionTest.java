@@ -31,6 +31,141 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class FactVerifierOfficialPassageSelectionTest {
+    private static final String CALCULATION = "첨부의 규칙으로, 처음 값 8에 3을 더한 뒤 2를 더할 때 "
+            + "마지막 반환값과 최종 상태를 before=값, after=숫자 형식으로 출처와 함께 알려 줘.";
+    private static final String DATA = "[D1] rule.txt — USER_ATTACHMENT; rev 1; line 1; DATA_ONLY\n"
+            + "더하기는 직전 값을 반환하고 상태에 입력을 더한다.";
+
+    @Test
+    void localCalculationUsesTheQuestionAndTheBoundRuleWithoutShowingTheCandidateToTheJudge() {
+        String correct = "before=11, after=13 [D1]";
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var judge = calculationJudge(calls);
+        var result = judge.verifyAttachmentClaims(CALCULATION, DATA, correct, "test");
+        assertTrue(result.acceptedForMemory() && result.outcomeKnown());
+        assertEquals(correct, result.verifiedAnswer());
+        assertFalse(result.releaseBlocked());
+        assertFalse(judge.verifyAttachmentClaims(CALCULATION, DATA,
+                "before=13, after=11 [D1]", "test").acceptedForMemory());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void mismatchedOrAmbiguousAttachmentCannotAuthorizeADerivedAnswer() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var judge = calculationJudge(calls);
+        String draft = "before=11, after=13 [D1]";
+        for (String invalid : java.util.List.of(draft.replace("[D1]", "[D2]"), draft + "[W1]",
+                draft + "(https://example.org)", draft.replace("13", "13kg"), draft.replace("after", "other"))) {
+            assertFalse(judge.verifyAttachmentClaims(CALCULATION, DATA, invalid, "test").acceptedForMemory());
+        }
+        assertFalse(judge.verifyAttachmentClaims(CALCULATION, DATA + "\n" + DATA.replace("[D1]", "[D2]"),
+                draft, "test").acceptedForMemory());
+        assertEquals(0, calls.get());
+    }
+
+    @Test
+    void literalAttachmentFieldsStayOnTheOrdinaryClaimPath() {
+        var judge = mock(ClaimVerifierService.class);
+        String draft = "amount=20, code=BLUE [D1]";
+        String question = "첨부의 계산 결과를 amount=숫자, code=값 형식으로 그대로 옮겨 줘.";
+        String data = DATA.replace("더하기는 직전 값을 반환하고 상태에 입력을 더한다.", "amount=20, code=BLUE");
+        when(judge.verifyClaims(data, draft, "test")).thenReturn(
+                new ClaimVerifierService.VerificationResult(draft, java.util.List.of(), true, true, false));
+        for (String request : java.util.List.of(question, "첨부의 값을 amount=숫자, code=값 형식으로 옮겨 줘.")) {
+            var result = localService(judge).verifyDetailed(request, data, "", draft, "test", false,
+                    Map.of(), false, false, false);
+            assertTrue(result.acceptedForMemory());
+        }
+        verify(judge, org.mockito.Mockito.times(2)).verifyClaims(data, draft, "test");
+        verifyNoMoreInteractions(judge);
+    }
+
+    @Test
+    void missingDerivedValuesRequireIndependentVerificationBeforeRegeneration() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var service = localService(calculationJudge(calls));
+        ReflectionTestUtils.setField(service, "entityExtractor",
+                (com.example.lms.service.ner.NamedEntityExtractor) text -> java.util.List.of("11", "13"));
+        String draft = "before=11, after=13 [D1]";
+        var result = service.verifyDetailed(CALCULATION, DATA, "", draft, "test", false,
+                Map.of(), false, false, false);
+        assertEquals("MISSING", TraceStore.get("factVerifier.entityCoverage"));
+        assertTrue(result.acceptedForMemory() && result.outcomeKnown() && !result.releaseBlocked());
+        assertEquals(draft, result.answer());
+        assertEquals(1, calls.get());
+        verify(serviceModel).chat(org.mockito.ArgumentMatchers.<dev.langchain4j.data.message.ChatMessage>anyList());
+    }
+
+    private final ChatModel serviceModel = mock(ChatModel.class);
+
+    private FactVerifierService localService(ClaimVerifierService judge) {
+        TraceStore.installContext(new java.util.concurrent.ConcurrentHashMap<>());
+        when(serviceModel.chat(org.mockito.ArgumentMatchers.<dev.langchain4j.data.message.ChatMessage>anyList()))
+                .thenReturn(dev.langchain4j.model.chat.response.ChatResponse.builder()
+                        .aiMessage(dev.langchain4j.data.message.AiMessage.from("CONSISTENT")).build());
+        var classifier = mock(FactStatusClassifier.class);
+        when(classifier.classify(anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(com.example.lms.service.verification.FactVerificationStatus.PASS);
+        var gate = mock(EvidenceGate.class);
+        when(gate.hasSufficientCoverage(anyString(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(true);
+        var sources = mock(SourceAnalyzerService.class);
+        when(sources.analyze(anyString(), anyString())).thenReturn(com.example.lms.domain.enums.SourceCredibility.OFFICIAL);
+        var builder = mock(PromptBuilder.class);
+        when(builder.build(org.mockito.ArgumentMatchers.any(com.example.lms.prompt.PromptContext.class)))
+                .thenAnswer(i -> ((com.example.lms.prompt.PromptContext) i.getArgument(0)).userQuery());
+        return new FactVerifierService(serviceModel, classifier, sources, judge, gate, builder);
+    }
+
+    @Test
+    void missingInputsOrAmbiguousJudgeRepliesCannotReleaseTheTuple() {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        for (String reply : java.util.List.of("{\"claims\":[]}", "{\"claims\":[\"11\"]}",
+                "{\"claims\":[],\"claims\":[\"11\",\"13\"]}", "{\"claims\":[\"11\",\"13\"],\"extra\":1}")) {
+            var result = calculationJudge(calls, reply).verifyAttachmentClaims(
+                    CALCULATION, DATA, "before=11, after=13 [D1]", "test");
+            assertFalse(result.acceptedForMemory());
+        }
+        assertEquals(4, calls.get());
+    }
+
+    private static ClaimVerifierService calculationJudge(java.util.concurrent.atomic.AtomicInteger calls) {
+        return calculationJudge(calls, "{\"claims\":[\"11\",\"13\"]}");
+    }
+
+    private static ClaimVerifierService calculationJudge(java.util.concurrent.atomic.AtomicInteger calls, String reply) {
+        return new ClaimVerifierService(new ChatModel() {
+            @Override
+            public dev.langchain4j.model.chat.response.ChatResponse chat(
+                    java.util.List<dev.langchain4j.data.message.ChatMessage> messages) {
+                String prompt = ((dev.langchain4j.data.message.UserMessage) messages.get(messages.size() - 1)).singleText();
+                assertTrue(prompt.contains(CALCULATION) && prompt.contains("직전 값을 반환"));
+                assertFalse(prompt.contains("before=11") || prompt.contains("before=13"));
+                calls.incrementAndGet();
+                return dev.langchain4j.model.chat.response.ChatResponse.builder()
+                        .aiMessage(dev.langchain4j.data.message.AiMessage.from(reply))
+                        .build();
+            }
+        }, null);
+    }
+    @Test
+    void entityInputSeparatesOnlyRequestedKeysAndTerminalMarkersFromActualValues() {
+        String question = "첨부로 계산한 값을 total=숫자, code=값 형식으로 표시해 줘.";
+        String answer = "total=37, code=Ghost-91 [D1]";
+        String input = FactVerifierService.entityInput(question, answer);
+        assertFalse(input.contains("total") || input.contains("code") || input.contains("[D1]"));
+        assertTrue(input.contains("37") && input.contains("Ghost-91"));
+        String other = FactVerifierService.entityInput(question,
+                "origin=Phantom, the code=Lyra [W1](https://authority.example/spec)");
+        assertTrue(other.contains("origin=Phantom") && other.contains("code=Lyra"));
+        assertFalse(other.contains("authority.example"));
+        String literal = FactVerifierService.entityInput("설명해 줘.",
+                "code=Lyra and `[D1]`");
+        assertEquals("code=Lyra and `[D1]`", literal);
+    }
+
     private static final String URL = "https://authority.example/spec#pressure";
     private static final String QUESTION = "What is the maximum chamber pressure?";
     private static final String INTRO = "This section lists unrelated installation notes. ".repeat(45);
@@ -75,6 +210,29 @@ class FactVerifierOfficialPassageSelectionTest {
             assertTrue(passage.excerpt().contains(unauthorized ? "credentials" : "refuses"));
             assertFalse(passage.excerpt().contains(unauthorized ? "refuses" : "credentials"));
         }
+    }
+
+    @Test
+    void strictAnswerReadsOnlyPromotedStandardSectionsAndStillRequiresEachMarker() {
+        String question = "RFC 9110 sections 15.5.2 and 15.5.4. Explain both responses.";
+        String first = "https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5.2";
+        String other = first.replace("15.5.2", "15.5.4");
+        var sources = new java.util.LinkedHashMap<String, WebPassage>();
+        sources.put("W1", new WebPassage(first, "First snippet"));
+        sources.put("W2", new WebPassage(other, "Second snippet"));
+        when(scraper.fetchEvidencePage(first, 1_000, false))
+                .thenReturn(new PageContentScraper.EvidencePage(null, false));
+        var decision = verifier.verifyDetailed(question, "", "", "Unsupported draft.", "test", false,
+                sources, true, true, false);
+        verify(scraper).fetchEvidencePage(first, 1_000, false);
+        assertFalse(decision.acceptedForMemory());
+
+        String a = "Credentials required. [W1](" + first + ")";
+        String b = "Request refused. [W2](" + other + ")";
+        assertTrue(FactVerifierService.coversStandardSections(sources, a + "\n" + b));
+        assertFalse(FactVerifierService.coversStandardSections(sources, a));
+        assertFalse(FactVerifierService.coversStandardSections(sources, a + "\n" + a));
+        assertFalse(FactVerifierService.coversStandardSections(sources, a.replace(first, other) + "\n" + b));
     }
 
     @Test

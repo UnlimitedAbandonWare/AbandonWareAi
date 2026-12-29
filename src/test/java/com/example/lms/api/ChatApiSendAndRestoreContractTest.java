@@ -106,6 +106,7 @@ class ChatApiSendAndRestoreContractTest {
         try {
             var controller = restoreController(history, runs);
             var completed = runs.beginOrJoin(SESSION_ID).context();
+            assertTrue(completed.bindPersistedUserMessage(1L));
             assertTrue(completed.markGenerationSucceeded());
             assertTrue(completed.tryBeginTranscriptCommit());
             assertTrue(completed.markPersisted(answerId, List.of()));
@@ -125,6 +126,7 @@ class ChatApiSendAndRestoreContractTest {
             assertEquals(true, completedState.get("terminal"));
             assertEquals(true, completedState.get("persisted"));
             assertEquals(answerText, completedState.get("lastAssistant"));
+            assertEquals(1L, completedState.get("userMessageId"));
             assertEquals(answerId, completedState.get("assistantMessageId"));
             assertEquals(false, completedState.get("attachable"));
 
@@ -138,6 +140,7 @@ class ChatApiSendAndRestoreContractTest {
             assertEquals(false, cancelledState.get("persisted"));
             assertTrue(cancelledState.containsKey("lastAssistant"));
             assertNull(cancelledState.get("lastAssistant"));
+            assertFalse(cancelledState.containsKey("userMessageId"));
             assertFalse(cancelledState.containsKey("assistantMessageId"));
             assertEquals(true, cancelledState.get("attachable"));
 
@@ -154,6 +157,46 @@ class ChatApiSendAndRestoreContractTest {
             assertEquals("cancelled", cancelledDetail.latestRunState().get("runStatus"));
             assertEquals(false, cancelledDetail.latestRunState().get("persisted"));
         } finally {
+            ReflectionTestUtils.invokeMethod(runs, "shutdown");
+        }
+    }
+
+    @Test
+    void firstRequestReceiptRequiresUniqueOwnerKeyAndRealSessionAccess() {
+        var history = mock(ChatHistoryService.class);
+        when(history.getSessionWithMessages(SESSION_ID)).thenReturn(userOnlySession());
+        var runs = new ChatRunRegistry();
+        ReflectionTestUtils.setField(runs, "replayCapacity", 16);
+        var request = new org.springframework.mock.web.MockHttpServletRequest();
+        var previous = org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+        try {
+            org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(
+                    new org.springframework.web.context.request.ServletRequestAttributes(request));
+            var controller = restoreController(history, runs);
+            var run = runs.beginOrJoin(SESSION_ID).context();
+            String key = "c".repeat(32);
+            String digest = org.apache.commons.codec.digest.DigestUtils.sha256Hex(key);
+            String owner = com.example.lms.service.AttachmentOwnerIdentity.forActor("anonymousUser", OWNER_KEY).hash();
+            assertTrue(runs.bindRequestReceipt(run, owner, digest));
+            request.addHeader("Idempotency-Key", "d".repeat(32));
+            assertNull(controller.state(null, false, null, null).getBody().get("runToken"));
+            request.removeHeader("Idempotency-Key");
+            request.addHeader("Idempotency-Key", key);
+            var state = controller.state(null, false, null, null).getBody();
+            assertEquals(SESSION_ID, state.get("sessionId"));
+            assertEquals(run.clientToken(), state.get("runToken"));
+            assertNull(controller.state(null, false, "mismatch", null).getBody().get("runToken"));
+            when(history.getSessionWithMessages(SESSION_ID)).thenReturn(new ChatSession("other", "other-owner", "ANON"));
+            assertNull(controller.state(null, false, null, null).getBody().get("runToken"));
+            when(history.getSessionWithMessages(SESSION_ID)).thenAnswer(invocation -> {
+                assertTrue(runs.bindRequestReceipt(runs.beginOrJoin(9001L).context(), owner, digest));
+                return userOnlySession();
+            }).thenReturn(userOnlySession());
+            assertNull(controller.state(null, false, null, null).getBody().get("runToken"));
+            assertNull(controller.state(null, false, null, null).getBody().get("runToken"));
+            assertEquals(run.clientToken(), controller.state(SESSION_ID, false, null, null).getBody().get("runToken"));
+        } finally {
+            org.springframework.web.context.request.RequestContextHolder.setRequestAttributes(previous);
             ReflectionTestUtils.invokeMethod(runs, "shutdown");
         }
     }
@@ -200,6 +243,37 @@ class ChatApiSendAndRestoreContractTest {
                 true, owner, runState, LoggerFactory.getLogger(ChatApiSendAndRestoreContractTest.class));
         assertEquals(HttpStatus.OK, response.getStatusCode());
         return assertInstanceOf(ChatApiController.SessionDetail.class, response.getBody());
+    }
+
+    @Test
+    void exactLookupNeverBorrowsAnUnrelatedLastAnswerOrAnOrphanRow() {
+        for (long question : List.of(0L, 8L, 2L)) {
+            var session = userOnlySession();
+            var answer = new ChatMessage(session, "assistant", "prior answer");
+            answer.setId(2L);
+            session.setMessages(List.of(session.getMessages().get(0), answer));
+            var history = mock(ChatHistoryService.class);
+            when(history.getSessionWithMessages(SESSION_ID)).thenReturn(session);
+            when(history.getLastAssistantMessage(SESSION_ID)).thenReturn(Optional.of("prior answer"));
+            var runs = new ChatRunRegistry();
+            ReflectionTestUtils.setField(runs, "ttlSeconds", 300);
+            try {
+                var controller = restoreController(history, runs);
+                var context = runs.beginOrJoin(SESSION_ID).context();
+                if (question > 0) assertTrue(context.bindPersistedUserMessage(question));
+                assertTrue(context.markGenerationSucceeded());
+                assertTrue(context.tryBeginTranscriptCommit());
+                assertTrue(question == 0 ? context.markPersisted() : context.markPersisted(2L, List.of()));
+                var state = controller.state(SESSION_ID, false, context.clientToken(), null).getBody();
+                assertEquals(true, state.get("persisted"));
+                assertNull(state.get("lastAssistant"));
+                assertFalse(state.containsKey("assistantMessageId"));
+                assertFalse(state.containsKey("userMessageId"));
+                assertEquals("prior answer", controller.state(SESSION_ID, false, null, null).getBody().get("lastAssistant"));
+            } finally {
+                ReflectionTestUtils.invokeMethod(runs, "shutdown");
+            }
+        }
     }
 
     private static ChatSession userOnlySession() {

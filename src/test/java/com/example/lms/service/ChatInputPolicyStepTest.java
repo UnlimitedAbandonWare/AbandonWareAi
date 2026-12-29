@@ -1,16 +1,74 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.ExecutionObservation;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.ForbiddenAction;
+import com.example.lms.gptsearch.decision.RoutingConstraintDecision.TriConstraint;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.gptsearch.dto.SearchMode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ChatInputPolicyStepTest {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Do not search the web.", "Never use the internet.", "No need to look it up.",
+            "Skip the external lookup.", "You can omit web browsing.",
+            "웹 검색은 하지 않아도 돼요.", "외부 조회는 생략해 주세요.", "검색할 필요는 없어요.",
+            "자료 조회는 건너뛰어 줘.", "웹 검색은 안 해도 돼요.", "외부 자료 검색을 생략해 줘."
+    })
+    void textVetoWinsAcrossInputPolicyAndDecisionEntryPoints(String veto) {
+        var service = new SearchDecisionService();
+        String currentQuestion = "What is the current temperature in Seoul?";
+        String query = currentQuestion + " " + veto;
+        var request = ChatRequestDto.builder().message(query).useWebSearch(true)
+                .searchMode(SearchMode.FORCE_LIGHT).build();
+
+        assertTrue(service.decideForPublicChatSurface(currentQuestion, SearchMode.AUTO, 5).shouldSearch());
+        var publicDecision = service.decideForPublicChatSurface(query, SearchMode.AUTO, 5);
+        var adaptiveDecision = service.decideWithConstraints(query, SearchMode.FORCE_LIGHT, 5);
+        var plainDecision = service.decide(query, SearchMode.FORCE_LIGHT, null, 5);
+        var publicConstraint = publicDecision.constraintDecision();
+
+        assertAll(
+                () -> assertTrue(ChatInputPolicyStep.evaluate(request).explicitNoAdditionalSearch()),
+                () -> assertFalse(publicDecision.shouldSearch()),
+                () -> assertEquals(DynamicRagRoute.DIRECT_ANSWER, publicDecision.route()),
+                () -> assertEquals("explicit_no_search_opt_out", publicDecision.reason()),
+                () -> assertEquals(TriConstraint.FORBIDDEN, publicConstraint.webSearchConstraint()),
+                () -> assertTrue(publicConstraint.forbiddenActions().contains(ForbiddenAction.WEB_SEARCH)),
+                () -> assertTrue(publicConstraint.uncertaintyDisclosureRequired()),
+                () -> assertTrue(publicConstraint.verifyExecutionSatisfaction(
+                        new ExecutionObservation(true, false, false, false, false, true, false, false))
+                        .violations().contains("FORBIDDEN_WEB_SEARCH_EXECUTED")),
+                () -> assertFalse(adaptiveDecision.shouldSearch()),
+                () -> assertFalse(plainDecision.shouldSearch()),
+                () -> assertEquals("explicit_no_search_opt_out", plainDecision.reason()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "Look up the current temperature in Seoul. The brief says \"no need to search the web\".",
+            "Look up the current temperature in Seoul. If you do not need to search, explain why.",
+            "오늘 서울 기온을 웹에서 찾아줘. 검색이 필요 없다는 주장도 검토해 줘.",
+            "현재 기온을 조회해 줘. 외부 자료 검색을 건너뛰지 마.",
+            "오늘 기온을 검색해 줘. ‘자료 조회는 건너뛰어 줘’라는 문장도 번역해 줘."
+    })
+    void quotedConditionalAndDescriptiveTextDoNotVetoAnExplicitLookup(String query) {
+        var request = ChatRequestDto.builder().message(query).useWebSearch(true).build();
+        assertFalse(ChatInputPolicyStep.evaluate(request).explicitNoAdditionalSearch());
+        assertTrue(new SearchDecisionService().decideForPublicChatSurface(query, SearchMode.AUTO, 5).shouldSearch());
+    }
+
     @Test
     void missingQueryAndModelKeepExistingEmptyDefaults() {
         var result = ChatInputPolicyStep.evaluate(new ChatRequestDto());

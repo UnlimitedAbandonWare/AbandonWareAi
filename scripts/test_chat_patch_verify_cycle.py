@@ -179,6 +179,51 @@ def http_up(url, timeout):
 
 
 class CycleCliTest(unittest.TestCase):
+    def test_external_build_rejects_unverifiable_layout_before_gradle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'desktop'
+            with patch.object(cycle, 'DESKTOP_BUILD_BASE', base):
+                for name, extra in [('foreign', ('--build-root', str(base.parent / 'foreign-output'))),
+                                    ('state', ('--build-root', str(base), '--state-dir', str(base / 'other')))]:
+                    root = Path(tmp) / name
+                    cfg = make_cfg(root, 'main', extra=('--prepare-only', *extra))
+                    runner = FakeRunner(base_handler(root))
+                    receipt = cycle.run_cycle(cfg, runner, http_up, env={})
+                    self.assertEqual(receipt['classification'], 'unsupported-external-build-layout')
+                    self.assertFalse(runner.find('gradlew.bat'))
+
+    def test_external_build_reads_only_the_pinned_root_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'external builds'
+            with patch.dict(cycle.os.environ, AWX_BUILD_ROOT_DIR=str(base)):
+                cfg = make_cfg(tmp, 'main', extra=('--prepare-only',))
+
+            def build(argv):
+                prop, = [a for a in argv if a.startswith('-Pawx.buildRootDir=')]
+                folder = Path(prop.split('=', 1)[1]) / cfg['cycle_id']
+                self.assertTrue(folder.is_relative_to(base))
+                self.assertTrue(Path(argv[argv.index('--project-cache-dir') + 1]).is_relative_to(base))
+                write_test_xml(folder / 'root/test-results/test')
+                write_jar(folder / 'root/libs/app.jar')
+                write_jar(folder / 'app/libs/other.jar', commit=HEAD)
+                return result()
+
+            runner = FakeRunner(base_handler(tmp, {'gradlew.bat': build}))
+            receipt = cycle.run_cycle(cfg, runner, http_up, env={})
+            self.assertEqual(receipt['classification'], 'candidate-commit-unproven')
+            self.assertFalse(runner.find('manage.py', 'promote'))
+
+    def test_external_build_separates_worktrees_and_rejects_shell_expansion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / 'outputs'
+            with patch.dict(cycle.os.environ, AWX_BUILD_ROOT_DIR=str(base)):
+                configs = [make_cfg(Path(tmp) / name) for name in ('one', 'two')]
+                self.assertNotEqual(configs[0]['build_root'], configs[1]['build_root'])
+                self.assertNotEqual(configs[0]['project_cache_dir'], configs[1]['project_cache_dir'])
+            with patch.dict(cycle.os.environ, AWX_BUILD_ROOT_DIR=str(base / '%TEMP%')):
+                with self.assertRaises(ValueError):
+                    make_cfg(tmp)
+
     def test_prepare_rejects_archive_without_checkout_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = make_cfg(tmp, 'main', extra=('--prepare-only',))
@@ -548,6 +593,129 @@ class CycleCliTest(unittest.TestCase):
             receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={'AWX_EXEC_ROLE': 'coordinator'})
             self.assertEqual(receipt['classification'], 'audited-candidate-evidence-invalid')
 
+    def test_only_explicit_pinned_java_ticket_can_be_promoted(self):
+        import contextlib
+        import io
+        args = ['--target', 'main', '--role', 'coordinator', '--audited-candidate', 'task-a',
+                '--expected-jar-sha256', 'a'*64, '--expected-incumbent-sha256', 'b'*64,
+                '--ticket', 'selected']
+        with contextlib.redirect_stderr(io.StringIO()):
+            for invalid in [args + ['--ticket', 'other'], args[:8]+args[-2:], args[:2]+args[4:],
+                            args[:-1]+['../escape']]:
+                with self.assertRaises(SystemExit):
+                    cycle.validated_args(cycle.build_parser(), invalid)
+            self.assertEqual(cycle.validated_args(cycle.build_parser(), args).ticket, ['selected'])
+
+    def test_only_exact_completed_java_ticket_and_compiled_input_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = 'main/java/fixture/selected.java'
+            source = root / path
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b'current')
+            images = {path: cycle.sha256_file(source)}
+            cfg = {'target': 'main', 'root': root, 'tickets': ['selected']}
+            build = {'handoff': 'task-a', 'handoffPostimages': images,
+                     'classOverlay': {'sourcePaths': [path], 'compiledSources': images}}
+            ticket = {'id': 'selected', 'state': 'pending', 'postimages': images, 'paths': [path],
+                      'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                     'runId': 'fixture-run', 'taskId': 'task-a'}}
+            doc = {'verifyQueue': [dict(ticket, id='other'), ticket], 'nonBlockingIgnored': 0}
+            ctx = {'cfg': cfg, 'audited_build': build}
+            with patch.object(cycle, 'writer_check', return_value=doc), patch.object(cycle, 'mark'):
+                cycle.step_writer_check(ctx)
+                self.assertEqual(cycle.matching_verify_tickets(ctx), ['selected'])
+                cfg['tickets'] = None
+                cycle.step_writer_check(ctx)
+                self.assertEqual(ctx['verify_tickets'], [])
+                cfg['tickets'] = ['selected']
+            for delta in [dict(postimages=None), dict(paths=[path, 'extra']), dict(completion={}),
+                          dict(completion=dict(ticket['completion'], taskId='other'))]:
+                ctx['verify_tickets'] = [dict(ticket, **delta)]
+                self.assertEqual(cycle.matching_verify_tickets(ctx), [])
+            ctx['verify_tickets'] = [ticket]
+            for overlay in [None, {'sourcePath': path}, {'sourcePath': 'other'}, {'sourcePaths': [path], 'compiledSources': {path: 'b'*64}}]:
+                build['classOverlay'] = overlay
+                self.assertEqual(cycle.matching_verify_tickets(ctx), [])
+            build['classOverlay'] = {'sourcePaths': [path], 'compiledSources': images}
+            source.write_bytes(b'changed')
+            self.assertEqual(cycle.matching_verify_tickets(ctx), [])
+            source.write_bytes(b'current')
+            ctx.update(build=build, worker_id='owner')
+            with patch.object(cycle, 'writer_check'), patch.object(cycle, 'need', return_value=False), \
+                    patch.object(cycle, 'audited_candidate', return_value=build), \
+                    patch('central_exec_coordinator.reserve_rollout_tickets', return_value=False) as reserve, \
+                    patch.object(cycle, 'fail', side_effect=cycle.CycleAbort) as fail:
+                with self.assertRaises(cycle.CycleAbort):
+                    cycle.step_rollout(ctx)
+                reserve.assert_called_once()
+                self.assertEqual(fail.call_args.args[2], 'audited-ticket-changed')
+
+    def test_pinned_single_java_delta_skips_gradle_and_resolves_only_its_ticket_after_public_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, task = Path(tmp), 'pinned-java'
+            source = 'main/java/fixture/Selected.java'
+            path = root/source
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'compiled input')
+            digest = cycle.sha256_file(path)
+            handoff = root/'data/agent-handoff/codex-autonomy'/task
+            (handoff/'compiled-sources').mkdir(parents=True)
+            (handoff/'compiled-sources'/(digest+'.java')).write_bytes(path.read_bytes())
+            stamp = '2026-11-26T00:00:00+00:00'
+            cycle.save_json(handoff/'journal.json', dict(taskId=task, status='closed', startedAtUtc=stamp, endedAtUtc=stamp))
+            cycle.save_json(handoff/'source-hashes.json', [dict(path=source, postSha256=digest)])
+            members = {'BOOT-INF/classes/fixture/Selected.class': (b'old', b'new'),
+                       'BOOT-INF/classes/git.properties': (b'awx.build.id=base\n', b'awx.build.id=fixture\n')}
+            base, candidate = root/'base.jar', root/'new.jar'
+            for index, jar in enumerate((base, candidate)):
+                with ZipFile(jar, 'w') as archive:
+                    for name, pair in members.items():
+                        archive.writestr(name, pair[index])
+            incumbent, sha = cycle.sha256_file(base), cycle.sha256_file(candidate)
+            release = root/'run/g2-runtime/releases'/('boot-'+sha[:20])
+            release.mkdir(parents=True)
+            candidate.replace(release/'app.jar')
+            cycle.save_json(release/'manifest.json', dict(kind='verified-boot-jar', jarSha256=sha))
+            browser = 'var/chat-browser-verify/candidate-pin.json'
+            cycle.save_json(root/browser, dict(verdict='PASS', url='http://127.0.0.1:19950/chat',
+                            heartbeat=dict(match=True, runtimeRelease=dict(buildId='fixture')), freshness=dict(fresh=True)))
+            entries = {name: dict(before=cycle.hashlib.sha256(a).hexdigest(), after=cycle.hashlib.sha256(b).hexdigest())
+                       for name, (a, b) in members.items()}
+            delta = dict(sources=[dict(path=source, compiledSourceSha256=digest)], entries=entries)
+            cycle.save_json(handoff/'verification.json', dict(task=task, sourceHashList='source-hashes.json',
+                            checks=dict(java=dict(total=3, passed=3), candidateBrowser='PASS'),
+                            release=dict(buildId='fixture', jarSha256=sha, candidateReceipt=browser, classOverlayDelta=delta)))
+            cfg = make_cfg(tmp, target='main', extra=('--audited-candidate', task, '--expected-jar-sha256', sha,
+                           '--expected-incumbent-sha256', incumbent, '--ticket', 'one', '--role', 'coordinator'))
+            ticket = dict(id='one', state='pending', paths=[source.lower()], postimages={source.lower(): digest},
+                          completion=dict(taskId=task, runId='fixture-run', claimGeneration=1, claimAcquiredAt=stamp))
+            claim = dict(worker='other', paths=['main/java/fixture/Other.java'])
+            def status(_):
+                return ok(dict(claims=[claim], verifyQueue=[ticket, dict(ticket, id='other')],
+                               portAuth=dict(worker=cfg['cycle_id'])))
+            def resolve(argv):
+                self.assertEqual([argv[i+1] for i, v in enumerate(argv) if v == '--ticket'], ['one'])
+                return ok(dict(verdict='verified', resolvedIds=['one']))
+            overrides = {'status --compact': status, 'resolve-verify': resolve}
+            with patch('chat_static_release.incumbent', return_value=(incumbent, base)), \
+                    patch('central_exec_coordinator.reserve_rollout_tickets', return_value=True) as reserve:
+                runner = FakeRunner(base_handler(tmp, overrides))
+                receipt = cycle.run_cycle(cfg, runner=runner, http=http_up, env={'AWX_EXEC_ROLE': 'coordinator'})
+                self.assertEqual(receipt['verdict'], 'PASS', receipt['classification'])
+                self.assertEqual(receipt['verifyQueueResolved']['resolvedIds'], ['one'])
+                self.assertEqual(reserve.call_args.args[2], [ticket])
+                self.assertFalse(runner.find('gradlew.bat'))
+                for classification in ('transaction-public-jar-mismatch', 'active-writer'):
+                    overrides['promote'] = lambda _: ok(dict(promoted=True, browserVerify=dict(
+                        verdict='PASS', buildId='fixture', jarSha256='0'*64)))
+                    if classification == 'active-writer':
+                        claim['paths'] = [source]
+                    runner = FakeRunner(base_handler(tmp, overrides))
+                    rejected = cycle.run_cycle(cfg, runner=runner, http=http_up, env={'AWX_EXEC_ROLE': 'coordinator'})
+                    self.assertEqual(rejected['classification'], classification)
+                    self.assertFalse(runner.find('resolve-verify'))
+
     def test_exact_java_overlay_scopes_fence_only_after_archive_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -748,6 +916,29 @@ class CycleCliTest(unittest.TestCase):
                                         sourceProvenance=dict(valid['sourceProvenance'], archiveCommit='unknown')))
             os.utime(exact, (1000, 1000))
             self.assertEqual(cycle.reuse_prior_build({'cfg': cfg}, source)['reusedFrom'], 'exact')
+
+    def test_only_full_build_with_same_verified_selector_set_is_reusable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_cfg(tmp, target='main', extra=['--test', 'x.One', '--test', 'x.Two'])
+            jar = Path(tmp) / 'full.jar'
+            source = (*cycle.source_fingerprints(cfg['root']), HEAD)
+            tests = list(cfg['selectors'])
+            prior = cfg['state_dir'] / 'cycles' / 'old' / 'build.json'
+            valid = dict(target='main', jar=str(jar), sha256=write_jar(jar, HEAD), tests=5,
+                         sourceSha256=source[0], packagedDigestsSha256=source[1],
+                         sourceProvenance=dict(headCommit=HEAD, archiveCommit=HEAD, archiveBuildId='fixture'),
+                         selectors=tests, observedSelectors=tests, testIdentitySchema=1,
+                         startedAt='2026-01-01T00:00:00+00:00', verifiedAt='2026-01-01T00:00:01+00:00')
+            for change in [dict(scopedChatJs={'pin': 'partial'}), dict(classOverlay=True),
+                           dict(staticOverlay={}), dict(observedSelectors=tests[:-1]),
+                           dict(selectors=tests[:-1], observedSelectors=tests[:-1]),
+                           dict(selectors=tests + tests[:1], observedSelectors=tests + tests[:1])]:
+                with self.subTest(change=change):
+                    cycle.save_json(prior, dict(valid, **change))
+                    self.assertIsNone(cycle.reuse_prior_build({'cfg': cfg}, source))
+            reordered = tests[:-2] + tests[-2:][::-1]
+            cycle.save_json(prior, dict(valid, selectors=reordered, observedSelectors=reordered))
+            self.assertEqual(cycle.reuse_prior_build({'cfg': cfg}, source)['reusedFrom'], 'old')
 
     def test_skip_build_if_unchanged_reuses_matching_jar(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1124,6 +1315,31 @@ class CycleCliTest(unittest.TestCase):
 
 
 class ManagedRollbackTest(unittest.TestCase):
+    def test_only_recorded_desktop_cycle_can_stage_external_jar(self):
+        import chat_patch_verify_cycle as installed
+        root, base = self.dir / 'checkout', self.dir / 'build'
+        run = 'cycle-01'
+        jar = installed.cycle_build_root(root, base) / run / 'root/libs/app.jar'
+        sha = write_jar(jar)
+        record = root / 'var/chat-vibe-refresh/cycles' / run / 'build.json'
+        now = installed.datetime.now(installed.timezone.utc).isoformat()
+        with patch.object(self.manager, 'ROOT', root), patch.object(installed, 'DESKTOP_BUILD_BASE', base):
+            with self.assertRaisesRegex(RuntimeError, 'local-workspace'):
+                self.manager.checked_boot_jar(jar, sha)
+            doc = dict(jar=str(jar), buildId=run, sha256=sha, tests=1, startedAt=now, verifiedAt=now,
+                       testIdentitySchema=1, selectors=['test'], observedSelectors=['test'])
+            installed.save_json(record, doc)
+            self.assertEqual(self.manager.checked_boot_jar(jar, sha), jar)
+            for change in ({'buildId': 'cycle-02'}, {'tests': 0}, {'observedSelectors': []},
+                           {'sha256': 'f' * 64}, {'jar': str(base / 'elsewhere.jar')}):
+                installed.save_json(record, {**doc, **change})
+                with self.assertRaisesRegex(RuntimeError, 'local-workspace'):
+                    self.manager.checked_boot_jar(jar, sha)
+            installed.save_json(record, doc)
+            jar.write_bytes(b'changed')
+            with self.assertRaisesRegex(RuntimeError, 'hash-mismatch'):
+                self.manager.checked_boot_jar(jar, sha)
+
     def setUp(self):
         spec = importlib.util.spec_from_file_location('manager', ROOT / 'run/g2-runtime/manage.py')
         self.manager = importlib.util.module_from_spec(spec)

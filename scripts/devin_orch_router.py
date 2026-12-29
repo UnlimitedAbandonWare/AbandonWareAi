@@ -1520,6 +1520,67 @@ def recommend_reallocation(manifest_doc, by_id=None):
             "actionCounts": counts, "actions": actions}
 
 
+_SOURCE_REF = re.compile(r"\b[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}\.(?:java|js|cjs|py|css|html):[1-9]\d{0,6}\b")
+
+
+def read_only_reference(receipt, result):
+    """Return a navigation hint only. Keep prose and full receipts out of the digest."""
+    from devin_fleet_progress import result_digest
+
+    checks = result.get("acceptance")
+    if (receipt.get("ok") is not True or result.get("changedFiles") or result.get("status") not in ("DONE", "PASS")
+            or not isinstance(checks, list) or not checks or not all(
+                isinstance(c, dict) and c.get("result") == "PASS" and isinstance(c.get("evidence"), str)
+                and c["evidence"].strip() for c in checks)):
+        return None
+    ref = next((m.group() for c in checks if (m := _SOURCE_REF.search(c["evidence"]))), "result.json")
+    return {"sha256": result_digest(result), "ref": ref}
+
+
+def reuse_bound_result_dirs(rows, workers, repo_root):
+    """Skip the path lookup only when the manifest, passive receipt and local file agree."""
+    from devin_fleet_progress import RUN_ID, exact_rows
+    from devin_fleet_supervisor_helper import _bound_results_current
+
+    jobs = exact_rows(workers, {row["run_id"] for row in rows})
+    base = Path(repo_root).resolve() / "data/agent-handoff/devin-sub"
+    for row in rows:
+        rid = row["run_id"]
+        job = jobs.get(rid, {})
+        if (row["result_dir"] or not row["accepted"] or not row["reference"]
+                or job.get("access") != "read-only" or not RUN_ID.fullmatch(rid)
+                or job.get("resultSha256") != row["reference"]["sha256"]
+                or not isinstance(job.get("resultDir"), str) or Path(job["resultDir"]) != base / rid):
+            continue
+        if _bound_results_current({rid: job}, repo_root):
+            row["result_dir"] = job["resultDir"]
+        else:
+            row["reference"] = None
+
+
+def _read_only_evidence(workers, rows, by_id):
+    from collections import Counter
+    from devin_fleet_progress import RUN_ID, exact_rows
+
+    counts = Counter(w.get("run_id") for w in workers)
+    indexed = exact_rows(rows, set(counts))
+    evidence = []
+    for worker in workers:
+        rid = worker.get("run_id")
+        row = indexed.get(rid, {})
+        ref = row.get("reference")
+        if (worker.get("access") != "read-only" or not isinstance(ref, dict) or not RUN_ID.fullmatch(rid)
+                or worker.get("worker") != row.get("worker") or counts[rid] != 1 or unregistered_acceptance(worker)
+                or not re.fullmatch("[0-9a-f]{64}", str(ref.get("sha256")))
+                or ref["sha256"] != worker.get("resultSha256")
+                or (ref.get("ref") != "result.json" and not _SOURCE_REF.fullmatch(str(ref.get("ref"))))
+                or not all(s.get("state") == "DONE" and s.get("accepted") is True
+                           and s.get("acceptanceStatus") == "PASS" for s in (row, by_id.get(rid, {})))):
+            continue
+        evidence.append({"worker": row["worker"], "run_id": rid, "ref": ref["ref"], "sha12": ref["sha256"][:12]})
+    return evidence
+
+
 def build_fleet_digest(manifest_doc, rollup=None, by_id=None):
     """Build a compact (<3 KB typical) SOL coordinator packet from fleet rollup."""
     workers = manifest_doc.get("workers") or []
@@ -1552,6 +1613,7 @@ def build_fleet_digest(manifest_doc, rollup=None, by_id=None):
         "byModel": by_model,
         "packetBytes": (rollup or {}).get("packetBytes", 0),
         "changedFiles": changed[:40],
+        "readOnlyEvidence": _read_only_evidence(workers, (rollup or {}).get("workers") or [], by_id),
         "reallocation": realloc["actionCounts"],
         "nonDoneActions": [a for a in realloc["actions"]
                            if a["action"] != "KEEP_ACCEPTED"],
@@ -1573,6 +1635,10 @@ def render_sol_digest_md(digest):
         lines.append("\n## Changed Files")
         for cf in digest["changedFiles"][:25]:
             lines.append("- `%s` (`%s`, %s)" % (cf["path"], cf["sha256"], cf["worker"]))
+    if digest.get("readOnlyEvidence"):
+        lines.append("\n## Read-only receipt references")
+        for row in digest["readOnlyEvidence"]:
+            lines.append("- %(worker)s %(run_id)s %(ref)s (%(sha12)s)" % row)
     if digest.get("nonDoneActions"):
         lines.append("\n## Fallback / Escalation Actions")
         for a in digest["nonDoneActions"][:25]:

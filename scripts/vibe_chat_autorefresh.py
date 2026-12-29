@@ -1,5 +1,6 @@
 """Apply completed Codex source edits through the managed chat refresh."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
@@ -12,8 +13,10 @@ import subprocess
 import sys
 import time
 import uuid
+from zipfile import BadZipFile
 
 import vibe_chat_refresh as refresh
+import grokbot_tools_paths as tools_paths
 import chat_patch_verify_cycle as cycle
 import central_exec_coordinator as coordinator
 import lease_conflict_autoflow as lease_flow
@@ -34,9 +37,10 @@ TURN_LOOKBACK_BYTES = 64 * 1024 * 1024
 WAKE_WAIT_SECONDS = 10
 SCHEDULED_TASK = r'\AWX-Chat-Source-Refresh'
 TERMINAL_FAILURES = {'FAIL', 'INTERRUPTED_SNAPSHOT_RETRY_EXHAUSTED', 'PINNED_FAILED', 'SELECTIVE_FAIL'}
-STATIC_DEFERRED = {'active-writer', 'authority-denied:port-auth-held',
+STATIC_DEFERRED = {'active-writer', 'expired-source-lease', 'authority-denied:port-auth-held',
                    'pinned-incumbent-recovery-required', 'foreign-pid', 'runtime-recovery-pending',
-                   'manual-stop-active'}
+                   'manual-stop-active', 'design-ticket-changed', 'requested-tickets-unmatched',
+                   'design-template-source-changed', 'static-overlay-source-changed'}
 PRIVATE_NAMES = {'.secrets', 'auth.json', 'credentials.json', 'apikey.txt', 'openssl', 'opnessl'}
 
 
@@ -417,8 +421,11 @@ def cached_source_completion(root, state, state_path, changed, current, cutoff, 
 
 
 def devin_accepted_scope(task_id, now):
-    folder = DEVIN_TOOLS / 'devin-sub' / 'runs' / task_id
-    for parent in (DEVIN_TOOLS, folder.parent.parent, folder.parent, folder):
+    runs = tools_paths.checked(DEVIN_TOOLS / 'devin-sub' / 'runs')
+    if runs is None or not task_id or Path(task_id).name != task_id or task_id in ('.', '..'):
+        raise RuntimeError('source-reparse-point')
+    folder = runs / task_id
+    for parent in (runs.parent.parent, runs.parent, runs, folder):
         assert_plain(parent)
     path = folder / 'sub-run.json'
     assert_plain(path)
@@ -561,7 +568,7 @@ def lease_blocks(root, changed, recover=False, context=None, summary=None):
                    and row.get('status') == 'expired' and row.get('ownerState') == 'unknown'
                    and row.get('ownerProcessId') == 0 and row.get('heartbeatState') != 'invalid'
                    and (expiry := epoch(row.get('expiresAtUtc'))) is not None
-                   and time.time() - expiry >= lease_flow.UNBOUND_STALE_GRACE_FLOOR_SECONDS]
+                   and time.time() - expiry >= lease_flow.DEFAULT_STALE_GRACE_SECONDS]
         if recover and dead:
             reclaim_for_rollout(root, dead, require_dead=True)
         if recover and unbound:
@@ -699,7 +706,7 @@ def combined_tick_result(results):
             'checkedAtEpoch': max(row.get('checkedAtEpoch') or 0 for row in results)}
 
 
-def synchronized_from_cycle(root, target, current):
+def synchronized_from_cycle(root, target, current, *, changed=None, baseline=None, adopted=None):
     """Find a coordinator PASS for this snapshot and the currently selected runtime."""
     signature = snapshot_digest(current)
     cycles = root / 'var' / 'chat-vibe-refresh' / 'cycles'
@@ -712,6 +719,21 @@ def synchronized_from_cycle(root, target, current):
             doc = refresh.read(path)
         except (OSError, ValueError):
             continue
+        if (target == 'main' and changed and baseline is not None and adopted is not None and doc.get('staticOverlay')
+                and doc.get('schema') == cycle.SCHEMA and doc.get('verdict') == 'PASS'
+                and doc.get('target') == target and doc.get('mode') == 'full' and doc.get('cycleId') == path.parent.name):
+            intent = doc['staticOverlay']
+            try:
+                static.validate_intent(intent)
+                images = static.postimages(intent)
+                pending = {'id': doc['cycleId'], 'snapshot': images, 'staticOverlay': intent,
+                           'sourceSha256': snapshot_digest(images)}
+                if (images.keys() & changed and any(baseline.get(name) != sha for name, sha in images.items())
+                        and verified_attempt(root, target, pending, doc, path)):
+                    adopted.update(images)
+                    return doc['cycleId']
+            except (OSError, ValueError, RuntimeError):
+                continue
         if (doc.get('verdict') == 'PASS' and doc.get('mode') == 'full'
                 and doc.get('target') == target
                 and (doc.get('build') or {}).get('packagedDigestsSha256') == signature):
@@ -808,6 +830,9 @@ def verified_attempt_release(root, target, pending, build, browser, rollout):
         return False
     if build.get('packagedDigestsSha256') != pending['sourceSha256'] or browser.get('verdict') != 'PASS':
         return False
+    # A scoped JS/class candidate never establishes a full checkout baseline.
+    if 'scopedChatJs' in build or 'classOverlay' in build:
+        return False
     intent = pending.get('staticOverlay')
     if intent != build.get('staticOverlay'):
         return False
@@ -815,7 +840,7 @@ def verified_attempt_release(root, target, pending, build, browser, rollout):
         try:
             static.validate_intent(intent)
             report = Path(browser.get('report') or '')
-            if (snapshot != {intent['path']: intent['after']}
+            if (snapshot != static.postimages(intent) or browser.get('jarSha256') != build.get('sha256')
                     or browser.get('buildId') != build.get('buildId')
                     or not report.is_absolute() or report.resolve(strict=True) != report
                     or not report.is_relative_to(root / 'var/chat-browser-verify')
@@ -930,10 +955,11 @@ def interrupted_attempt(root, target, pending):
     return None, None
 
 
-def queue_audited(state_path, task, sha, manifest, incumbent, not_before, model, lease_ids):
+def queue_audited(state_path, task, sha, manifest, incumbent, not_before, model, lease_ids, ticket=None):
     moment = datetime.fromisoformat(not_before)
     if (not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', task)
             or not all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (sha, manifest, incumbent))
+            or (ticket is not None and not coordinator.ID_RE.fullmatch(ticket))
             or sha == incumbent or moment.utcoffset() is None
             or not re.fullmatch(r'chatgpt-oauth:[A-Za-z0-9._-]{1,96}', model)
             or len(lease_ids) > lease_flow.MAX_TARGETS
@@ -948,6 +974,8 @@ def queue_audited(state_path, task, sha, manifest, incumbent, not_before, model,
     pin = {'phase': 'queued', 'task': task, 'sha256': sha, 'manifestSha256': manifest,
            'incumbentSha256': incumbent,
            'notBeforeEpoch': moment.timestamp(), 'model': model, 'leaseIds': sorted(lease_ids)}
+    if ticket is not None:
+        pin['ticket'] = ticket
     state['pinnedRelease'] = pin
     refresh.save(state_path, state)
     return {'status': 'PINNED_QUEUED', **pin}
@@ -969,6 +997,8 @@ def pinned_config(root, pin, cycle_id):
             '--expected-manifest-sha256', pin['manifestSha256'],
             '--expected-incumbent-sha256', pin['incumbentSha256'],
             '--trace-live-model', pin['model'], '--cycle-id', cycle_id]
+    if 'ticket' in pin:
+        args.extend(['--ticket', pin['ticket']])
     return cycle.build_config(cycle.validated_args(cycle.build_parser(), args))
 
 
@@ -1077,7 +1107,10 @@ def pinned_tick(root, state_path, state, now):
     build = saved.get('build') or {}
     rollout = saved.get('rollout') or {}
     classification = saved.get('classification')
-    if (saved.get('verdict') == 'PASS' and proof.get('verdict') == 'PASS'
+    resolved = saved.get('verifyQueueResolved') or {}
+    ticket_pass = ('ticket' not in pin or (resolved.get('verdict') == 'verified'
+                   and resolved.get('resolvedIds') == [pin['ticket']]))
+    if (ticket_pass and saved.get('verdict') == 'PASS' and proof.get('verdict') == 'PASS'
             and build.get('sha256') == proof.get('jarSha256') == pin['sha256']
             and build.get('handoff') == pin['task'] and build.get('buildId')
             and build['buildId'] == proof.get('buildId')
@@ -1123,10 +1156,10 @@ def retain_source_completion_while_pinned(root, state_path, state, now):
     return True
 
 
-def static_intent(root, state, current, changed, eligible, control):
+def static_intent(root, state, current, changed, eligible, control, exact, *, blocked=None):
     if control['portAuth'] or (root / 'run/g2-runtime/access-boundary.json').exists():
         return None
-    paths = sorted(name for name in changed & eligible if static.STYLESHEET.fullmatch(name)
+    paths = sorted(name for name in changed & (eligible | exact.keys()) if static.STYLESHEET.fullmatch(name)
                    and state['baseline'].get(name) and current.get(name))
     if not paths or not (incumbent := static.incumbent(root)):
         return None
@@ -1134,56 +1167,160 @@ def static_intent(root, state, current, changed, eligible, control):
     for name in paths:
         intent = {'path': name, 'before': state['baseline'][name], 'after': current[name],
                   'baseJarSha256': incumbent[0]}
-        if failures.get(name, {}).get('intent') == intent:
+        ticket = exact.get(name)
+        if ticket is not None:
+            try:
+                intent = static.ticket_intent(root, ticket, incumbent[0])
+            except (OSError, ValueError, RuntimeError, BadZipFile) as error:
+                if blocked is not None:
+                    blocked.update(status='WAITING_FOR_DESIGN_EVIDENCE',
+                                   reason=str(error) if isinstance(error, static.StaticReleaseError)
+                                   else 'static-overlay-incumbent-unavailable')
+                continue
+        prior = failures.get(name, {})
+        if prior.get('intent') == intent and prior.get('reason') not in STATIC_DEFERRED:
+            if blocked is not None:
+                blocked.update(status='FAILED_SNAPSHOT', reason=prior.get('reason'))
             continue
         context = {'cfg': {'static_overlay': intent}}
         if (not any(cycle.conflicting_writer(context, claim) for claim in control['claims'])
-                and not lease_blocks(root, {name}, context=context)):
-            return intent
+                and not lease_blocks(root, set(static.postimages(intent)), context=context)):
+            return intent, [ticket['id']] if ticket is not None else []
     return None
 
 
-def start_static(root, state_path, state, intent, retried=False):
-    snapshot = {intent['path']: intent['after']}
+def style_tickets(queue, current):
+    """Select complete, unambiguous overlays and reserve ticket members from journal fallback."""
+    candidates, reserved, required, paired_styles = [], set(), set(), set()
+    paths, ids = Counter(), Counter()
+    for ticket in queue:
+        if ticket.get('state') != 'pending':
+            continue
+        ticket_id = ticket.get('id')
+        if isinstance(ticket_id, str):
+            ids[ticket_id] += 1
+        if not coordinator.has_completed_edit_binding(ticket):
+            continue
+        images = ticket.get('postimages')
+        images = images if isinstance(images, dict) else {}
+        scope = set(images)
+        declared = ticket.get('paths')
+        if isinstance(declared, list):
+            scope.update(name for name in declared if isinstance(name, str))
+        names = scope - {static.INTRO}
+        styles = {name for name in names if isinstance(name, str) and static.STYLESHEET.fullmatch(name)}
+        reserved.update(styles)
+        if len(styles) != 1 or names != styles:
+            continue
+        name, = styles
+        if static.INTRO in scope:
+            required.update(scope)
+            if name not in images or current.get(name) == images[name]:
+                paired_styles.add(name)
+        if (not isinstance(ticket_id, str) or not coordinator.ID_RE.fullmatch(ticket_id)
+                or scope != images.keys()
+                or ('paths' in ticket and ticket['paths'] != sorted(images))
+                or not all(isinstance(sha, str) and static.SHA.fullmatch(sha) and current.get(name) == sha
+                           for name, sha in images.items())):
+            continue
+        candidates.append((name, ticket))
+        paths.update(images.keys())
+    exact = {}
+    for name, ticket in candidates:
+        images = ticket['postimages']
+        if (ids[ticket['id']] == 1 and all(paths[path] == 1 for path in images)
+                and (static.INTRO in images or name not in paired_styles)):
+            exact[name] = ticket
+        else:
+            required.update(images)
+    return exact, reserved, required
+
+
+def failed_pair_paths(state, current):
+    paths = set()
+    for failure in state.get('staticFailures', {}).values():
+        intent = failure.get('intent', {})
+        if 'introSha256' in intent:
+            images = static.postimages(intent)
+            if all(current.get(name) == sha for name, sha in images.items()):
+                paths.update(images)
+    return paths
+
+
+def start_static(root, state_path, state, intent, tickets, retried=False):
+    snapshot = static.postimages(intent)
     signature = snapshot_digest(snapshot)
     attempt_id = 'refresh-' + str(uuid.uuid4())
     release = selected_release(root, 'main')
     state['pendingAttempt'] = {'id': attempt_id, 'sourceSha256': signature, 'snapshot': snapshot,
-                               'release': release, 'retried': retried, 'staticOverlay': intent}
+                               'release': release, 'retried': retried, 'staticOverlay': intent,
+                               'staticTickets': tickets}
     refresh.save(state_path, state)
-    outcome = deploy(root, 'main', signature, [], attempt_id, static_overlay=intent)
+    outcome = deploy(root, 'main', signature, tickets, attempt_id, static_overlay=intent)
     return {'status': 'SELECTIVE_CYCLE_FINISHED', 'target': 'main', 'cycleId': attempt_id,
             'path': intent['path'], 'cycleReceipt': outcome.get('receiptPath'),
             'cycleVerdict': outcome.get('verdict'), 'reason': outcome.get('classification')}
 
 
+def adopt_static(state, snapshot, current, journal_coverage):
+    state['baseline'].update(snapshot)
+    completed = state.setdefault('completedImages', {})
+    for name, after in snapshot.items():
+        state.get('staticFailures', {}).pop(name, None)
+        completed.pop(name, None)
+        if name in journal_coverage and current.get(name) != after:
+            completed[name] = [after, current.get(name)]
+
+
+def filter_recovered_static_tickets(state_path, state, queue):
+    recovered = state.get('recoveredStaticTickets', {})
+    if not recovered:
+        return queue, 0
+    held, remaining = {}, []
+    for ticket in queue:
+        ticket_id = ticket.get('id')
+        record = recovered.get(ticket_id)
+        if (record and ticket.get('state') == 'pending' and ticket.get('postimages') == record['snapshot']
+                and coordinator.has_completed_edit_binding(ticket)):
+            held[ticket_id] = record
+        else:
+            remaining.append(ticket)
+    if held != recovered:
+        state['recoveredStaticTickets'] = held
+        refresh.save(state_path, state)
+    return remaining, len(queue) - len(remaining)
+
+
 def finish_static(root, state_path, state, pending, current, journal_coverage, outcome):
     intent = pending['staticOverlay']
     static.validate_intent(intent)
-    name, after = intent['path'], intent['after']
-    if pending.get('snapshot') != {name: after}:
+    name, snapshot = intent['path'], static.postimages(intent)
+    if pending.get('snapshot') != snapshot or pending.get('sourceSha256') != snapshot_digest(snapshot):
         raise ValueError('invalid-static-pending-snapshot')
     report = {'target': 'main', 'cycleId': pending['id'], 'path': name,
               'cycleReceipt': (outcome or {}).get('receiptPath')}
     state.pop('pendingAttempt')
     if outcome and outcome['verdict'] == 'PASS':
-        state['baseline'][name] = after
-        state.get('staticFailures', {}).pop(name, None)
-        images = state['completedImages']
-        images.pop(name, None)
-        if name in journal_coverage and current.get(name) != after:
-            images[name] = [after, current.get(name)]
+        adopt_static(state, snapshot, current, journal_coverage)
+        if outcome.get('recoveredRuntimeCommit'):
+            # The live commit is proven, but only the coordinator can resolve its ticket.
+            for ticket_id in pending.get('staticTickets', []):
+                state.setdefault('recoveredStaticTickets', {})[ticket_id] = {
+                    'cycleId': pending['id'], 'snapshot': snapshot}
         refresh.save(state_path, state)
         return {**report, 'status': 'SELECTIVE_PASS',
                 'recoveredRuntimeCommit': outcome.get('recoveredRuntimeCommit', False)}
     reason = (outcome or {}).get('classification') or 'selective-cycle-interrupted'
-    if reason in STATIC_DEFERRED or current.get(name) != after:
+    if reason in STATIC_DEFERRED or any(current.get(path) != sha for path, sha in snapshot.items()):
         refresh.save(state_path, state)
         return {**report, 'status': 'SELECTIVE_DEFERRED', 'reason': reason}
     if reason in ('operation-busy', 'selective-cycle-interrupted') and not pending.get('retried'):
         control = coordinator.read_status(coordinator.Store(root / 'var/central-coord'))
-        if static_intent(root, state, current, {name}, journal_coverage, control) == intent:
-            return start_static(root, state_path, state, intent, retried=True)
+        exact, reserved, _ = style_tickets(control['verifyQueue'], current)
+        tickets = pending.get('staticTickets', [])
+        if static_intent(root, state, current, set(snapshot), journal_coverage - reserved,
+                         control, exact) == (intent, tickets):
+            return start_static(root, state_path, state, intent, retried=True, tickets=tickets)
         refresh.save(state_path, state)
         return {**report, 'status': 'SELECTIVE_DEFERRED', 'reason': reason}
     state.setdefault('staticFailures', {})[name] = {'intent': intent, 'reason': reason,
@@ -1240,16 +1377,28 @@ def tick(root, state_path, now, browser_verify_flag=None):
             pending, outcome = None, None
     control = coordinator.read_status(coordinator.Store(root / 'var/central-coord'))
     queue = control['verifyQueue']
+    recovery_holds = 0
+    if target == 'main':
+        queue, recovery_holds = filter_recovered_static_tickets(state_path, state, queue)
     covered, tickets = target_ticket_coverage(target, queue, changed, current)
     remaining = changed - covered - journal_coverage
     queued = {'target': target, 'sourceSha256': signature, 'changedFiles': len(changed),
               'verifiedFiles': len(changed) - len(remaining), 'matchingQueueTickets': len(tickets)}
-    verify_pending = control['counts']['verifyPending'] if target == 'main' else 0
+    verify_pending = control['counts']['verifyPending'] - recovery_holds if target == 'main' else 0
     if not changed and not tickets and not pending:
         if verify_pending:
             return {'status': 'WAITING_FOR_TICKET_COMPLETION_EVIDENCE', 'target': target}
+        if recovery_holds:
+            return {'status': 'WAITING_FOR_STATIC_TICKET_RESOLUTION', 'target': target,
+                    'heldTickets': recovery_holds}
         return {'status': 'NO_CHANGE', 'target': target}
-    synced_cycle = synchronized_from_cycle(root, target, current)
+    adopted = {}
+    synced_cycle = synchronized_from_cycle(root, target, current, changed=changed, baseline=baseline, adopted=adopted)
+    if adopted:
+        adopt_static(state, adopted, current, journal_coverage)
+        refresh.save(state_path, state)
+        return {'status': 'SYNCHRONIZED_FROM_CYCLE', 'target': target,
+                'cycleId': synced_cycle, 'changedFiles': len(adopted)}
     source_claims = any(cycle.conflicting_writer({}, claim) for claim in control['claims'])
     if changed and synced_cycle and not tickets and not verify_pending and not source_claims \
             and not control['portAuth'] and not lease_blocks(root, {name.lower() for name in changed}):
@@ -1262,13 +1411,27 @@ def tick(root, state_path, now, browser_verify_flag=None):
     lease_blocked = lease_blocks(root, {name.lower() for name in changed}, recover=True,
                                  summary=lease_summary)
     source_blocked = source_claims or lease_blocked
-    if target == 'main' and not pending and (source_blocked or remaining or signature == state.get('lastAttempt')):
-        if intent := static_intent(root, state, current, changed, journal_coverage, control):
-            return start_static(root, state_path, state, intent)
+    style_only = len(changed) == 1 and static.STYLESHEET.fullmatch(next(iter(changed)))
+    design_required = False
+    if target == 'main' and not pending:
+        exact, reserved, required = style_tickets(queue, current)
+        failed_paths = failed_pair_paths(state, current)
+        design_required = bool(changed & (required | failed_paths))
+        if design_required or style_only or source_blocked or remaining or signature == state.get('lastAttempt'):
+            blocked = {}
+            selection = static_intent(root, state, current, changed, journal_coverage - reserved - failed_paths,
+                                      control, exact, blocked=blocked)
+            if selection:
+                intent, static_ids = selection
+                return start_static(root, state_path, state, intent, tickets=static_ids)
+            if (design_required or style_only) and blocked:
+                return {**queued, **blocked}
     if source_blocked:
         return {**queued, 'status': 'WAITING_FOR_SOURCE_LEASE', 'blockerSummary': lease_summary}
     if control['portAuth']:
         return {**queued, 'status': 'WAITING_FOR_PORT_AUTHORITY'}
+    if design_required:
+        return {**queued, 'status': 'WAITING_FOR_DESIGN_EVIDENCE', 'reason': 'static-overlay-ticket-unavailable'}
     if remaining:
         return {**queued, 'status': 'WAITING_FOR_CODEX_COMPLETION', 'pendingFiles': len(remaining)}
     boundary = 'access-boundary.json' if target == 'main' else 'local-access-boundary.json'
@@ -1368,6 +1531,7 @@ def main():
     pin = actions.add_parser('queue-audited', help='resume one pinned main JAR through the existing tick')
     for option in ('candidate', 'sha256', 'manifest-sha256', 'incumbent-sha256', 'not-before', 'model'):
         pin.add_argument('--' + option, required=True)
+    pin.add_argument('--ticket', help='one completed Java ticket bound to this candidate')
     pin.add_argument('--reclaim-lease', action='append', default=[])
     actions.add_parser('disarm-audited').add_argument('--candidate', required=True)
     wake = actions.add_parser('wake')
@@ -1396,7 +1560,7 @@ def main():
             result = initialize_independent_dev(refresh.ROOT, STATE, time.time(), check_writers=True)
         elif args.action == 'queue-audited':
             result = queue_audited(STATE, args.candidate, args.sha256, args.manifest_sha256,
-                                   args.incumbent_sha256, args.not_before, args.model, args.reclaim_lease)
+                                   args.incumbent_sha256, args.not_before, args.model, args.reclaim_lease, args.ticket)
         elif args.action == 'disarm-audited':
             result = disarm_audited(STATE, args.candidate)
         else:

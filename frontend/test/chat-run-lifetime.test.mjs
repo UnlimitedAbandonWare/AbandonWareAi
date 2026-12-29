@@ -16,7 +16,7 @@ const production = ['streamChat', 'streamClientDeadlineMs', 'streamServerBudgetM
   'createSseEventParser', 'decodeSseEvent', 'normalizeSessionIdValue', 'normalizeRunToken',
   'cancelScheduledStreamRender', 'recordClientStreamMetric',
   'activeRunIdentitySnapshot', 'sameActiveRunIdentity',
-  'recoverExactRunAfterTransportLoss', 'cancelActiveStream'].map(activeFunction).join('\n');
+  'claimRunAttach', 'recoverExactRunAfterTransportLoss', 'cancelActiveStream'].map(activeFunction).join('\n');
 
 async function flush() { for (let i = 0; i < 16; i++) await Promise.resolve(); }
 function fixture({ headersPending = false, attach = false, budget = 40, initialTime = 0 } = {}) {
@@ -25,7 +25,7 @@ function fixture({ headersPending = false, attach = false, budget = 40, initialT
   const assistant = { dataset: attach ? { streamStartedAt: '0', streamSseStartMs: '1' } : {},
     textContent: '', replaceChildren() {} };
   const ctx = {
-    pendingStreamRenderFrames: new WeakMap(), assistantStreamRenderState: new WeakMap(),
+    lastAttachGeneration: null, pendingStreamRenderFrames: new WeakMap(), assistantStreamRenderState: new WeakMap(),
     document: { getElementById: () => assistant,
       querySelector: () => ({ getAttribute: () => String(budget) }) },
     window: { setInterval(fn) { const id = ++sequence; timers.set(id, fn); return id; },
@@ -74,6 +74,10 @@ function fixture({ headersPending = false, attach = false, budget = 40, initialT
         body: { getReader: () => ({ read: () => new Promise((resolve, reject) => {
           readResolve = resolve; readReject = reject;
         }) }) } });
+    },
+    async exactRunStateForCancel(run) {
+      assert.equal(run.runToken, 'fixture-run-token');
+      return {runStatus:'cancelled',terminal:true};
     },
     requestServerCancelWithTimeout(sessionId, runToken) {
       cancels.push({ sessionId, runToken });

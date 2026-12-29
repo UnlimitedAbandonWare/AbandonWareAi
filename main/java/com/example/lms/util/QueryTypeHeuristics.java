@@ -330,6 +330,65 @@ public final class QueryTypeHeuristics {
         return query != null && JAVA_COMPACT_CONSTRUCTOR.matcher(query).find();
     }
 
+    private static final Pattern API_EDITION = Pattern.compile(
+            "(?iu)(?<![a-z0-9])(?:java(?:\\s*se)?|자바|jdk)\\s*([1-9][0-9]?(?:\\.[0-9]+)?)(?![0-9])");
+    private static final Pattern COLLECTION_TYPE = Pattern.compile(
+            "(?<![A-Za-z0-9_$.])(?:java\\.util\\.)?"
+                    + "(ArrayList|LinkedList|HashSet|LinkedHashSet|TreeSet|HashMap|LinkedHashMap|TreeMap"
+                    + "|ArrayDeque|Collection|List|Set|Map|Queue|Deque)(?![A-Za-z0-9_$])");
+
+    private static final Pattern STREAM_TYPE = Pattern.compile(
+            "(?<![A-Za-z0-9_$.])(?:java\\.util\\.stream\\.)?"
+                    + "((?:Base|Int|Long|Double)?Stream|Collectors?)(?![A-Za-z0-9_$])");
+    private static final Pattern METHOD_CALL = Pattern.compile("\\.[a-zA-Z_$][\\w$]*\\h*\\(");
+    private static final Pattern JAVA_API_CONTEXT = Pattern.compile("(?iu)(?<![a-z0-9])(?:java|jdk|자바)(?![a-z0-9])");
+    private static final Pattern API_SCOPE_OVERRIDE = Pattern.compile(
+            "(?iu)\\d|://|최신|현행|현재|최초|부터|이후|버전|비교|두\\s*(?:개|곳|건|문서|출처)|"
+                    + "여러|각각|다른|제외|빼고|말고|빼줘|아닌|금지|"
+                    + "\\b(?:latest|current|version|since|compare|multiple|two|both|except|excluding|exclude|without|not)\\b");
+    private static final Pattern RETURN_TYPE_LINK = Pattern.compile(
+            "(?i)\\.[a-z_$][\\w$]*\\h*\\(\\h*\\)\\h*(?:(?:이|가)?\\h*반환하는|returns?\\h+(?:an?\\h+|the\\h+)?)\\h*");
+
+    private static JavaOfficialSource officialUtilApi(String query, String lower) {
+        if (!(lower.contains("oracle") || lower.contains("오라클")
+                || lower.contains("공식") || lower.contains("official"))) return null;
+        var edition = API_EDITION.matcher(query);
+        var type = COLLECTION_TYPE.matcher(query);
+        var stream = STREAM_TYPE.matcher(query);
+        boolean collectionType = type.find();
+        boolean streamType = stream.find();
+        if (!collectionType && !streamType) return null;
+        boolean explicitEdition = edition.find();
+        if (!explicitEdition) {
+            // Use the project's Java SE baseline only for one unqualified method lookup.
+            // The fetched publisher page and its member must still pass verification.
+            if (!JAVA_API_CONTEXT.matcher(query).find() || API_SCOPE_OVERRIDE.matcher(query).find()
+                    || JAVA_SPEC.matcher(query).find()
+                    || QueryIntentSignals.analyze(query).hasRecencyCue()) return null;
+        }
+        if (collectionType && streamType) {
+            // A method's explicitly described return type is not a second documentation target.
+            var owner = stream.start() < type.start() ? stream : type;
+            var result = owner == stream ? type : stream;
+            if (!RETURN_TYPE_LINK.matcher(query).region(owner.end(), result.start()).matches()
+                    || METHOD_CALL.matcher(query).region(result.end(), query.length()).lookingAt()
+                    || result.find() || QueryIntentSignals.analyze(query).comparisonCue()) return null;
+            streamType = owner == stream;
+        }
+        if (streamType) type = stream;
+        if (!explicitEdition || !lower.contains("api")) {
+            var call = METHOD_CALL.matcher(query);
+            if (!call.find() || call.start() != type.end() || call.find()) return null;
+        }
+        String version = explicitEdition ? edition.group(1) : "17";
+        String name = type.group(1);
+        if (version.contains(".") || Integer.parseInt(version) < 9 || hasDifferentVersion(edition, version)
+                || hasDifferentVersion(type, name)) return null;
+        return new JavaOfficialSource("docs.oracle.com",
+                "/en/java/javase/" + version + "/docs/api/java.base/java/util/"
+                        + (streamType ? "stream/" : "") + name + ".html", false);
+    }
+
     /** Identifies a normative document family selected by the current question. */
     public record JavaOfficialSource(String host, String path, boolean sections) {
         public String searchScope() {
@@ -373,7 +432,7 @@ public final class QueryTypeHeuristics {
         if (jepNumber != null && namesJepAuthority(lower)) {
             return new JavaOfficialSource("openjdk.org", "/jeps/" + jepNumber, false);
         }
-        return null;
+        return jepNumber == null ? officialUtilApi(query, lower) : null;
     }
 
     /** Two explicitly named documents from one publisher do not establish independent sources. */

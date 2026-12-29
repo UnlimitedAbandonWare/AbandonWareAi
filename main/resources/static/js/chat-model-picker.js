@@ -619,6 +619,8 @@
       refreshRequested = true;
       catalogInFlight = true;
       const ticket = ++catalogTicket;
+      const initialRead = initialCatalogBinding && !discover && !options.recheckCurrent;
+      let receivedCatalog = false;
       const context = connectionContextEpoch;
       const current = () => ticket === catalogTicket && context === connectionContextEpoch
         && (!options.recheckCurrent || options.recheckCurrent());
@@ -632,6 +634,8 @@
         const response = await fetchImpl("/api/chat/models" + (discover ? "?discover=true" : ""), {
           credentials: "same-origin", cache: "no-store", signal: controller.signal
         });
+        receivedCatalog = response.ok && !response.redirected
+          && (response.headers.get("content-type") || "").includes("application/json");
         if (context !== connectionContextEpoch) return { ok: false };
         if ([401, 403, 429].includes(response.status)) terminalCatalogStatus = response.status;
         if (!current()) return { ok: false };
@@ -661,6 +665,8 @@
         catalogCurrent = true;
         hydratedOwner = verifiedCatalogOwner;
         const serverDefault = choices.find(row => row.defaultChoice === true && row.selectable);
+        // Session restoration may finish after the catalog event. Retain only its selectable default ID.
+        select.dataset.awxServerDefaultModel = serverDefault?.id || "";
         const firstSessionDefault = (select.dataset.firstSessionModel || "").split(",")
           .map(id => id.trim()).map(id => choices.find(row => row.id === id && row.selectable))
           .find(Boolean);
@@ -699,7 +705,15 @@
         return { ok: false, status: terminalCatalogStatus };
       } finally {
         clearTimeout(deadline);
-        if (ticket === catalogTicket) catalogInFlight = false;
+        if (ticket === catalogTicket) {
+          catalogInFlight = false;
+          // Discard the stale catalog. Only a successful initial anonymous read can race hydration.
+          if (initialRead && receivedCatalog && context !== connectionContextEpoch
+              && !initialCatalogBinding && !verifiedCatalogOwner && !catalogCurrent
+              && select.dataset.awxSettingsStatus !== "server-unavailable") {
+            void refresh(false, { preserveSelection: modelTouched });
+          }
+        }
       }
     }
     if (moreButton) moreButton.addEventListener("click", () => { windowSize += PAGE; render(); });

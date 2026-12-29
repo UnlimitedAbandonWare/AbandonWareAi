@@ -21,7 +21,9 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$OllamaExe = Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe'
+$OllamaExe = if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains 'E:\Ollama\program') {
+  'E:\Ollama\program\ollama.exe'
+} else { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama.exe' }
 $UnifiedLauncher = Join-Path $env:LOCALAPPDATA 'Ollama\Start-OllamaUnifiedEndpoints.ps1'
 $StartupLnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\Ollama Unified E.lnk'
 $ModelsRoot = 'E:\models'
@@ -52,6 +54,11 @@ else {
   if ($DryRun) {
     Log-Msg 'DRYRUN' "Would launch 'ollama serve' detached on 127.0.0.1:$Port."
   }
+  elseif (-not (Test-Path -LiteralPath (Join-Path $ModelsRoot 'blobs') -PathType Container) -or
+          -not (Test-Path -LiteralPath (Join-Path $ModelsRoot 'manifests') -PathType Container)) {
+    Log-Msg 'ERROR' "Model store unavailable at $ModelsRoot"
+    exit 41
+  }
   elseif (-not (Test-Path -LiteralPath $OllamaExe)) {
     Log-Msg 'ERROR' "ollama.exe not found at $OllamaExe"
     exit 40
@@ -77,7 +84,7 @@ else {
     $psi.CreateNoWindow = $true
     $psi.EnvironmentVariables['OLLAMA_HOST'] = "127.0.0.1:$Port"
     $psi.EnvironmentVariables['OLLAMA_DEBUG'] = 'false'
-    if (Test-Path -LiteralPath (Join-Path $ModelsRoot 'blobs')) { $psi.EnvironmentVariables['OLLAMA_MODELS'] = $ModelsRoot }
+    $psi.EnvironmentVariables['OLLAMA_MODELS'] = $ModelsRoot
     if ($GpuByPort.ContainsKey($Port)) {
       $psi.EnvironmentVariables['CUDA_VISIBLE_DEVICES'] = $GpuByPort[$Port]
       $psi.EnvironmentVariables['OLLAMA_VULKAN'] = '0'

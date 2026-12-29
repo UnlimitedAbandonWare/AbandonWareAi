@@ -36,13 +36,23 @@ import demo1_vibe_skill_router as vibe  # noqa: E402
 SCHEMA = "awx.skill-router.v1"
 SKILLS_DIR = ".agents/skills"
 
-# (name, user text, expected primary skill or None-for-fallback,
-#  expected intent or None-any)
+# A consolidated workflow must resolve to BOTH its live owner and its
+# original, executable section. Keep these expectations independent of YAML.
+SECTION_OWNERS = {
+    "demo1-meta-display-simple-caption": "demo1-meta-display-webapp",
+    "references/procedures-detail.md#demo1-nova-focus": "demo1-work-ledger",
+    "demo1-meta-display-db-export": "demo1-db-agent-cli",
+    "demo1-rag-platform": "demo1-core-request-router",
+    "demo1-api-routing-inventory": "demo1-core-request-router",
+    "demo1-agent-change-plane": "demo1-shared-vision-orchestrator",
+}
+
+# (name, user text, required workflow, expected intent)
 REGRESSION = [
     ("lens-caption-ko", "안경 렌즈 캡션 표시 시간을 바꿔줘",
      "demo1-meta-display-simple-caption", "meta-display"),
     ("nova-focus-ko", "노바 집중 대화 모드를 구현해줘",
-     "demo1-nova-focus", "nova-focus"),
+     "references/procedures-detail.md#demo1-nova-focus", "nova-focus"),
     ("db-export-ko", "대화 db export 해줘",
      "demo1-meta-display-db-export", "db-export"),
     ("safe-cleanup-ko", "디스크 잔여물 정리해줘",
@@ -74,7 +84,7 @@ def _load(args):
 def cmd_resolve(args) -> tuple[dict, int]:
     try:
         index = _load(args)
-        result = vibe.resolve(index, args.text or "", args.root)
+        result = vibe.resolve(index, args.text or "", args.root, include_section=True)
     except (OSError, ValueError, KeyError, TypeError) as error:
         return {"schemaVersion": SCHEMA, "status": "error",
                 "reason": str(error) or "index-load-failed"}, 2
@@ -194,16 +204,18 @@ def cmd_regression(args) -> tuple[dict, int]:
                 "failures": [str(error)]}, 4
     failures, passed = [], 0
     for name, text, want_skill, want_intent in REGRESSION:
-        result = vibe.resolve(index, text, args.root)
+        result = vibe.resolve(index, text, args.root, include_section=True)
         got_skill, got_intent = result.get("primary"), result.get("intent")
-        if got_skill == want_skill and (want_intent is None
-                                      or got_intent == want_intent):
+        owner = SECTION_OWNERS.get(want_skill, want_skill)
+        section = want_skill if want_skill in SECTION_OWNERS else None
+        if (got_skill, got_intent, result.get("skillSection")) == (owner, want_intent, section):
             passed += 1
         else:
             failures.append({
                 "case": name, "text": text,
-                "want": {"primary": want_skill, "intent": want_intent},
+                "want": {"primary": owner, "intent": want_intent, "section": section},
                 "got": {"primary": got_skill, "intent": got_intent,
+                        "section": result.get("skillSection"),
                         "score": result.get("score")}})
     return {"schemaVersion": SCHEMA, "ok": not failures,
             "total": len(REGRESSION), "passed": passed,

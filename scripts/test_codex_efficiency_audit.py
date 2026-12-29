@@ -748,6 +748,33 @@ class D09RegressionTest(unittest.TestCase):
             self.assertIn("scripts/dot_tool_pick.py", scripts_seen)
             self.assertNotIn("scripts/other_unrelated_script.py", scripts_seen)
 
+    def test_project_sample_is_shared_when_name_and_mtime_disagree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            today = date.today().isoformat()
+            for hour, age, cwd in [(22, 0, REPO.parent), (21, 60, REPO), (10, 5, REPO)]:
+                path = _write_rollout(tmp, f"rollout-{today}T{hour}-00-00-demo.jsonl", [
+                    {"type": "session_meta", "payload": {"cwd": str(cwd)}},
+                    _exec("p", f"python -B scripts/sample{hour}.py"),
+                ])
+                stamp = time.time() - age
+                os.utime(path, (stamp, stamp))
+            report = audit.build_report(Path(tmp), 3, 1, 10, project_cwd=str(REPO))
+            self.assertEqual(report["coverage"]["observed_files"], 1)
+            self.assertEqual(report["scanProfile"]["filesSelected"],
+                             {"audit": 1, "readStats": 1, "uaw": 1})
+            self.assertEqual([r["script"] for r in report["topRepeatedScripts"]],
+                             ["scripts/sample10.py"])
+
+    def test_explicit_sample_still_honors_scope_and_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [_write_rollout(tmp, f"rollout-{date.today()}T10-00-0{i}-demo.jsonl", [
+                {"type": "session_meta", "payload": {"cwd": str(cwd)}},
+                _exec("p", f"python -B scripts/sample{i}.py"),
+            ]) for i, cwd in enumerate([REPO.parent, REPO, REPO])]
+            ctx = audit.collect_single_pass(tmp, 3, 1, files, project_cwd=str(REPO))
+            self.assertEqual(ctx["coverage"]["observed_files"], 1)
+            self.assertEqual(list(ctx["out"]["sessions"]), [files[1].name])
+
     def test_project_cwd_normalization_blocks_dotdot_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
             today = date.today().strftime("%Y-%m-%d")

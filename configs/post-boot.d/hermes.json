@@ -9,7 +9,7 @@
       "phase": "bridges",
       "order": 30,
       "enabled": true,
-      "description": "Windowless Hermes messaging gateway replacing the legacy cmd.exe-wrapped Hermes_Gateway task action.",
+      "description": "AWX-HermesEnsure owns logon. Manual Hermes_Gateway uses the same guarded launcher. The gateway command below describes its child process.",
       "dependsOn": [],
       "ports": [],
       "retry": {
@@ -82,10 +82,12 @@
       "scheduledTask": {
         "name": "Hermes_Gateway",
         "replaceWrapper": "%LOCALAPPDATA%\\hermes\\gateway-service\\Hermes_Gateway.cmd",
+        "logonOwner": "AWX-HermesEnsure",
+        "logonTriggerEnabled": false,
         "action": {
-          "execute": "%LOCALAPPDATA%\\hermes\\hermes-agent\\venv\\Scripts\\pythonw.exe",
-          "arguments": "-m hermes_cli.main gateway run",
-          "workingDirectory": "%LOCALAPPDATA%\\hermes\\hermes-agent"
+          "execute": "powershell.exe",
+          "arguments": "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"%PROJECT_ROOT%\\scripts\\post_boot_hermes_launch.ps1\" -Headless",
+          "workingDirectory": "%PROJECT_ROOT%"
         },
         "multipleInstances": "IgnoreNew",
         "hidden": true

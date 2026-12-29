@@ -185,10 +185,23 @@ function Get-DefaultPortState {
     })
 }
 
+function Get-DesktopFastModelsPath {
+    if (-not [string]::IsNullOrWhiteSpace($env:OLLAMA_MODELS)) { return $env:OLLAMA_MODELS }
+    if ([Environment]::GetEnvironmentVariable('OLLAMA_MODELS', 'User') -eq 'E:\models' -or
+        ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains 'E:\Ollama\program') {
+        return 'E:\models'
+    }
+    return (Join-Path $env:USERPROFILE '.ollama\models')
+}
+
 function Test-DefaultStorePath {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
 
+    if ($Path -eq 'E:\models') {
+        return ((Test-Path -LiteralPath 'E:\models\blobs' -PathType Container) -and
+            (Test-Path -LiteralPath 'E:\models\manifests' -PathType Container))
+    }
     return (Test-Path -LiteralPath $Path -PathType Container)
 }
 
@@ -331,7 +344,9 @@ function Start-DefaultOllamaProcess {
     [CmdletBinding()]
     param([Parameter(Mandatory)][pscustomobject]$Spec)
 
-    $ollamaCommand = Get-Command 'ollama.exe' -ErrorAction SilentlyContinue
+    $command = if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains 'E:\Ollama\program') { 'E:\Ollama\program\ollama.exe' } else { 'ollama.exe' }
+    $ollamaCommand = Get-Command $command -ErrorAction SilentlyContinue
+    if ($null -eq $ollamaCommand -and $command -ne 'ollama.exe') { throw 'ollama-executable-missing' }
     if ($null -eq $ollamaCommand) {
         $ollamaCommand = Get-Command 'ollama' -ErrorAction Stop
     }
@@ -815,7 +830,7 @@ function Test-DesktopDualOllamaPreflight {
     param(
         [ValidateSet('ValidateOnly', 'Start')]
         [string]$Mode = 'ValidateOnly',
-        [string]$FastModelsPath = $(if ([string]::IsNullOrWhiteSpace($env:OLLAMA_MODELS)) { Join-Path $env:USERPROFILE '.ollama\models' } else { $env:OLLAMA_MODELS }),
+        [string]$FastModelsPath = $(Get-DesktopFastModelsPath),
         [string]$MainModelsPath = 'E:\models',
         [scriptblock]$GpuInventoryProvider = { Get-DefaultGpuInventory },
         [scriptblock]$PortStateProvider = { param($Ports) Get-DefaultPortState -Ports $Ports },
@@ -864,7 +879,7 @@ function Invoke-DesktopDualOllamaSetup {
     param(
         [ValidateSet('ValidateOnly', 'Start')]
         [string]$Mode = 'ValidateOnly',
-        [string]$FastModelsPath = $(if ([string]::IsNullOrWhiteSpace($env:OLLAMA_MODELS)) { Join-Path $env:USERPROFILE '.ollama\models' } else { $env:OLLAMA_MODELS }),
+        [string]$FastModelsPath = $(Get-DesktopFastModelsPath),
         [string]$MainModelsPath = 'E:\models',
         [scriptblock]$GpuInventoryProvider = { Get-DefaultGpuInventory },
         [scriptblock]$PortStateProvider = { param($Ports) Get-DefaultPortState -Ports $Ports },

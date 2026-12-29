@@ -552,7 +552,8 @@ _SD_SKILL_PREFIX = re.compile(
 _SD_STOP = re.compile(
     r"(?:^|[.!?…;\n|,])\s*"
     r"(?:(?:아니(?:요)?|일단|우선|이제|지금은|여기서|여기까지(?:\s*하고)?|이쯤에서|잠시|잠깐)\s+)*"
-    r"(?:잠깐(?:만)?|그만(?:\s*해)?|멈춰|중단(?:\s*해)?|기다려|끝까지\s*들어\s*봐|"
+    r"(?:잠깐(?:만)?|그만(?:\s*해)?|멈춰(?:\s*봐)?|멈춤(?=\s*(?:$|[,.!?…;\n]))|중단(?:\s*해)?|기다려|"
+    r"끝까지\s*(?:들어\s*봐|들으라고|들어(?=\s*(?:$|[,.!?…;\n]|줘|주세요|주십시오)))|"
     r"(?:더\s*)?(?:진행|계속|실행)하지\s*(?:마(?:라|세요)?|말아)|"
     r"(?:please\s+)?(?:stop|wait|hold on))"
     r"(?:\s*(?:줘|주세요|주십시오|요))?"
@@ -582,7 +583,7 @@ _SD_DEVELOP_LIMIT = re.compile(
     re.I,
 )
 _SD_KOREAN_ACTION = re.compile(
-    r"(.+?)\s+(?:(?:개발|수정|변경|구현|개선|확인|검증|조사|점검|테스트|디버깅|리팩터링|분석|정리)\s*해|"
+    r"(.+?)\s+(?:(?:개발|수정|변경|구현|개선|적용|확인|검증|조사|점검|테스트|디버깅|리팩터링|분석|정리)\s*해|"
     r"고쳐|바꿔|살펴봐|추가해|삭제해|이어\s*(?:가|서\s*해))(?:\s*(?:줘|주세요|주십시오))?[.!?]*"
 )
 _SD_ENGLISH_ACTION = re.compile(
@@ -599,7 +600,7 @@ _SD_VAGUE_TARGET = re.compile(
 
 def _skydive_development_request(body):
     body = body.strip().removeprefix("|").lstrip()
-    if _SD_DATA.match(body):
+    if _SD_DATA.match(body) or _REFERENCE_LABEL.match(body):
         return False
     # A quoted file path can name a target, but a quoted instruction cannot.
     def quoted_target(quote):
@@ -613,7 +614,19 @@ def _skydive_development_request(body):
     request = re.split(r"(?<=[.!?])[^\S\n]+|\n", direct, maxsplit=1)[0].strip()
     action = _SD_KOREAN_ACTION.fullmatch(request) or _SD_ENGLISH_ACTION.fullmatch(request)
     target = action[1].strip() if action else ""
-    if action and re.search(r"정리\s*해", request[action.end(1):]):
+    # Removing a quoted instruction can leave a Korean particle as the only target.
+    if not action or target in {"을", "를", "만", "대로", "이걸", "그걸"}:
+        return False
+    verb = request[action.end(1):].strip()
+    if verb.startswith("확인") and re.search(r"(?:진행\s*(?:상황|상태)|작업\s*상태)(?:만|[을를])?$", target):
+        return False
+    if verb.startswith("적용"):
+        # The object must stand on its own, not refer back to supplied instructions.
+        if re.search(r"(?:대로|지시(?:사항)?|명령|내용|요청|인용문|예시)(?:만|[을를])?$", target):
+            return False
+        if re.search(r"적용\s*하지\s*(?:마|말|않)", direct):
+            return False
+    if re.search(r"정리\s*해", verb):
         if not re.search(r"(?:소스|코드|모듈|스크립트|클래스|함수|패키지|\.\w+\b)", target):
             return False
     return bool(re.search(r"\w", target) and not _SD_VAGUE_TARGET.fullmatch(target))
@@ -713,7 +726,9 @@ def skydive_recommendation(index, user_text, root):
         if entry.get("readOnly"):
             result.update(access="read-only", readOnly=True)
         return _finalize_skill_plan(root, result, index.get("families") or {})
-    return {**result, "reason": "skydive-unsupported-tag"}
+    reason = ("skydive-tag-not-indexed" if marker[0] in ("[SD개발]", "[SD접수]")
+              else "skydive-unsupported-tag")
+    return {**result, "reason": reason}
 
 
 _BROWSER_DENIED = re.compile(
@@ -862,14 +877,50 @@ def _family_veto_skills(families, forbidden):
     return hard, soft - hard
 
 
-def _finalize_skill_plan(root, result, families):
+def _section_present(root, owner, content, section):
+    if not isinstance(section, str):
+        return False
+    ref, _, heading = section.rpartition("#")
+    if not skill_name_valid(heading):
+        return False
+    if ref:
+        if not re.fullmatch(r"references/[a-z0-9_-]+\.md", ref) or ref.encode() not in content:
+            return False
+        folder = Path(root) / SKILLS_DIR / owner
+        path = folder / ref
+        try:
+            if not path.resolve().is_relative_to(folder.resolve()):
+                return False
+            content = path.read_bytes()
+        except OSError:
+            return False
+    elif "#" in section:
+        return False
+    lines = content.decode("utf-8-sig", errors="replace").splitlines()
+    starts = [i for i, line in enumerate(lines) if line.rstrip() == f"### {heading}"]
+    if len(starts) != 1:
+        return False
+    first = next((s.strip() for s in lines[starts[0] + 1:] if s.strip()), "")
+    return bool(first) and not first.startswith(("#", "<!--"))
+
+
+def _finalize_skill_plan(root, result, families, *, section=None):
     redirects = {}
     missing = set()
+    bodies = {}
+
+    def redirect(skill):
+        if skill not in bodies:
+            try:
+                bodies[skill] = (Path(root) / SKILLS_DIR / skill / "SKILL.md").read_bytes()
+            except OSError:
+                bodies[skill] = b""
+        return _frontmatter_redirect(root, skill, content=bodies[skill])
 
     def follow(name):
         if name is None:
             return None
-        final = _follow_redirects(root, name, redirects)
+        final = _follow_redirects(root, name, redirects, read_redirect=redirect)
         if not _skill_exists(root, final):
             missing.add(final)
         return final
@@ -900,6 +951,12 @@ def _finalize_skill_plan(root, result, families):
         result["guards"] = [guard for guard in result["guards"] if guard != result["primary"]]
     if result["optional"] == result["primary"] or result["optional"] in result.get("guards", []):
         result["optional"] = None
+    if section is not None and result["primary"]:
+        # A consolidated workflow must be present exactly once in the final owner's body.
+        if not _section_present(root, result["primary"], bodies[result["primary"]], section):
+            return {"schemaVersion": SCHEMA, "status": "error", "reason": "invalid-skill-section",
+                    "primary": None, "optional": None, "guards": []}
+        result["skillSection"] = section
     candidates = [s for s in (result["primary"], *result.get("guards", []), result["optional"]) if s]
     if len(candidates) > 3:
         result["skillLoadout"] = candidates[:3]
@@ -1005,7 +1062,7 @@ def _positive_weight(entry, positive_stats):
     return min(10.0, max(0.0, weight))
 
 
-def resolve(index, user_text, root=".", positive_stats=None):
+def resolve(index, user_text, root=".", positive_stats=None, *, include_section=False):
     skydive = skydive_recommendation(index, user_text, root)
     if skydive is not None:
         return skydive
@@ -1013,6 +1070,14 @@ def resolve(index, user_text, root=".", positive_stats=None):
     if tools is not None:
         return tools
     text = _norm(_recommendation_text(user_text, index))
+    named = re.match(r"^\s*\$([a-z0-9][a-z0-9_-]*)(?=\s|$)", user_text or "")
+    # An excluded name can itself be an index keyword. Strip mentions before
+    # scoring so a denial or an undecided choice cannot win by either path.
+    if named and re.match(
+            r"\s*[,.:;!?-]?\s*(?:(?:do\s+not|don't|never|avoid|without|or|instead\s+of)\b|"
+            r"대신|또는|혹은|말고|아니라|제외|금지)", user_text[named.end():], re.I):
+        text = re.sub(r"\$[a-z0-9][a-z0-9_-]*", " ", text).strip()
+        named = None
     browser_denied = _BROWSER_DENIED.search(user_text or "")
     families = index.get("families") or {}
     defaults = index.get("default_forbid_families") or []
@@ -1061,6 +1126,12 @@ def resolve(index, user_text, root=".", positive_stats=None):
         scored = stop_hits
     elif readonly_hits:
         scored = readonly_hits
+    elif tier == "tier0_light":
+        # Only a leading affirmative invocation can nominate a skill. Keep normal
+        # family vetoes, alias checks and the stop/read-only precedence above.
+        if named and text.startswith(named.group().strip()) and _skill_exists(root, named[1]):
+            if not (browser_denied and named[1] in ("demo1-browser-quality", "virtual-chat-user")):
+                scored = [(1, {"intent": "explicit-skill", "primary_skill": named[1]})]
     # `explicit: true` intents name a gated family/flow in the user's own words;
     # any scored explicit intent outranks generic intents regardless of score
     # (e.g. "PatchDrop" must not lose to source-write's `patch` substring).
@@ -1181,7 +1252,8 @@ def resolve(index, user_text, root=".", positive_stats=None):
         guards = _invariant_guards(index)
         if guards:
             result["guards"] = guards
-    return _finalize_skill_plan(root, result, families)
+    section = best.get("skill_section") if include_section and primary == best.get("primary_skill") else None
+    return _finalize_skill_plan(root, result, families, section=section)
 
 
 def _list_intents(index):

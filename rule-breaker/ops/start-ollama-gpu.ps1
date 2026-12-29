@@ -78,6 +78,13 @@ function Assert-LaunchHeadroom {
 }
 
 function Start-PinnedOllama([string]$Log, [string]$LaunchFile) {
+  $ollama = 'ollama.exe'
+  if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains 'E:\Ollama\program') {
+    $ollama = 'E:\Ollama\program\ollama.exe'
+    if (-not (Test-Path -LiteralPath 'E:\models\blobs' -PathType Container) -or
+        -not (Test-Path -LiteralPath 'E:\models\manifests' -PathType Container)) { throw 'ollama-model-store-missing' }
+    $env:OLLAMA_MODELS = 'E:\models'
+  }
   $env:CUDA_VISIBLE_DEVICES = $cfg.Uuid
   $env:OLLAMA_HOST = "127.0.0.1:$($cfg.Port)"
   $env:OLLAMA_FLASH_ATTENTION = '1'
@@ -90,7 +97,7 @@ function Start-PinnedOllama([string]$Log, [string]$LaunchFile) {
   $env:OLLAMA_KEEP_ALIVE = '10m'
   $env:OLLAMA_GPU_OVERHEAD = "$($cfg.Overhead)"
   $env:OLLAMA_MAX_QUEUE = '16'
-  $server = Start-Process -PassThru -WindowStyle Hidden -FilePath 'ollama.exe' -ArgumentList 'serve' -RedirectStandardError $Log -RedirectStandardOutput "$Log.out"
+  $server = Start-Process -PassThru -WindowStyle Hidden -FilePath $ollama -ArgumentList 'serve' -RedirectStandardError $Log -RedirectStandardOutput "$Log.out"
   if ($server.HasExited) { throw "Ollama exited before readiness on $($cfg.Port)" }
   # Keep the launch identity if the child is still starting when this invocation times out.
   [IO.File]::WriteAllText($LaunchFile, "$($server.Id) $($server.StartTime.ToUniversalTime().Ticks)")

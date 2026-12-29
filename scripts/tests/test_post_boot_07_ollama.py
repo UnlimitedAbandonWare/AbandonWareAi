@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'post_boot_ollama_wrapper.ps1'
 AUTOSTART_SWEEP = ROOT / 'scripts' / 'check_and_autostart_services.ps1'
-CONFIG = ROOT / 'data' / 'agent-handoff' / 'post-boot-20261127' / 'staged_configs' / 'startup.d' / 'ollama.json'
+CONFIG = ROOT / 'configs' / 'post-boot.d' / 'ollama.json'
 PYTHON_PROCESS_EXE = getattr(sys, '_base_executable', sys.executable)
 
 
@@ -221,7 +221,7 @@ exit 0
 
         target = config['target']
         self.assertEqual('C:/Users/nninn/AppData/Local/Ollama/Start-OllamaUnifiedEndpoints.ps1', target['script'])
-        self.assertEqual('C:/Users/nninn/AppData/Local/Programs/Ollama/ollama.exe', target['ollamaExecutable'])
+        self.assertEqual('E:/Ollama/program/ollama.exe', target['ollamaExecutable'])
         self.assertEqual('powershell.exe', target['executable'])
         self.assertNotIn('cmd.exe', json.dumps(target).lower())
         self.assertNotIn('start-ollama11435.bat', json.dumps(target).lower())
@@ -242,10 +242,14 @@ exit 0
 
     def test_autostart_sweep_section3_uses_tier1_wrapper_not_tier3(self):
         text = AUTOSTART_SWEEP.read_text(encoding='utf-8-sig')
-        self.assertIn('# 3. ', text)
-        self.assertIn('# 4. ', text)
-        section = text[text.index('# 3. '):text.index('# 4. ')]
-        self.assertIn('Get-Listeners 11435', section)
+        ready = text[text.index('function Test-OllamaReady {'):text.index('function Read-PythonStatus')]
+        section = text[text.index('function Invoke-OllamaCheck {'):text.index('function Get-RuleBreakerHealth {')]
+        self.assertIn('Get-NetTCPConnection -State Listen -LocalPort 11435', ready)
+        self.assertIn('http://127.0.0.1:11435/api/tags', ready)
+        self.assertIn('Test-OllamaReady', section)
+        self.assertIn('Test-OllamaRecoveryActive', section)
+        self.assertIn('Start-Detached $shell', section)
+        section = ready + section
         self.assertIn('Ollama-Embed-11435', section)
         self.assertIn('post_boot_ollama_wrapper.ps1', section)
         self.assertIn("'-Run','-Port','11435'", section)

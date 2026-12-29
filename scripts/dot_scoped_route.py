@@ -30,6 +30,14 @@ _GITHUB_COMMIT = re.compile(r"(?<![a-z0-9])github(?![a-z0-9])|깃허브", re.I)
 _READ = re.compile(r"\b(?:read|review|inspect|show|look\s+up|get|summari[sz]e|latest|report)\b|최신|읽|조회|확인|보고서", re.I)
 _READ_RUN = re.compile(
     r"\b(?:results?|status|receipts?)\b|(?:결과|상태|완료)\s*(?:조회|확인|검사|보고)?", re.I)
+# Accept a result workflow as a design subject only. Ambiguous requests
+# and separate retrieval clauses keep the exact-ID requirement.
+_RESULT_WORKFLOW = re.compile(
+    r"(?:devin|데빈)\s*(?:배정\s*·\s*)?결과\s*(?:회수|수집)(?:와|과|·|\s+및)?\s*(?:(?:독립\s*)?검증\s*)?"
+    r"(?:연계(?:를 위한)?\s*)?(?:기존\s*)?(?:스킬|워크플로우?|절차)(?:을|를)?\s*(?:개선|개량|설계|최적화)"
+    r"(?:해\s*(?:줘|주세요))?"
+    r"|\b(?:improve|redesign|design|optimi[sz]e)\s+(?:the\s+)?(?:skill\s+)?"
+    r"(?:skills?|workflows?)\s+for\s+devin\s+results?(?:\s+and\s+verification)?", re.I)
 _RUN_MARKER = re.compile(
     r"(?<![\w-])(?:--run-id|(?:sub[- ]?)?run[-_ ]?ids?|실행\s*ids?)"
     r"(?:는|가|를|은|의|만)?(?=\s|[:=]|$)\s*[:=]?\s*", re.I)
@@ -203,6 +211,10 @@ def scoped_route(root, ask, text, *, explicit_commit=False, denied_commit=False)
     run_read = bool(_READ_RUN.search(text) and
                     (named_run or has_devin and not _DISPATCH.search(text)))
     format_read = bool(_REPORT_FORMAT.search(text))
+    if (run_read and not named_run and not format_read and not _REPORT_PATH.search(ask)
+            and _RESULT_WORKFLOW.fullmatch(text.rstrip(".!? "))):
+        return {"intent": None, "reason": "workflow design", "action": "use-request-context",
+                "status": "no-tool-needed"}
     if named_run and not format_read and re.search(r"조회|확인|\b(?:check|lookup)\b", text):
         run_read = True
     if not run_read and not format_read and _REPORT_PATH.search(ask) and _READ.search(text):

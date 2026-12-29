@@ -610,6 +610,7 @@ def evaluate_trigger(
     commands: list[str] = []
     primary_skill = ""
     intent_id = "general"
+    routed = {}
 
     # Deterministic skill router (supports test stubs exposing resolve_ask and live vsr.resolve)
     try:
@@ -622,7 +623,7 @@ def evaluate_trigger(
                 primary_skill = str(routed.get("primary") or "")
         elif index_path.is_file() and hasattr(vsr, "load_index") and hasattr(vsr, "resolve"):
             idx = vsr.load_index(root, vsr.DEFAULT_INDEX)
-            routed = vsr.resolve(idx, clean, root=str(root))
+            routed = vsr.resolve(idx, clean, root=str(root), include_section=True)
             intent_id = str(routed.get("intent") or "fallback")
             rec_list = routed.get("recommended") if isinstance(routed.get("recommended"), list) else []
             primary_skill = str(routed.get("primary") or (rec_list[0] if rec_list else "") or "")
@@ -767,6 +768,8 @@ def evaluate_trigger(
     parts.append(f"AUTO_TRIGGER[{tag}]")
     if primary_skill and primary_skill != "demo1-vibe-max-agency":
         parts.append(f"skill={primary_skill}" + ("(warn:cb)" if skill_health != "ok" else ""))
+        if primary_skill == routed.get("primary") and routed.get("skillSection"):
+            parts.append(f"section={routed['skillSection']}")
     parts.append(f"lane={lane['owner']}")
     if not lease_check["allowed"]:
         parts.append(f"LEASE_CONFLICT={lease_check['conflicts'][0]}")
@@ -798,14 +801,16 @@ def evaluate_trigger(
             try:
                 import dev_knowledge_catalog as dkc
                 ask_q = " ".join([*(Path(p).stem for p in rat_paths[:3]), clean[:120]]).strip()
-                kres = dkc.query_catalog(root, ask=ask_q, targets=rat_paths or None, max_bytes=900, limit=3)
+                # A single clipped, ineligible hit used to hide valid path matches.
+                # Only one accepted summary is ever admitted to the hook.
+                kres = dkc.query_catalog(root, ask=ask_q, targets=rat_paths or None,
+                                         max_bytes=5200 if rat_paths else 900, limit=6 if rat_paths else 3)
                 k_items = kres.get("entries") or kres.get("matches") or []
                 if rat_paths and not k_items:
                     kres = dkc.query_catalog(root, ask=ask_q, max_bytes=900, limit=3)
                     k_items = kres.get("entries") or kres.get("matches") or []
-                for item in k_items:
-                    if not isinstance(item, dict):
-                        continue
+                for item in sorted((i for i in k_items if isinstance(i, dict)),
+                                   key=lambda i: i.get("sourceFreshness") == "drifted"):
                     vclass = str(item.get("validityClass") or "")
                     if vclass not in {"FAILURE_LESSON_PRESERVE", "IMMEDIATE_REUSE", "ADAPT_FOR_CURRENT"}:
                         continue

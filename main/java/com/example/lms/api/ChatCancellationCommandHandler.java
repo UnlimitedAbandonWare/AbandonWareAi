@@ -42,12 +42,12 @@ public final class ChatCancellationCommandHandler {
             return Result.notCancelled("run_not_found_or_not_cancellable");
         }
         boolean cancelled = false;
+        boolean derivedCancelled = false;
         try {
             cancelled = runRegistry != null
                     && runRegistry.cancelExact(sessionId, runToken, stoppedMarker);
             // Durable owner/session/run lookup also works after the origin run's registry TTL or a restart.
-            boolean derivedCancelled = cancelDerivedExact.getAsBoolean();
-            cancelled = cancelled || derivedCancelled;
+            derivedCancelled = cancelDerivedExact.getAsBoolean();
         } catch (Exception cancellationFailure) {
             if (!cancelled) {
                 return Result.notCancelled("cancel_failed");
@@ -55,16 +55,22 @@ public final class ChatCancellationCommandHandler {
             log.warn("[AWX][chat-cancel] derived cancellation failed after exact stop type={}",
                     cancellationFailure.getClass().getSimpleName());
         }
-        return cancelled ? new Result(true, "cancelled") : Result.notCancelled("run_not_found_or_not_cancellable");
+        return cancelled || derivedCancelled
+                ? new Result(cancelled, derivedCancelled, "cancelled")
+                : Result.notCancelled("run_not_found_or_not_cancellable");
     }
 
-    public record Result(boolean cancelled, String reason) {
+    public record Result(boolean mainCancelled, boolean derivedCancelled, String reason) {
+        // Compatibility for callers interested in either cancellation, not a main-run terminal receipt.
+        public boolean cancelled() { return mainCancelled || derivedCancelled; }
+
         private static Result notCancelled(String reason) {
-            return new Result(false, reason);
+            return new Result(false, false, reason);
         }
 
         public Map<String, Object> body() {
-            return Map.of("cancelled", cancelled, "reason", reason);
+            return Map.of("cancelled", cancelled(), "mainCancelled", mainCancelled,
+                    "derivedCancelled", derivedCancelled, "reason", reason);
         }
     }
 }

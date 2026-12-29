@@ -152,6 +152,25 @@ class AutoRefreshTest(unittest.TestCase):
         self.assertEqual(self.tick()['status'], 'NO_CHANGE')
         self.build.assert_not_called()
 
+    def test_scoped_receipt_does_not_adopt_unreleased_java(self):
+        self.change()
+        java = self.root / 'main/java/Pending.java'
+        java.parent.mkdir(parents=True)
+        java.write_text('class Pending {}', encoding='utf-8')
+        current = auto.digests(auto.source_snapshot(self.root))
+        signature = auto.snapshot_digest(current)
+        sha = 'b' * 64
+        release = 'boot-' + sha[:20]
+        auto.refresh.save(self.root / 'run/g2-runtime/current.json', {'release': release, 'pid': 42})
+        running = {'main': {'release': release, 'alive': True, 'ready': True, 'pid': 42}}
+        with patch.object(auto, 'runtime_status', return_value=running):
+            for key in ('scopedChatJs', 'classOverlay'):
+                with self.subTest(key=key):
+                    build = {'sha256': sha, 'packagedDigestsSha256': signature, key: {'pin': 'partial'}}
+                    self.assertFalse(auto.verified_attempt_release(
+                        self.root, 'main', {'snapshot': current, 'sourceSha256': signature}, build,
+                        {'verdict': 'PASS', 'jarSha256': sha}, {'pid': 42}))
+
     def test_historical_dev_cycle_cannot_adopt_snapshot_after_runtime_rollback(self):
         if self.state.exists():
             self.state.unlink()
@@ -1058,6 +1077,259 @@ class AutoRefreshTest(unittest.TestCase):
         self.enterContext(patch('chat_static_release.incumbent', return_value=('c' * 64, self.jar)))
         return paths, current
 
+    def test_only_exact_completed_css_ticket_survives_unfinished_engine(self):
+        paths, current = self.selective_fixture()
+        with ZipFile(self.jar, 'a') as archive:
+            archive.writestr('BOOT-INF/classes/static/css/chat-alpha.css', b'.serving {}')
+        state = auto.refresh.read(self.state)
+        state['completedImages'] = {}
+        auto.refresh.save(self.state, state)
+        one = {'id': 'style', 'state': 'pending', 'postimages': {paths[0]: current[paths[0]]},
+               'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                              'runId': 'fixture-run', 'taskId': None}}
+        pair = {**one, 'id': 'joint', 'postimages': {name: current[name] for name in paths}}
+        control = {'claims': [{'paths': ['main/java/Engine.java']}], 'portAuth': None,
+                   'verifyQueue': [pair], 'counts': {'verifyPending': 1}}
+        with patch.object(auto.coordinator, 'read_status', return_value=control):
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_SOURCE_LEASE')
+            self.build.assert_not_called()
+            control['verifyQueue'].append(one)
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.args[3], ['style'])
+        self.assertEqual(self.build.call_args.kwargs['static_overlay']['path'], paths[0])
+        self.assertEqual(self.build.call_args.kwargs['static_overlay']['before'], auto.static.sha(b'.serving {}'))
+
+    def test_sole_style_prefers_scoped_cycle_and_never_falls_through_after_failure(self):
+        paths, _ = self.selective_fixture()
+        self.change('before')
+        (self.root / paths[1]).write_bytes(b'.old {}')
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.kwargs['static_overlay']['path'], paths[0])
+        failure = {'verdict': 'FAIL', 'classification': 'candidate-failed'}
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, failure)):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_FAIL')
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.build.assert_called_once()
+
+    def paired_fixture(self):
+        paths, _ = self.selective_fixture()
+        style, other = paths
+        intro = auto.static.INTRO
+        html = self.root / intro
+        html.parent.mkdir(parents=True)
+        before = b'<details class="rag-intro__details"><summary>Old</summary></details>'
+        after = before.replace(b'Old', b'New')
+        html.write_bytes(after)
+        with ZipFile(self.jar, 'a') as archive:
+            entry = 'BOOT-INF/classes/' + style.removeprefix('main/resources/')
+            archive.writestr(entry, b'.old {}')
+            archive.writestr(auto.static.TEMPLATE, before)
+        state = auto.refresh.read(self.state)
+        state['baseline'][intro] = auto.static.sha(before)
+        (self.root / other).write_bytes(b'.old {}')
+        self.change('before')
+        current = auto.digests(auto.source_snapshot(self.root))
+        images = {name: current[name] for name in (style, intro)}
+        state['completedImages'] = {name: [state['baseline'][name], sha] for name, sha in images.items()}
+        auto.refresh.save(self.state, state)
+        ticket = {'id': 'paired-design', 'state': 'pending', 'paths': sorted(images), 'postimages': images,
+                  'completion': {'claimGeneration': 1, 'claimAcquiredAt': '2026-12-02T12:00:00+00:00',
+                                 'runId': 'fixture-run', 'taskId': None}}
+        control = {'claims': [], 'portAuth': None, 'verifyQueue': [ticket], 'counts': {'verifyPending': 1}}
+        self.enterContext(patch.object(auto.coordinator, 'read_status', return_value=control))
+        return style, html, ticket, control
+
+    def test_exact_paired_ticket_selects_and_fences_both_paths(self):
+        style, html, ticket, _ = self.paired_fixture()
+        self.change('unrelated unverified JavaScript')
+        images = ticket['postimages']
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        self.assertEqual(pending['snapshot'], images)
+        self.assertEqual(pending['sourceSha256'], auto.snapshot_digest(images))
+        self.assertEqual(self.build.call_args.args[3], [ticket['id']])
+        self.assertEqual(auto.static.postimages(self.build.call_args.kwargs['static_overlay']), images)
+        self.assertEqual(self.writer.call_args.args[1], set(images))
+
+        newer = b'newer verified walkthrough'
+        html.write_bytes(newer)
+        self.leases.return_value = [(self.THREAD, self.epoch + 12, self.epoch + 18,
+                                    {auto.static.INTRO: images[auto.static.INTRO]},
+                                    {auto.static.INTRO: auto.static.sha(newer)})]
+        self.turns.return_value = {self.THREAD: [(self.epoch + 10, self.epoch + 20)]}
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, {'verdict': 'PASS'})):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_PASS')
+        saved = auto.refresh.read(self.state)
+        self.assertEqual({name: saved['baseline'][name] for name in images}, images)
+        self.assertEqual(saved['completedImages'][auto.static.INTRO],
+                         [images[auto.static.INTRO], auto.static.sha(newer)])
+        self.assertNotIn(style, saved['completedImages'])
+        self.assertEqual(saved['baseline'][self.SOURCE], self.before)
+
+    def test_stale_paired_ticket_cannot_use_split_journal_evidence(self):
+        style, _, ticket, _ = self.paired_fixture()
+        style_sha = ticket['postimages'][style]
+        for broken in ({style: style_sha, auto.static.INTRO: 'b' * 64}, {style: style_sha}):
+            with self.subTest(paths=sorted(broken)):
+                ticket['postimages'] = broken
+                self.assertEqual(self.tick()['status'], 'WAITING_FOR_DESIGN_EVIDENCE')
+        self.build.assert_not_called()
+
+    def test_stale_pair_cannot_release_its_current_css_via_overlapping_solo_ticket(self):
+        style, _, ticket, control = self.paired_fixture()
+        ticket['postimages'] = {**ticket['postimages'], auto.static.INTRO: 'b' * 64}
+        control['verifyQueue'].append({**ticket, 'id': 'solo-overlap', 'paths': [style],
+                                       'postimages': {style: ticket['postimages'][style]}})
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_DESIGN_EVIDENCE')
+        self.build.assert_not_called()
+
+    def test_overlapping_scoped_ticket_ids_do_not_fall_through(self):
+        style, _, ticket, control = self.paired_fixture()
+        control['verifyQueue'].append({**ticket, 'id': 'solo-overlap', 'paths': [style],
+                                       'postimages': {style: ticket['postimages'][style]}})
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_DESIGN_EVIDENCE')
+        self.build.assert_not_called()
+
+    def test_paired_crash_retries_same_ticket_once_and_holds_failed_snapshot(self):
+        _, _, ticket, control = self.paired_fixture()
+        self.build.side_effect = RuntimeError('fixture worker interrupted')
+        with self.assertRaisesRegex(RuntimeError, 'fixture worker interrupted'):
+            self.tick()
+        initial = auto.refresh.read(self.state)['pendingAttempt']
+        self.build.side_effect = None
+        with patch.object(auto, 'main_port_available', return_value=True):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+            retry = auto.refresh.read(self.state)['pendingAttempt']
+            self.assertNotEqual(initial['id'], retry['id'])
+            self.assertEqual(initial['snapshot'], retry['snapshot'])
+            self.assertEqual(self.build.call_args.args[3], [ticket['id']])
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_FAIL')
+        self.assertEqual(self.tick()['status'], 'FAILED_SNAPSHOT')
+        self.assertEqual(self.build.call_count, 2)
+        control['verifyQueue'].clear()
+        self.assertEqual(self.tick()['status'], 'WAITING_FOR_DESIGN_EVIDENCE')
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_paired_crash_cannot_replay_using_successor_ticket_id(self):
+        _, _, ticket, _ = self.paired_fixture()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        ticket['id'] = 'successor'
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, None)):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_DEFERRED')
+        self.build.assert_called_once()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.args[3], ['successor'])
+
+    def test_recovered_paired_commit_holds_only_the_exact_unresolved_ticket(self):
+        style, html, ticket, control = self.paired_fixture()
+        self.build.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.tick()
+        self.build.side_effect = None
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        proof_path = self.root / 'var/chat-browser-verify/pair.json'
+        images = ticket['postimages']
+        auto.refresh.save(proof_path, {'verdict': 'PASS', 'heartbeat': {'match': True},
+            'dom': {'introSha256': images[auto.static.INTRO]}, 'freshness': {'probed': [
+                {'path': '/css/' + Path(style).name, 'httpStatus': 200, 'result': 'FRESH',
+                 'sha256': images[style], 'expected': images[style]}]}})
+        jar_sha, build_id, started = 'd' * 64, 'paired-build', '2026-11-27T00:00:00+00:00'
+        browser = {'verdict': 'PASS', 'jarSha256': jar_sha, 'buildId': build_id, 'report': str(proof_path)}
+        cycle_dir = self.root / 'var/chat-vibe-refresh/cycles' / pending['id']
+        auto.refresh.save(cycle_dir / 'build.json', {'packagedDigestsSha256': pending['sourceSha256'],
+            'sha256': jar_sha, 'startedAt': started, 'buildId': build_id, 'staticOverlay': pending['staticOverlay']})
+        runtime = self.root / 'run/g2-runtime'
+        release = 'boot-' + jar_sha[:20]
+        auto.refresh.save(runtime / 'current.json', {'release': str(runtime / release), 'id': release,
+            'vibeBuildStartedAt': started, 'promotionProof': {'browserVerify': browser}})
+        with patch.object(auto, 'runtime_status', return_value={'main': {
+                'alive': True, 'ready': True, 'release': release}}):
+            recovered = self.tick()
+            self.assertEqual(recovered['status'], 'SELECTIVE_PASS')
+            self.assertTrue(recovered['recoveredRuntimeCommit'])
+            self.assertEqual(self.tick()['status'], 'WAITING_FOR_STATIC_TICKET_RESOLUTION')
+        self.build.assert_called_once()
+        self.assertEqual(ticket['state'], 'pending')
+
+        generic = {**ticket, 'id': 'generic', 'paths': [self.SOURCE], 'postimages': {self.SOURCE: self.before}}
+        control['verifyQueue'].append(generic)
+        control['counts']['verifyPending'] = 2
+        self.assertEqual(self.tick()['status'], 'PASS')
+        self.assertEqual(self.build.call_args.args[3], ['generic'])
+        generic['state'] = 'verified'
+
+        (self.root / style).write_bytes(b'.successor {}')
+        html.write_bytes(html.read_bytes().replace(b'New', b'Successor'))
+        successor = {**ticket, 'id': 'fresh-pair', 'postimages': {
+            style: auto.static.digest(self.root / style), auto.static.INTRO: auto.static.digest(html)}}
+        control['verifyQueue'].append(successor)
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.args[3], ['fresh-pair'])
+
+    def test_raced_ticket_does_not_poison_successive_completed_pair(self):
+        _, html, ticket, control = self.paired_fixture()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        failure = {'verdict': 'FAIL', 'classification': 'design-ticket-changed'}
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, failure)):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_DEFERRED')
+        html.write_bytes(html.read_bytes().replace(b'New', b'Successor'))
+        successor = {**ticket, 'id': 'new-design', 'postimages': {
+            **ticket['postimages'], auto.static.INTRO: auto.static.digest(html)}}
+        control['verifyQueue'].append(successor)
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.args[3], [successor['id']])
+        pending = auto.refresh.read(self.state)['pendingAttempt']
+        self.assertEqual(pending['snapshot'], successor['postimages'])
+
+    def test_external_static_pass_advances_entire_proven_pair_and_preserves_drift(self):
+        paths, current = self.selective_fixture()
+        saved = auto.refresh.read(self.state)
+        style = paths[0]
+        intro = 'main/resources/templates/chat-ui.html'
+        html = self.root/intro
+        html.parent.mkdir(parents=True, exist_ok=True)
+        html.write_bytes(b'template')
+        images = {style: current[style], intro: auto.static.digest(html)}
+        intent = dict(path=style, before=saved['baseline'][style], after=current[style],
+                      baseJarSha256='c'*64, introSha256=images[intro])
+        receipt = self.root/'var/chat-vibe-refresh/cycles/design/receipt.json'
+        auto.refresh.save(receipt, {'verdict': 'PASS', 'mode': 'full', 'target': 'main',
+            'schema': auto.cycle.SCHEMA, 'cycleId': 'design', 'staticOverlay': intent,
+            'build': {'packagedDigestsSha256': auto.snapshot_digest(images), 'staticOverlay': intent}})
+        with patch.object(auto, 'verified_attempt', return_value=True) as check:
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+            self.assertEqual(check.call_args.args[2]['snapshot'], images)
+        self.build.assert_not_called()
+        latest = auto.refresh.read(self.state)
+        for name, sha in images.items():
+            self.assertEqual(latest['baseline'][name], sha)
+        self.assertEqual(latest['baseline'][paths[1]], saved['baseline'][paths[1]])
+        self.assertEqual(latest['baseline'][self.SOURCE], self.before)
+
+        # A second edit arrived between production commit and the worker's first observation.
+        auto.refresh.save(self.state, saved)
+        html.write_bytes(b'newer-unreleased-template')
+        with patch.object(auto, 'verified_attempt', return_value=True):
+            self.assertEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+            latest = auto.refresh.read(self.state)
+            self.assertEqual(latest['baseline'][style], current[style])
+            self.assertEqual(latest['baseline'].get(intro), images[intro])
+            self.assertNotEqual(latest['baseline'][intro], auto.static.digest(html))
+            self.assertNotEqual(self.tick()['status'], 'SYNCHRONIZED_FROM_CYCLE')
+
+    def test_expired_lease_does_not_poison_a_verified_snapshot(self):
+        paths, _ = self.selective_fixture()
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        intent = auto.refresh.read(self.state)['pendingAttempt']['staticOverlay']
+        failure = {'verdict': 'FAIL', 'classification': 'expired-source-lease'}
+        with patch.object(auto, 'interrupted_attempt', return_value=(None, failure)):
+            self.assertEqual(self.tick()['status'], 'SELECTIVE_DEFERRED')
+        state = auto.refresh.read(self.state)
+        state['staticFailures'] = {paths[0]: {'intent': intent, 'reason': 'expired-source-lease'}}
+        auto.refresh.save(self.state, state)
+        self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
+        self.assertEqual(self.build.call_args.kwargs['static_overlay'], intent)
+
     def test_selective_promotion_adopts_only_the_verified_path_after_worker_restart(self):
         paths, current = self.selective_fixture()
         self.assertEqual(self.tick()['status'], 'SELECTIVE_CYCLE_FINISHED')
@@ -1148,6 +1420,26 @@ class PinnedReleaseTest(unittest.TestCase):
         self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], 'PINNED_FAILED')
         self.recover.assert_not_called()
         self.run.assert_not_called()
+
+    def test_pinned_ticket_requires_exact_resolution_receipt(self):
+        def committed(cfg):
+            self.assertEqual(cfg['tickets'], ['selected'])
+            self.assertEqual(cfg['expected_manifest_sha256'], self.MANIFEST)
+            auto.refresh.save(cfg['cycle_dir'] / 'receipt.json', {
+                'schema': auto.cycle.SCHEMA, 'cycleId': cfg['cycle_id'], 'target': 'main', 'verdict': 'PASS',
+                'browser': {'verdict': 'PASS', 'jarSha256': self.JAR, 'buildId': 'pinned-build'},
+                'build': {'sha256': self.JAR, 'buildId': 'pinned-build', 'handoff': 'fixture-candidate'},
+                'verifyQueueResolved': {'verdict': 'verified', 'resolvedIds': [resolved]},
+                'rollout': {'release': 'boot-' + self.JAR[:20], 'artifactMatch': 'same-jar'}})
+        self.run.side_effect = committed
+        for resolved, expected in [('other', 'PINNED_FAILED'), ('selected', 'PINNED_PROMOTED')]:
+            auto.disarm_audited(self.state, 'fixture-candidate')
+            args = (self.state, 'fixture-candidate', self.JAR, self.MANIFEST, self.INCUMBENT,
+                    '2026-11-29T17:54:00+09:00', 'chatgpt-oauth:gpt-6.2-sol', [self.LEASE])
+            with self.assertRaises(ValueError):
+                auto.queue_audited(*args, ticket='../invalid')
+            auto.queue_audited(*args, ticket='selected')
+            self.assertEqual(auto.tick(self.root, self.state, self.ready)['status'], expected)
 
     def test_exact_rollout_starts_browser_on_next_tick_only_once(self):
         def committed(cfg):
@@ -1274,7 +1566,7 @@ class TurnEvidenceTest(unittest.TestCase):
             self.assertNotIn(sensitive, encoded)
 
     def test_automatic_recovery_offers_only_proven_old_unbound_expiry_to_native_registry(self):
-        old = datetime.fromtimestamp(time.time() - auto.lease_flow.UNBOUND_STALE_GRACE_FLOOR_SECONDS - 120,
+        old = datetime.fromtimestamp(time.time() - auto.lease_flow.DEFAULT_STALE_GRACE_SECONDS - 120,
                                      timezone.utc).isoformat()
         lease = {'status': 'expired', 'ownerState': 'unknown', 'ownerProcessId': 0,
                  'targetPaths': ['main/java'], 'leaseId': 'old-unbound', 'expiresAtUtc': old}

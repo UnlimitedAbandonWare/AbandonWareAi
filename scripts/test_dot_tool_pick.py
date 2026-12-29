@@ -89,6 +89,34 @@ class SkillEvidenceRouteTest(unittest.TestCase):
 
 
 class ScopedReportRouteTest(unittest.TestCase):
+    def test_result_workflow_design_does_not_request_ids_or_start_work(self):
+        for ask in ("Devin 결과 회수와 독립 검증 스킬 개선",
+                    "Devin 배정·결과 회수·독립 검증 연계를 위한 기존 스킬을 개량해 줘",
+                    "Improve the skill workflow for Devin results and verification"):
+            with self.subTest(ask=ask):
+                result = picker.pick(ROOT, ask)
+                self.assertEqual(result["preflight"]["status"], "no-tool-needed")
+                self.assertFalse(result["primaryCommand"])
+                self.assertFalse(result["fallbacks"])
+
+    def test_result_lookup_still_requires_an_id_even_in_workflow_discussion(self):
+        for ask in ("Devin 결과 조회", "스킬 개선 전에 Devin 결과 확인",
+                    "show Devin results for workflow design",
+                    "Improve the workflow after you retrieve Devin results",
+                    "Improve the workflow for Devin results, then fetch them",
+                    "Fetch them first and improve the workflow for Devin results",
+                    "Devin 결과 회수와 독립 검증 스킬 개선, 그 전에 가져와",
+                    "Devin 결과를 회수한 뒤 스킬 개선해 줘",
+                    "Devin 결과부터 회수. 그다음 스킬 개선해 줘",
+                    "Devin 결과 회수를 마친 다음 스킬을 개선해 줘",
+                    "Devin 결과 회수와 독립 검증 스킬 개선, 그 전에 결과 가져와",
+                    "스킬 개선과 Devin 결과 회수해 줘",
+                    "스킬 개선 전에 Devin 결과를 가져와"):
+            result = picker.pick(ROOT, ask)
+            self.assertEqual(result["intent"], "devin-result")
+            self.assertEqual(result["preflight"]["status"], "held")
+            self.assertFalse(result["primaryCommand"])
+
     def test_report_path_keeps_one_format_check(self):
         report = "data/agent-handoff/devin-fixture/report.md"
         result = picker.pick(ROOT, f"handoff report check for {report} only")

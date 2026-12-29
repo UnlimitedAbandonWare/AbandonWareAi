@@ -230,7 +230,7 @@ final class ChatHarmonyTracePostprocessor {
             answer = citationCleaned;
         }
         int requestedSentenceCount = requestedSentenceCount(userQuery);
-        String notice = generalKnowledgePrefix(meta, text);
+        String notice = generalKnowledgePrefix(meta, text, requestedSentenceCount > 0);
         if (requestedSentenceCount <= 0) {
             // The evidence panel retains the release status. Only unwrap a complete, single code block.
             if (!notice.isEmpty() && CODE_ONLY_END.matcher(
@@ -255,14 +255,25 @@ final class ChatHarmonyTracePostprocessor {
         // Keep the disclosure visible without spending the user's sentence budget on it.
         if (!notice.isEmpty()) {
             String body = text.substring(notice.length()).strip();
+            // A failed search can wrap an already disclosed general-knowledge answer.
+            String searchNotice = "";
+            if (notice.startsWith("[")) {
+                String inner = generalKnowledgePrefix(meta, body, false);
+                if (!inner.isEmpty()) {
+                    searchNotice = notice;
+                    notice = inner;
+                    body = body.substring(inner.length()).strip();
+                }
+            }
             String shaped = firstUserFacingSentences(body, requestedSentenceCount, userQuery,
                     evidenceFallback, finalEvidence);
             if (shaped != null && !shaped.isBlank()) {
-                String label = notice.startsWith(com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO)
+                String label = notice.startsWith("[") ? notice
+                        : notice.startsWith(com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO)
                         ? "[일반 지식 · 외부 근거 미확인 · 정보가 틀릴 수 있음] "
                         : notice.startsWith("> ⚠️ 주의") ? "[일반 지식 · 외부 근거 미확인] "
                         : "[General knowledge · externally unverified] ";
-                String result = label + shaped;
+                String result = searchNotice + label + shaped;
                 traceShape(meta, true, "bounded_general_knowledge_notice",
                         text.length(), result.length(), originalSentenceCount, sentenceCount(result));
                 return result;
@@ -910,11 +921,18 @@ final class ChatHarmonyTracePostprocessor {
                 || containsStandaloneKoreanPhrase(lower, "\ud55c\uc904");
     }
 
-    private static String generalKnowledgePrefix(Map<String, Object> meta, String text) {
+    private static String generalKnowledgePrefix(Map<String, Object> meta, String text, boolean bounded) {
         if (meta == null || !Boolean.TRUE.equals(meta.get("finalAnswer.releaseAllowed"))) return "";
         Object reason = meta.get("finalAnswer.releaseReason");
         if (!"verification_insufficient_parametric_release".equals(reason)
                 && !"evidence_unverified_release".equals(reason)) return "";
+        // A search failure is a disclosure, not the first sentence of the answer.
+        if (bounded) {
+            String searchKo = "[웹 검색 미확인 · 일반 지식 참고]\n\n";
+            String searchEn = "[Web search unavailable · Unverified general answer]\n\n";
+            if (text.startsWith(searchKo)) return searchKo;
+            if (text.startsWith(searchEn)) return searchEn;
+        }
         String ko = "> ⚠️ 주의: 외부 검색 근거가 충분하지 않아 모델의 사전학습 지식(Parametric Knowledge)을 바탕으로 작성된 답변입니다. 최신 사실이나 공식 발표는 반드시 1차 출처를 직접 확인해 주세요.\n\n";
         String en = "> ⚠️ Note: This explanation is based on general model knowledge. Check current facts against primary sources.\n\n";
         String currentKo = com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO + "\n\n";

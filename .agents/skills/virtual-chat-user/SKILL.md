@@ -19,6 +19,10 @@ For first visits use `--driver browser --visitor-default` in a fresh context wit
 
 Use the same public run directory across scenarios and resumes. Reserve one of three slots before each attempt, including an interrupted one. Stop the affected lane on 401, 403 or 429. Never reset the count to repeat a question. Recheck with `python -B scripts/test_virtual_chat_run_budget.py` after launcher or driver changes.
 
+## Reuse the run
+
+Pass the same scenario, ordered turns, visitor mode and build to [quality review](../conversation-quality-review/SKILL.md). If a matching bundle exists, inspect it before sending another question. Use a new run only for an uncovered case or a changed input.
+
 ## Commands
 
 ```powershell

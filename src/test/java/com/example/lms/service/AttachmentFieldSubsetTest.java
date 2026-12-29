@@ -24,6 +24,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AttachmentFieldSubsetTest {
+    @Test
+    void explicitSourceOnlyParaphrasesPreserveConditionsAndMissingFields() {
+        var q = "검색 없이 첨부 자료만 보고 대관료와 보증금을 알려 주세요.";
+        String line = "대관료: 5만 원 (평일에만 적용)";
+        var match = AttachmentFieldSubset.find(q, List.of(line)).orElseThrow();
+        assertEquals("“" + line + "” [D3]\n\n보증금 항목은 이 첨부에서 확인하지 못했습니다.", match.answer("D3"));
+        assertTrue(AttachmentFieldSubset.find(q, List.of(line, "대관료: 7만 원")).isEmpty());
+        assertTrue(AttachmentFieldSubset.find(q + " 다른 곳도 찾아 줘.", List.of(line)).isEmpty());
+    }
+
     private static final String MEMO_QUERY = "첨부만 보고 개장일과 입장료를 알려 줘.";
 
     @Test

@@ -1,4 +1,4 @@
-"""Build one presentation-only stylesheet over the exact serving Boot archive."""
+"""Build a stylesheet and optional inert walkthrough copy over the serving Boot archive."""
 from copy import copy
 import hashlib
 import json
@@ -12,6 +12,8 @@ STYLESHEET = re.compile(r'main/resources/static/css/chat-[a-z0-9-]+\.css')
 SHA = re.compile(r'[0-9a-f]{64}')
 META = 'BOOT-INF/classes/git.properties'
 TEMPLATE = 'BOOT-INF/classes/templates/chat-ui.html'
+INTRO = 'main/resources/templates/chat-ui.html'
+INTRO_BLOCK = re.compile(rb'<details class="rag-intro__details">.*?</details>', re.S)
 UNSAFE_CSS = re.compile(r'\\|@(?:import|font-face|namespace)\b|\b(?:url|image-set|src)\s*\(', re.I)
 MAX_CSS_BYTES = 512 * 1024
 
@@ -21,12 +23,69 @@ class StaticReleaseError(ValueError):
 
 
 def validate_intent(intent):
-    if (not isinstance(intent, dict) or set(intent) != {'path', 'before', 'after', 'baseJarSha256'}
+    if (not isinstance(intent, dict) or set(intent) - {'introSha256'} != {'path', 'before', 'after', 'baseJarSha256'}
             or not isinstance(intent['path'], str) or not STYLESHEET.fullmatch(intent['path'])
             or any(not isinstance(intent[key], str) or not SHA.fullmatch(intent[key])
-                   for key in ('before', 'after', 'baseJarSha256'))
+                   for key in set(intent) - {'path'})
             or intent['before'] == intent['after']):
         raise StaticReleaseError('invalid-static-overlay-intent')
+
+
+def postimages(intent):
+    images = {intent['path']: intent['after']}
+    if 'introSha256' in intent:
+        images[INTRO] = intent['introSha256']
+    return images
+
+
+def ticket_intent(root, ticket, base):
+    from central_exec_coordinator import has_completed_edit_binding
+    images = ticket.get('postimages')
+    if (ticket.get('state') != 'pending' or not has_completed_edit_binding(ticket)
+            or not isinstance(images, dict) or len(images.keys() - {INTRO}) != 1
+            or ('paths' in ticket and ticket['paths'] != sorted(images))):
+        raise StaticReleaseError('design-ticket-scope-unbound')
+    name, = images.keys() - {INTRO}
+    if not STYLESHEET.fullmatch(name):
+        raise StaticReleaseError('design-ticket-needs-full-verification')
+    selected = incumbent(root)
+    if not selected or selected[0] != base:
+        raise StaticReleaseError('static-overlay-incumbent-changed')
+    with ZipFile(selected[1]) as archive:
+        entry = 'BOOT-INF/classes/' + name.removeprefix('main/resources/')
+        if entry not in archive.namelist():
+            raise StaticReleaseError('static-overlay-incumbent-member-mismatch')
+        before = sha(archive.read(entry))
+    intent = dict(path=name, before=before, after=images[name], baseJarSha256=base)
+    if INTRO in images:
+        intent['introSha256'] = images[INTRO]
+    validate_intent(intent)
+    return intent
+
+
+def verify_intro(before, after):
+    """Only text nodes may change. Preserve attributes, controls, links and everything outside."""
+    old, new = INTRO_BLOCK.findall(before), INTRO_BLOCK.findall(after)
+    if (len(old) != 1 or len(new) != 1 or old == new
+            or INTRO_BLOCK.sub(b'', before) != INTRO_BLOCK.sub(b'', after)
+            or before.partition(old[0])[0] != after.partition(new[0])[0]):
+        raise StaticReleaseError('design-template-outside-walkthrough')
+    # Accept only inert HTML tags in this fragment. Never parse script/style or template directives as prose.
+    tags = rb'<(?:/?(?:details|summary|span|strong|div|fieldset|legend|label|input|p|a|b|em|small|br))(?=[\s/>])[^<>]*>'
+    markup = re.findall(tags, new[0])
+    text = re.sub(tags, b'', new[0])
+    if (markup != re.findall(tags, old[0]) or b'<' in re.sub(tags, b'', old[0])
+            or any(token in text for token in (b'<', b'>', b'{', b'}', b'[[', b'[(', b'\x00'))
+            or any(b'th:' in tag or b'data-th-' in tag for tag in markup)):
+        raise StaticReleaseError('design-template-active-content')
+
+
+def read_intro(root, intent):
+    body = plain(root, root / INTRO).read_bytes()
+    if len(body) > MAX_CSS_BYTES or sha(body) != intent['introSha256']:
+        raise StaticReleaseError('design-template-source-changed')
+    body.decode('utf-8')
+    return body
 
 
 def plain(root, path):
@@ -140,6 +199,13 @@ def prepare(root, jar, intent, build_id):
                     re.fullmatch(r'META-INF/[^/]+\.(?:SF|RSA|DSA|EC)', n, re.I) for n in names)):
                 raise StaticReleaseError('static-overlay-archive-unsupported')
             replacements = archive_replacements(before, intent, body, build_id)
+            if 'introSha256' in intent:
+                html = read_intro(root, intent)
+                verify_intro(before.read(TEMPLATE), html)
+                replacements[TEMPLATE] = html
+                props = re.sub(rb'(?m)^awx\.design\.introSha256=.*\n?', b'', replacements[META])
+                replacements[META] = (props.rstrip(b'\r\n') + b'\nawx.design.introSha256='
+                                      + intent['introSha256'].encode('ascii') + b'\n')
             write_archive(before, staging, replacements)
             verify_delta(before, staging, replacements)
             source.seek(0)
@@ -155,6 +221,7 @@ def prepare(root, jar, intent, build_id):
 def asset_proven(report, intent):
     url = '/css/' + Path(intent['path']).name
     return (report.get('verdict') == 'PASS' and (report.get('heartbeat') or {}).get('match') is True
+            and ('introSha256' not in intent or (report.get('dom') or {}).get('introSha256') == intent['introSha256'])
             and any(row.get('path') == url and row.get('httpStatus') == 200
                     and row.get('result') == 'FRESH' and row.get('sha256') == intent['after']
                     and row.get('expected') == intent['after']

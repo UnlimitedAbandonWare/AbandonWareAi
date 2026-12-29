@@ -9,8 +9,10 @@ description: "Use for demo-1 local DB reads/writes (lmsdb file H2, db_agent.py) 
 One entry for the demo-1 local store: `scripts/db_agent.py` (SSOT).
 `scripts/db-agent.ps1` is a thin wrapper with the same command surface and
 exit contract. Full command list: `docs/DB_AGENT_CHEATSHEET.md`. This skill
-is the behaviour contract. Read-only snapshot context for other agents stays
-with `$demo1-meta-display-db-export`.
+is the behaviour contract.
+
+### demo1-meta-display-db-export
+For a conversation DB export, use the scoped read-only path in `scripts/meta_display_db_export.py`. Check the approved HTTP SELECT surface or an authorized unlocked snapshot. On an H2 lock leave the active owner running. Limit fields and rows, return counts and an artifact hash, and keep raw conversations out of handoffs.
 
 ## Entry (always from Project Root)
 
@@ -80,5 +82,4 @@ Locked means the running Start-RAG JVM holds `lmsdb.mv.db`. It is an
   directly or use the `.ps1` thin proxy — see the entry table in
   `docs/diagnostics/db-vibe-auto-dx-20260928/README.md`.
 
-Reading this doc or a stale goal-objective is intake, not Done —
-`$demo1-codex-goal-intake-continue`.
+Verify the requested result against the active task before recording completion.

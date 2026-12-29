@@ -4,6 +4,11 @@
 
 ## 2. Per change-set (bounded target group)
 
+### demo1-nova-focus
+노바 집중 대화는 기존 전사에서 호출어, `focus` 전환, 방 소유자·게스트와 기억 범위, 순차 표시 완료까지 같은 세션으로 추적한다. `presentation_done` 이후 대기 시간과 일반 대화 복귀를 검사한다. `NovaFocusSettings`의 실제 저장값을 유지하고 원문 전사 없이 상태 전이만 기록한다. 제품 수정은 아래 소유권과 사전 검사를 따른다.
+
+### Common checks
+
 Source/executable targets need the existing lease first (see
 `docs/codex-autonomous-work.md`); `docs/`, `agent-prompts/`,
 `.agents/skills/**.md`, root Markdown need none. Then run one checkpoint cycle:

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skydive · 백엔드 이력서 50:50"
+  short_description: "실제 회사 경력과 개인 AI 서비스 문제 해결 경험을 균형 있게 교정합니다"
+  default_prompt: "$skydive-hr-resume Skydive에서 제공한 메인 HR 이력서의 첫 화면과 대표 사례를 실무 경험과 문제 해결력에 같은 비중을 두고 다듬어 줘. 원본은 그대로 두고 교정안과 근거를 보여 줘."

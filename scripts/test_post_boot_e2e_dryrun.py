@@ -255,11 +255,49 @@ class PostBootDryRunE2E(unittest.TestCase):
                 self.assertIn(step["status"], {"OK", "DEGRADED", "HELD", "PLANNED"}, step["name"])
         return report
 
+    def test_recent_run_scan_keeps_order_without_restating_every_path(self):
+        from scripts import post_boot_checkpoint_resume as checkpoint
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "unrelated.txt").touch()
+            for index in range(8):
+                path = base / str(index)
+                path.mkdir()
+                os.utime(path, (1700000000 + index, 1700000000 + index))
+            original = Path.stat
+            with patch.object(Path, "stat", autospec=True, side_effect=original) as stat:
+                paths, info = checkpoint._recent_subdirs(base, 3)
+            self.assertEqual(paths, [base / str(i) for i in (7, 6, 5)])
+            self.assertTrue(info["truncated"])
+            self.assertEqual(info["scanned"], 3)
+            self.assertIsNone(info["error"])
+            self.assertTrue(all(call.args[0] == base for call in stat.call_args_list))
+
+    def test_compact_plan_does_not_print_ambiguous_fleet_job_ids(self):
+        from scripts import post_boot_checkpoint_resume as checkpoint
+        item = {"type": "fleetJob", "id": "test-12345678:" + "a" * 32,
+                "exactRunId": "fixture-123", "canonicalState": "HELD"}
+        original = dict(item)
+        summary = "\n".join(checkpoint.compact_plan_lines({"items": [item]}))
+        self.assertIsNone(SECRET_LITERAL.search(summary))
+        self.assertIn("runId=fixture-123", summary)
+        self.assertIn("canonical=HELD", summary)
+        self.assertEqual(item, original)
+
     def test_env_session_read_only_twice(self):
         for invocation in (1, 2):
             with self.subTest(invocation=invocation):
                 report = self.python_json("env_session_ensure.py", "--json")
-                self.assertIn(report["status"], {"HEALTHY", "DEGRADED", "UNKNOWN"})
+                if report["status"] == "HELD":
+                    held = [row for row in report["services"] if row["status"] == "held"]
+                    self.assertTrue(held)
+                    self.assertEqual(report["heldServices"], [row["id"] for row in held])
+                    self.assertTrue(all(row.get("hold") for row in held))
+                    self.assertEqual(report["downServices"], [])
+                    self.assertEqual(report["recovery"]["reason"], "all-down-services-held")
+                    self.assertIs(report["healthy"], False)
+                else:
+                    self.assertIn(report["status"], {"HEALTHY", "DEGRADED", "UNKNOWN"})
                 self.assertIs(report["ensure"], False)
                 self.assertIs(report["refreshMeta"], False)
                 self.assertIs(report["recovery"]["spawned"], False)

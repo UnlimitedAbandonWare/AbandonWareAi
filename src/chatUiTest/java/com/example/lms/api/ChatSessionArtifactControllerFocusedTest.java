@@ -47,8 +47,9 @@ class ChatSessionArtifactControllerFocusedTest {
 
         AgentToolArtifactWriter writer = new AgentToolArtifactWriter(
                 tempDir, Clock.systemUTC(), Duration.ofHours(24), "ed8378a4ab86-test");
+        String ownerScope = "101|101|" + SafeRedactor.hashValue("key:gid:owner-browser-alpha");
         Map<String, Object> written = writer.writeScoped(
-                "101|101|",
+                ownerScope,
                 "tool-response",
                 "web.search",
                 Map.of("count", 5),
@@ -56,7 +57,9 @@ class ChatSessionArtifactControllerFocusedTest {
                         "web.search", "OK", "req-101", "/api/chat/sessions/101/artifacts/tool-response/", null));
         String artifactId = String.valueOf(written.get("artifactId"));
         assertEquals("/api/chat/sessions/101/artifacts/tool-response/" + artifactId,
-                writer.listScopedArtifacts("101|101|", List.of("tool-response"), 1).get(0).get("apiRef"));
+                writer.listScopedArtifacts(ownerScope, List.of("tool-response"), 1).get(0).get("apiRef"));
+        var operator = writer.writeScoped("101||", "tool-response", "web.search", Map.of("operatorOnly", 1));
+        writer.writeScoped("101|101|", "tool-response", "web.search", Map.of("unbound", 1));
 
         // Write a foreign session artifact that must never leak into session 101
         writer.writeScoped("999||", "tool-response", "web.search", Map.of("secretForeign", 1));
@@ -74,12 +77,15 @@ class ChatSessionArtifactControllerFocusedTest {
                 .createdAt(LocalDateTime.of(2026, 12, 13, 8, 30))
                 .build();
 
+        ChatMessage answer = ChatMessage.builder().id(202L).role("assistant").content("answer").build();
         ChatSession ownedSession = ChatSession.builder()
                 .id(101L)
                 .title("Artifact reuse test")
                 .ownerKey("gid:owner-browser-alpha")
-                .messages(List.of(sysPtr))
+                .messages(List.of(answer, sysPtr))
                 .build();
+        answer.setSession(ownedSession);
+        sysPtr.setSession(ownedSession);
 
         when(history.getSessionWithMessages(101L)).thenReturn(ownedSession);
         when(history.getSessionForRequest(101L)).thenReturn(ownedSession);
@@ -114,20 +120,49 @@ class ChatSessionArtifactControllerFocusedTest {
         when(ownerKeyResolver.ownerKey()).thenReturn("gid:foreign-browser-beta");
         ResponseEntity<?> rejectedForeign = controller.listSessionArtifacts(101L, 25, null);
         assertEquals(HttpStatus.FORBIDDEN, rejectedForeign.getStatusCode());
+        assertEquals(HttpStatus.FORBIDDEN, controller.getSessionToolArtifact(
+                101L, "answer-trace", "snap_101_ok", true, null).getStatusCode());
 
         // 3) Exact owner receives session 101's tool artifact + trace bundle (with DURABLE_PROJECTION downgrade)
         when(ownerKeyResolver.ownerKey()).thenReturn("gid:owner-browser-alpha");
+        for (boolean download : new boolean[] {false, true}) {
+            assertEquals(HttpStatus.NOT_FOUND, controller.getSessionToolArtifact(101L, "tool-response",
+                    operator.get("artifactId").toString(), download, null).getStatusCode());
+        }
         ResponseEntity<?> okList = controller.listSessionArtifacts(101L, 25, null);
         assertEquals(HttpStatus.OK, okList.getStatusCode());
         Map<String, Object> body = (Map<String, Object>) okList.getBody();
         assertNotNull(body);
         List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
         assertEquals(2, items.size());
+        assertEquals(2, ((Map<?, ?>) controller.listSessionArtifacts(101L, 2, null).getBody()).get("count"));
         assertEquals(artifactId, items.get(0).get("artifactId"));
         assertEquals("tool-artifact", items.get(0).get("kind"));
         assertEquals("snap_101_ok", items.get(1).get("artifactId"));
         assertEquals("DURABLE_PROJECTION", items.get(1).get("status"));
         assertTrue(String.valueOf(items.get(1).get("reuseSummary")).contains("LITE_RAG"));
+        String trace = "/api/chat/sessions/101/artifacts/answer-trace/snap_101_ok";
+        assertEquals(trace, items.get(1).get("viewUrl"));
+        assertEquals(trace + "?download=true", items.get(1).get("exportUrl"));
+        ResponseEntity<?> detail = controller.getSessionToolArtifact(101L, "answer-trace", "snap_101_ok", false, null);
+        assertEquals(HttpStatus.OK, detail.getStatusCode());
+        assertTrue(detail.getBody().toString().contains("LITE_RAG"));
+        assertTrue(!detail.getBody().toString().contains("wrong"));
+        ResponseEntity<?> zip = controller.getSessionToolArtifact(101L, "answer-trace", "snap_101_ok", true, null);
+        assertEquals(HttpStatus.OK, zip.getStatusCode());
+        assertEquals("no-store", zip.getHeaders().getFirst("Cache-Control"));
+        assertTrue(zip.getBody() instanceof byte[] bytes && bytes.length > 2 && bytes[0] == 'P' && bytes[1] == 'K');
+        for (var invalid : List.of(List.of(sysPtr), List.of(answer, sysPtr, sysPtr), List.of(answer, answer, sysPtr))) {
+            ownedSession.setMessages(invalid);
+            assertEquals(HttpStatus.NOT_FOUND, controller.getSessionToolArtifact(
+                    101L, "answer-trace", "snap_101_ok", true, null).getStatusCode());
+            assertEquals(1, ((Map<?, ?>) controller.listSessionArtifacts(101L, 25, null).getBody()).get("count"));
+        }
+        ownedSession.setMessages(List.of(answer, sysPtr));
+        answer.setSession(sharedKeySession);
+        assertEquals(HttpStatus.NOT_FOUND, controller.getSessionToolArtifact(
+                101L, "answer-trace", "snap_101_ok", false, null).getStatusCode());
+        answer.setSession(ownedSession);
 
         // 4) Download returns attachment JSON bytes with no-store & nosniff headers
         ResponseEntity<?> downloadRes = controller.getSessionToolArtifact(

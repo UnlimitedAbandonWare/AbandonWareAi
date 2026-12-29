@@ -11,7 +11,7 @@ import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.llm.gateway.LlmFailureClass;
 import com.example.lms.llm.gateway.LlmGatewayException;
 import com.example.lms.search.TraceStore;
-import com.example.lms.service.NoEvidenceChatFallback;
+import com.example.lms.gptsearch.decision.ConstraintRoutingResolver;
 import com.example.lms.service.chat.ChatRunExecutionContext;
 import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.domain.enums.ExecutionMode;
@@ -159,14 +159,14 @@ public final class CodexWebSearchService {
     }
 
     private static boolean canStartLookup(SelfAskSearchBudget budget, String query) {
+        if (ConstraintRoutingResolver.hasExplicitWebSearchProhibition(query)) return false;
         if (budget == null) return true;
         if (!budget.hasNativeLookupRoom(query)) return false;
         if (budget.requested() != ExecutionMode.STRIKE) return true;
         // Keep ordinary STRIKE requests fast while allowing a single current-fact lookup.
         return switch (codexControl()) {
             case "live", "only", "indexed", "cached" -> true;
-            case "", "auto" -> SearchDecisionService.hasRecencyIntent(query)
-                    && !NoEvidenceChatFallback.isExplicitNoAdditionalSearch(query);
+            case "", "auto" -> SearchDecisionService.hasRecencyIntent(query);
             default -> false;
         };
     }

@@ -35,7 +35,7 @@ function harness() {
     assistantStreamTextBuffers: new WeakMap(), pendingStreamRenderFrames: new WeakMap(),
     assistantStreamRenderState: new WeakMap(), nowMs: () => 0,
     state: {}, dom: { streamStatus: node() }, assistantReasoningStates: new WeakMap(),
-    visibleFinalRuns: new WeakMap(), finalizedAnswerUnderstanding: new WeakSet(),
+    visibleFinalRuns: new WeakMap(), renderedAnswerBodies: new WeakMap(), finalizedAnswerUnderstanding: new WeakSet(),
     answerUnderstanding: new WeakMap(), requestedAnswerUnderstanding: new WeakSet(),
     isAssistantStreamStopped: bubble => bubble?.dataset?.streamCancelState === 'stopped',
     clearAssistantPendingPlaceholder(bubble) { delete bubble.dataset.pendingPlaceholder; },
@@ -54,7 +54,7 @@ function harness() {
     resetCurrentTurnHealthOverlay() {}, renderPrimaryDiagnostic() {}, selectPrimaryDiagnostic: value => value,
     currentTurnHealthOverlay: null, persistAnswerModeBadge() {}, upsertSessionModeBadgeInList() {},
     renderGoogleSearchRescue() {}, dispatchBrainStateSignal(type, value) { signals.push({ type, value }); },
-    strictBackendSessionId: () => null, sameActiveRunIdentity: () => true,
+    strictBackendSessionId: () => null, sameActiveRunIdentity: expected => Boolean(expected),
     clearActiveRunIdentity() {}, clearSelectionEntropyTrace() {}, renderMessageFailedDiagnostic() {},
     setMessageContent(bubble, _role, text, state) {
       bubble.textContent = text; bubble.dataset.ariaText = text; bubble.dataset.state = state;
@@ -68,7 +68,7 @@ function harness() {
     'rememberAssistantStreamText', 'cancelScheduledStreamRender', 'recordClientStreamMetric',
     'flushScheduledStreamRender', 'scheduleStreamRender', 'clearAssistantStreamTextBuffer',
     'authoritativeFinalAnswerText', 'enhanceAnswerPresentation',
-    'renderAssistantFinalAnswer', 'chatFailureMessage', 'renderChatFailureNotice',
+    'renderAssistantFinalAnswer', 'rememberAnswerBody', 'chatFailureMessage', 'renderChatFailureNotice',
     'applyChatFailureState', 'setCoreStatus', 'normalizeMessageTurnId', 'renderAnswerUnderstanding', 'renderChatEvent'];
   vm.runInContext(functions.map(activeFunction).join('\n'), context);
   context.dom.coreStatusRail = node();

@@ -439,6 +439,28 @@ await test('browser PASS via --boot-jar: jar entries prove freshness end-to-end'
   } finally { server.close(); }
 });
 
+await test('design ticket checks the served walkthrough even when CSS and JS match', async () => {
+  const jarPath = path.join(ROOT, SELF_TEST_DIR, 'design-ticket.jar');
+  const intro = '<details class="rag-intro__details"><summary>Intro</summary><p>Current</p></details>';
+  const html = chatHtml({ inline: intro });
+  fs.writeFileSync(jarPath, makeZip([
+    ['BOOT-INF/classes/static/js/chat.js', JS_BYTES],
+    ['BOOT-INF/classes/static/css/chat-style.css', CSS_BYTES],
+    ['BOOT-INF/classes/git.properties', Buffer.from('awx.design.introSha256=' + sha256(Buffer.from(html)) + '\n')],
+    ['BOOT-INF/classes/templates/chat-ui.html', Buffer.from(html)],
+  ]));
+  for (const [body, verdict] of [[html, 'PASS'], [html.replace('Current', 'Stale'), 'FAIL']]) {
+    const {server, base} = await startFixture({
+      '/chat': body, '/js/chat.js': JS_BYTES, '/css/chat-style.css': CSS_BYTES });
+    try {
+      const r = await verifyChatPage(optsFor(base, {bootJarPath: jarPath}));
+      assert.equal(r.verdict, verdict);
+      if (verdict === 'FAIL') assert.ok(r.errors.includes('design_intro_mismatch'));
+      else assert.equal(r.dom.introSha256, sha256(Buffer.from(html)));
+    } finally { server.close(); }
+  }
+});
+
 await test('boot JAR with model picker requires the document to load it', async () => {
   const jarPath = path.join(ROOT, SELF_TEST_DIR, 'picker-required.jar');
   fs.mkdirSync(path.dirname(jarPath), { recursive: true });

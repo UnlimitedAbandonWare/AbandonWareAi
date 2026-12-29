@@ -180,7 +180,12 @@ public class ChatRunRegistry {
         }
     }
 
-    public record PersistedAnswerReceipt(Long messageId, java.util.List<ChatStreamEvent.PlanStageSnapshot> planStages) {
+    public record PersistedAnswerReceipt(Long userMessageId, Long messageId,
+            java.util.List<ChatStreamEvent.PlanStageSnapshot> planStages) {
+        public PersistedAnswerReceipt(Long messageId, java.util.List<ChatStreamEvent.PlanStageSnapshot> planStages) {
+            this(null, messageId, planStages);
+        }
+
         public PersistedAnswerReceipt {
             planStages = planStages == null ? java.util.List.of() : java.util.List.copyOf(planStages);
         }
@@ -679,14 +684,26 @@ public class ChatRunRegistry {
 
     /** A miss (including eviction/restart/another node) is unknown, never a terminal receipt. */
     public Optional<String> tokenForRequestReceipt(Long sessionId, String ownerHash, String keyHash) {
-        if (sessionId == null || !validOwnerHash(ownerHash) || !validOwnerHash(keyHash)) return Optional.empty();
-        String found = null;
+        return sessionId == null ? Optional.empty()
+                : uniqueRequestReceipt(sessionId, ownerHash, keyHash).map(run -> run.runId);
+    }
+
+    /** A first POST can lose its session frame. Resolve only a unique, owner-bound request. */
+    public record RequestReceipt(Long sessionId, String runToken) {}
+
+    public Optional<RequestReceipt> firstTurnReceipt(String ownerHash, String keyHash) {
+        return uniqueRequestReceipt(null, ownerHash, keyHash).map(run -> new RequestReceipt(run.sessionId, run.runId));
+    }
+
+    private Optional<Run> uniqueRequestReceipt(Long sessionId, String ownerHash, String keyHash) {
+        if (!validOwnerHash(ownerHash) || !validOwnerHash(keyHash)) return Optional.empty();
+        Run found = null;
         for (Run run : runsByToken.values()) {
             synchronized (run.gate) {
-                if (!sessionId.equals(run.sessionId) || !ownerHash.equals(run.verifiedOwnerHash)
+                if ((sessionId != null && !sessionId.equals(run.sessionId)) || !ownerHash.equals(run.verifiedOwnerHash)
                         || !keyHash.equals(run.requestReceiptKeyHash)) continue;
                 if (found != null) return Optional.empty(); // Ambiguous receipts fail closed.
-                found = run.runId;
+                found = run;
             }
         }
         return Optional.ofNullable(found);
@@ -1342,6 +1359,15 @@ public class ChatRunRegistry {
         return cancelRun(exactRun(sessionId, runToken), beforeTerminal, false, false);
     }
 
+    /** A receipt may expose the run before its question exists. Only append a marker to a bound turn. */
+    public boolean hasQuestionForStoppedMarker(Long sessionId, String runToken) {
+        Run run = exactRun(sessionId, runToken);
+        if (run == null) return false;
+        synchronized (run.gate) {
+            return run.status == Status.CANCELLING && !run.deletionFence && run.persistedUserMessageId != null;
+        }
+    }
+
     /**
      * Fence every execution identity for a session before its durable history is
      * deleted. Unlike ordinary exact-token Stop, this also cancels a run that has
@@ -1430,6 +1456,7 @@ public class ChatRunRegistry {
             if (!run.persisted || !"ok".equals(run.finalEmitResult) || run.terminalEventCount != 1) {
                 return false;
             }
+            if (run.finalDeliveryAccepted && "delivered".equals(run.terminalReason)) return true;
             run.finalDeliveryAccepted = true;
             run.finalDeliveryFailureReason = "none";
             run.terminalReason = "delivered";
@@ -1446,8 +1473,13 @@ public class ChatRunRegistry {
         if (run == null && cluster != null) return cluster.control("recovery", sessionId, runToken);
         if (run == null) return false;
         synchronized (run.gate) {
-            if (!run.persisted || !run.terminalEventClaimed) return false;
-            if (run.finalDeliveryAccepted && "delivered".equals(run.terminalReason)) return true;
+            // Recovery requires the same current, committed pair that exact state can expose.
+            var pair = run.answerReceipt;
+            if (!run.persisted || !run.terminalEventClaimed || pair == null
+                    || pair.userMessageId() == null || pair.messageId() == null
+                    || pair.userMessageId().equals(pair.messageId())
+                    || currentRunToken(sessionId).filter(run.runId::equals).isEmpty()) return false;
+            if (run.finalDeliveryAccepted) return true;
             run.finalDeliveryAccepted = true;
             run.finalDeliveryFailureReason = "none";
             run.terminalReason = "recovered";
@@ -1598,7 +1630,9 @@ public class ChatRunRegistry {
                 return false;
             }
             run.persisted = true;
-            run.answerReceipt = answerReceipt;
+            // Snapshot both committed IDs under the same gate. Never infer the question from history order.
+            run.answerReceipt = answerReceipt == null ? null : new PersistedAnswerReceipt(
+                    run.persistedUserMessageId, answerReceipt.messageId(), answerReceipt.planStages());
             run.persistenceCount = 1;
             touchProgress(run);
             return true;

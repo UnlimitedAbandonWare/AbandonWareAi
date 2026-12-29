@@ -208,7 +208,8 @@ class TestPostBoot04Installer(unittest.TestCase):
         for needle in ('[switch]$DryRun', '[switch]$Apply'):
             self.assertIn(needle, text)
         self.assertIn('pythonw.exe -B scripts/post_boot_recover.py', text)
-        self.assertIn('New-ScheduledTaskAction -Execute $pythonw', text)
+        self.assertIn('New-ScheduledTaskAction -Execute $plan.action.execute -Argument ([string]$plan.action.arguments)', text)
+        self.assertIn('$Pythonw = $gui.execute; $actionArguments = $gui.arguments', text)
         self.assertIn('New-ScheduledTaskTrigger -AtLogOn', text)
         self.assertIn('MultipleInstances IgnoreNew', text)
         self.assertIn('New-ScheduledTaskSettingsSet -Hidden', text)
@@ -238,6 +239,26 @@ class TestPostBoot04Installer(unittest.TestCase):
         self.assertIn('PARSE_OK', completed.stdout)
 
     @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_canonical_watchdog_validates_gui_and_exact_child_plan(self):
+        child = Path(os.environ['LOCALAPPDATA']) / 'hermes/hermes-agent/venv/Scripts/pythonw.exe'
+        if not child.is_file():
+            self.skipTest('Hermes venv unavailable on this host')
+        import windowless_task
+        gui, verified_child = windowless_task.interpreters()
+        self.assertEqual(child, verified_child)
+        completed = self.run_installer(['-DryRun', '-IncludeWatchdog', '-TaskName', 'AWX-PostBootRecovery',
+                                        '-PythonwPath', str(child)])
+        self.assertEqual(0, completed.returncode, completed.stderr)
+        payload = self.output_json(completed)
+        self.assertFalse(payload['mutated'])
+        self.assertEqual(gui, Path(payload['action']['execute']))
+        self.assertEqual(2, windowless_task.subsystem(gui))
+        self.assertEqual(3, windowless_task.subsystem(child))
+        self.assertTrue(payload['action']['usesPythonwNoConsole'])
+        expected = f'-I -S -B "{SCRIPTS / "windowless_task.py"}" "{child}" -B "{SCRIPTS / "post_boot_recover.py"}" --watchdog-tick'
+        self.assertEqual(expected, payload['action']['arguments'])
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
     def test_dry_run_outputs_hidden_ignorenew_plan_without_task_mutation(self):
         pythonw = pythonw_path()
         if not pythonw:
@@ -252,7 +273,9 @@ class TestPostBoot04Installer(unittest.TestCase):
         self.assertTrue(payload['recoverScriptPresent'], 'post_boot_recover.py is present in the integrated tree')
         self.assertTrue(payload['action']['execute'].lower().endswith('pythonw.exe'))
         self.assertEqual('-B "scripts/post_boot_recover.py"', payload['action']['arguments'])
-        self.assertTrue(payload['action']['usesPythonwNoConsole'])
+        # A custom task passes the requested binary through without a validated GUI wrapper.
+        self.assertEqual(Path(pythonw), Path(payload['action']['execute']))
+        self.assertFalse(payload['action']['usesPythonwNoConsole'])
         self.assertEqual('AtLogOn', payload['trigger']['type'])
         settings = payload['settings']
         self.assertEqual('IgnoreNew', settings['multipleInstances'])

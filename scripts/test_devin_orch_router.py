@@ -305,6 +305,97 @@ class RouterUnitTests(unittest.TestCase):
             self.assertIn("HOLD_RATELIMIT_NEEDS_CONFIRM", md_path.read_text(encoding="utf-8"))
 
 
+class PassiveRollupTests(unittest.TestCase):
+    ids = ["20261228-120000-w%d-abc123" % n for n in range(3)]
+
+    def receipt(self, rid):
+        return {"run_id": rid, "ok": True, "state": "DONE", "accepted": True,
+                "acceptanceStatus": "PASS", "result_dir": "runs/" + rid,
+                "result_json": {"status": "DONE", "summary": "private summary",
+                                "acceptance": [{"check": "case", "result": "PASS",
+                                                "evidence": "main/java/Fixture.java:23 private detail"}]}}
+
+    def test_passive_readback_uses_one_status_for_missing_paths_and_rejects_stale_success(self):
+        a, b, c = self.ids
+        replies = [self.receipt(i) for i in self.ids]
+        for row in replies:
+            row.pop("result_dir")
+        replies[1]["ok"] = False
+        replies[2]["state"] = "PENDING"
+        status = {"runs": [{"run_id": a, "result_dir": "runs/" + a}]}
+        with mock.patch.object(fleet, "run_devin_sub", side_effect=[{"ok": True, "results": replies}, status]) as call:
+            result = parallel.collect_results(self.ids)
+        self.assertEqual([args.args[0][0] for args in call.call_args_list], ["result", "status"])
+        self.assertEqual(call.call_args_list[-1].args[0], ["status", "--run-id", a])
+        self.assertEqual(result["runs"][0]["result_dir"], "runs/" + a)
+        self.assertFalse(result["allAccepted"])
+        self.assertEqual([row["accepted"] for row in result["runs"]], [True, False, False])
+
+    def test_reuse_requires_current_bound_result_and_strict_boolean(self):
+        rid = self.ids[0]
+        row = self.receipt(rid)
+        row.pop("result_dir")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td).resolve() / "data/agent-handoff/devin-sub" / rid
+            path.mkdir(parents=True)
+            target = path / "result.json"
+            target.write_text(json.dumps(row["result_json"]), encoding="utf-8")
+            job = dict(worker="w", run_id=rid, access="read-only", resultDir=str(path),
+                       resultSha256=fleet.progress.result_digest(row["result_json"]))
+            reply = {"ok": True, "results": [row]}
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=[reply]) as call:
+                matched = parallel.collect_results([rid], workers=[job], repo_root=td)
+            call.assert_called_once_with(["result", "--max-chars", "0", "--run-id", rid], None)
+            self.assertEqual(matched["runs"][0]["result_dir"], str(path))
+            target.write_text("{}", encoding="utf-8")
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=[reply, {"runs": []}]) as call:
+                stale = parallel.collect_results([rid], workers=[job], repo_root=td)
+            self.assertIsNone(stale["runs"][0]["result_dir"])
+            self.assertEqual(call.call_count, 2)
+            row["accepted"] = "false"
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=[reply, {"runs": []}]):
+                self.assertFalse(parallel.collect_results([rid])["allAccepted"])
+
+    def test_one_passive_call_preserves_order_and_suppresses_duplicate_receipts(self):
+        a, b, c = self.ids
+        reply = {"ok": True, "results": [self.receipt(i) for i in (b, a, b, "foreign")]}
+        with mock.patch.object(fleet, "run_devin_sub", return_value=reply) as call:
+            result = parallel.collect_results([a, b, c, a])
+        call.assert_called_once_with(["result", "--max-chars", "0", *fleet.progress.run_id_args(self.ids)], None)
+        self.assertEqual([row["run_id"] for row in result["runs"]], self.ids)
+        self.assertEqual([bool(row["accepted"]) for row in result["runs"]], [True, False, False])
+        self.assertFalse(result["ok"] or result["allTerminal"] or result["allAccepted"])
+
+    def test_failed_batch_never_replays_or_promotes_rows(self):
+        for error in (TimeoutError(), {"ok": False, "reason": "provider_http_429",
+                                      "results": [self.receipt(i) for i in self.ids]}):
+            with mock.patch.object(fleet, "run_devin_sub", side_effect=[error]) as call:
+                result = parallel.collect_results(self.ids)
+            self.assertEqual(call.call_count, 1)
+            self.assertFalse(result["ok"] or result["allAccepted"])
+
+    def test_read_only_locator_is_bound_and_does_not_leak_text(self):
+        replies = [self.receipt(i) for i in self.ids]
+        workers = [dict(worker="w%d" % n, access="read-only", run_id=r["run_id"],
+                        resultSha256=fleet.progress.result_digest(r["result_json"]))
+                   for n, r in enumerate(replies)]
+        workers[1]["resultSha256"] = "0" * 64
+        workers[2]["access"] = "edit"
+        by_id = {r["run_id"]: r for r in replies}
+        with mock.patch.object(fleet, "run_devin_sub", return_value={"ok": True, "results": replies}), \
+                mock.patch.object(parallel.rebalancer, "_locate_via_devin_sub_ledger", return_value=None):
+            roll = parallel.evidence_rollup(workers, packet_builder=lambda *_: {})
+        doc = {"workers": workers}
+        digest = router.build_fleet_digest(doc, roll, by_id)
+        md = router.render_sol_digest_md(digest)
+        self.assertEqual([r["worker"] for r in digest["readOnlyEvidence"]], ["w0"])
+        self.assertIn("Fixture.java:23", md)
+        self.assertIn(self.ids[0], md)
+        self.assertNotIn("private", md + json.dumps(digest))
+        by_id[self.ids[0]] = {"state": "PENDING", "accepted": False}
+        self.assertFalse(router.build_fleet_digest(doc, roll, by_id).get("readOnlyEvidence"))
+
+
 class FleetAutoRouteIntegrationTests(unittest.TestCase):
     def test_validate_auto_route_and_reallocate_cli(self):
         plan_doc = {"tasks": [

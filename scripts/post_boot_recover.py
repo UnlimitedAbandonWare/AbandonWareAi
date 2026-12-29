@@ -2091,6 +2091,17 @@ def run_recovery(
             fatal_stage_error = "boot-id-unavailable:%s" % exc.__class__.__name__
             stages.append(stage_row("boot_id", "BLOCKED", {"error": fatal_stage_error}))
 
+        finish_consoles = None
+        if (fatal_stage_error is None and watchdog_tick and not dry_run and not selected_services
+                and state_dir == DEFAULT_STATE_DIR and root == ROOT
+                and (state_dir / "comparison-before.json").is_file()
+                and not (state_dir / "comparison-after.json").exists()):
+            try:
+                from pid_resource_sampler import login_console_probe
+                finish_consoles = login_console_probe(state_dir, boot_id)
+            except Exception as exc:
+                print("console-observation-unavailable:" + type(exc).__name__, file=sys.stderr)
+
         if fatal_stage_error is None:
             store = RecoveryStore(state_dir, boot_id, now=clock, read_only=dry_run)
             previous_network_status = store.network_status()
@@ -2222,6 +2233,11 @@ def run_recovery(
                 "integration": retry.integration if retry is not None else "not-started",
             },
         }
+        if finish_consoles is not None:
+            try:
+                receipt["visibleConsoles"] = finish_consoles()
+            except Exception as exc:
+                receipt["visibleConsoles"] = {"error": type(exc).__name__}
         if retry is not None and not dry_run:
             retry.save()
         atomic_write_json(receipt_path, receipt)
@@ -2312,6 +2328,17 @@ def main(argv=None):
         payload = {"schemaVersion": SCHEMA, "status": "ERROR", "reason": exc.__class__.__name__}
         print(json.dumps(payload, sort_keys=True))
         return 3
+    # Optional one-login measurement runs outside the service lock. Diagnostic
+    # failures must never cause a restart or change the recovery verdict.
+    if (args.watchdog_tick and not selected and not args.dry_run
+            and Path(args.state_dir) == DEFAULT_STATE_DIR):
+        try:
+            if ((DEFAULT_STATE_DIR / "comparison-before.json").is_file()
+                    and not (DEFAULT_STATE_DIR / "comparison-after.json").exists()):
+                from pid_resource_sampler import record_next_login
+                record_next_login(DEFAULT_STATE_DIR, receipt)
+        except Exception as exc:
+            print("measurement-unavailable:" + type(exc).__name__, file=sys.stderr)
     indent = None if args.compact else 2
     print(json.dumps(receipt, ensure_ascii=True, indent=indent, sort_keys=True))
     if receipt.get("status") in {"DONE", "DRY_RUN"}:

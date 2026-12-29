@@ -172,8 +172,16 @@ test("session artifact panel loads session-owned artifacts and inserts reuse ref
   // Trigger "질문창에 재사용" click on first artifact card
   const firstActions = doc.listNode.children[0].children[2];
   const reuseBtn = firstActions.children[0];
+  const dialog = { open: true, close() { this.open = false; } };
+  doc.panel.closest = sel => sel === 'dialog' ? dialog : null;
+  doc.composer.focus = () => { doc.composer.focused = !dialog.open; };
+  doc.composer.disabled = true;
+  reuseBtn.click();
+  assert.equal(dialog.open, true);
+  doc.composer.disabled = false;
   reuseBtn.click();
 
+  assert.equal(dialog.open, false);
   assert.equal(doc.composer.focused, true);
   assert.match(doc.composer.value, /a1b2c3d4e5f6/);
   assert.match(doc.composer.value, /web\.search/);

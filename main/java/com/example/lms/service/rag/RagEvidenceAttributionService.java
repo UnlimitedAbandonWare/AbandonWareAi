@@ -89,6 +89,12 @@ public class RagEvidenceAttributionService {
             "(?<![\\p{L}\\p{N}])([가-힣]{2,24})[ \\t]*\\(([A-Z][A-Za-z]{2,31})\\)");
     private static final Pattern COVERAGE_QUERY_TOKEN = Pattern.compile(
             "[\\p{L}\\p{N}]+(?:[._+#-][\\p{L}\\p{N}]+)*");
+    private static final Pattern ATTACHMENT_SCOPE_PREFIX = Pattern.compile(
+            "^(?:검색\\h*없이\\h*)?첨부(?:한)?\\h*(?:파일|자료|문서)?만\\h*(?:보고|읽고|참고해서)\\h*[,，]?\\h*");
+    private static final Pattern OUTPUT_LABEL_REQUEST = Pattern.compile(
+            "(?<=[.!?。！？])\\s+(?:[\\p{L}_][\\p{L}\\p{N}_]{0,39}\\h*=\\h*(?:값|숫자|정수|문자열|결과)"
+                    + "\\h*[,，]?\\h*){1,8}형식(?:으로)?(?:\\((?:단위|없이|정수|숫자|소수|표기|로|만|\\h){1,32}\\))?"
+                    + "(?:\\h*(?:한|줄|과|출처|표시|인용|를|남겨|작성해|줘|주세요|로|해)){1,16}[.!。！]?\\s*\\z");
     private static final Pattern TRAILING_ATTACHMENT_QUOTE_REQUEST = Pattern.compile(
             "(?iu)(?<=[.!?。！？])\\s+(?:근거\\s*문장을?\\s*(?:짧게\\s*)?인용해\\s*(?:주세요|줘)"
                     + "|(?:please\\s+)?quote\\s+the\\s+(?:supporting|relevant)\\s+sentence"
@@ -341,7 +347,9 @@ public class RagEvidenceAttributionService {
         if (candidates.isEmpty()) {
             return List.of();
         }
-        return filteredCitableCandidates(question, candidates).stream()
+        return filteredCitableCandidates(question, citableCandidates(candidates),
+                com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question),
+                namedOfficialNasaMission(question)).stream()
                 .map(Candidate::metadata)
                 .toList();
     }
@@ -409,7 +417,7 @@ public class RagEvidenceAttributionService {
                 && isLowOrStudyNonHighRisk(domain, guard)
                 && !guard.isOfficialOnly() && candidates.stream().allMatch(c -> "WEB".equals(c.metadata.kind()));
         String relevanceQuery = parsedAliases != null && !hasAcceptedAliases ? parsedAliases.anchors() : question;
-        List<Candidate> relevant = filteredCitableCandidates(question, candidates);
+        List<Candidate> relevant = filteredCitableCandidates(question, rawCitableCandidates, javaSource, nasaMission);
         boolean filterByAnchor = dynamic && javaSource == null && nasaMission == null && !followUp
                 && !hasAcceptedAliases
                 && !strictNamedOfficialEvidencePrompt(question);
@@ -472,13 +480,35 @@ public class RagEvidenceAttributionService {
                 evidencePassed = true;
             } else if (aliases == null) {
                 // A separate quotation instruction controls the answer format, not attachment relevance.
-                String coverageQuery = singleAttachmentOnly && domain != null && domain.isLowRisk()
-                        && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && relevanceQuery != null
-                        ? TRAILING_ATTACHMENT_QUOTE_REQUEST.matcher(relevanceQuery).replaceFirst("") : relevanceQuery;
+                String coverageQuery = relevanceQuery;
+                if (singleAttachmentOnly && domain != null && domain.isLowRisk()
+                        && !guard.isHighRiskQuery() && !guard.isSensitiveTopic() && relevanceQuery != null) {
+                    coverageQuery = TRAILING_ATTACHMENT_QUOTE_REQUEST.matcher(coverageQuery).replaceFirst("");
+                    coverageQuery = ATTACHMENT_SCOPE_PREFIX.matcher(coverageQuery).replaceFirst("");
+                    coverageQuery = OUTPUT_LABEL_REQUEST.matcher(coverageQuery).replaceFirst("");
+                }
                 evidencePassed = evidenceGate == null ? (!dynamic || !relevant.isEmpty()) : evidenceGate.hasSufficientCoverage(
                         identity == null ? lexicalCoverageQuestion(coverageQuery) : identity.name(),
                         vectorLines, List.of(), kbLines,
                         followUp, domain == null ? QueryDomain.GENERAL : domain);
+                // A fetched declaration can bridge a translated question to its API member.
+                // A URL, an index snippet or a mention of the member alone is insufficient.
+                if (!evidencePassed && javaSource != null && javaSource.path().contains("/docs/api/")
+                        && evidenceGate != null && !followUp && isLowOrStudyNonHighRisk(domain, guard)
+                        && relevant.size() == 1 && relevant.get(0).explicitSource()
+                        && "FETCHED".equals(TraceStore.get("web.origin.fetchOutcome"))) {
+                    String locator = relevant.get(0).metadata.source();
+                    if (javaSource.matches(locator)
+                            && HashUtil.sha256(locator).equals(TraceStore.get("web.origin.boundLocator"))) {
+                        String member = RequestedSourceUrl.requestedMember(java.net.URI.create(locator), question);
+                        String body = relevant.get(0).text;
+                        if (member != null && body != null && Pattern.compile("(?<![\\w$])" + Pattern.quote(member)
+                                + "\\s*\\([^()]{0,160}\\)\\s+[\\p{L}]").matcher(body).find()) {
+                            evidencePassed = evidenceGate.hasSufficientCoverage(member, List.of(), List.of(),
+                                    List.of(body), false, domain);
+                        }
+                    }
+                }
                 if (!evidencePassed && (singleAttachmentOnly || singleUnscopedLocalAttachment)
                         && (domain == null || domain != QueryDomain.SENSITIVE)
                         && !guard.isHighRiskQuery() && !guard.isSensitiveTopic()
@@ -529,8 +559,9 @@ public class RagEvidenceAttributionService {
                         && domain != null && domain != QueryDomain.SENSITIVE
                         && !guard.isHighRiskQuery()
                         && filteredCandidates.size() == candidates.size();
-                boolean corroborationRequested = false;
-                if (singleOwnedSource) {
+            boolean namedDocument = javaSource != null && isLowOrStudyNonHighRisk(domain, guard);
+            boolean corroborationRequested = false;
+            if (singleOwnedSource || namedDocument) {
                 String originalQuestion = guard.getUserQuery() == null ? question : guard.getUserQuery();
                 corroborationRequested = originalQuestion != null
                         && INDEPENDENT_SOURCES.matcher(originalQuestion).find();
@@ -539,15 +570,11 @@ public class RagEvidenceAttributionService {
                         && !guard.isSensitiveTopic() && !"STRICT".equalsIgnoreCase(guard.getMode())
                         && !ChatRunExecutionContext.requiresStrictCitations();
                 int required = requiredMinimum == null ? 1 : Math.max(1, requiredMinimum);
-                // The lexical and final claim gates still verify the excerpt from the owned document.
+                // The lexical and final claim gates still verify the excerpt from the selected document.
                 citationMin = Math.max(required, advisoryPlanMinimum ? 1 : singleSourceMinimum);
                 if (corroborationRequested) {
                     citationMin = Math.max(2, citationMin);
                 }
-            }
-            if (javaSource != null && isLowOrStudyNonHighRisk(domain, GuardContextHolder.getOrDefault())) {
-                // One requested normative document can supply the excerpt. The claim gate still verifies the answer.
-                citationMin = singleSourceMinimum;
             }
             List<String> sources = filteredCandidates.stream()
                     .map(c -> locatorKey(c.metadata))
@@ -563,7 +590,7 @@ public class RagEvidenceAttributionService {
                     && Boolean.TRUE.equals(TraceStore.get("web.codex.searchCallObserved"))
                     && evidencePassed && filteredDistinctLocatorCount >= 1
                     && filteredCandidates.stream().allMatch(candidate -> "WEB".equals(candidate.metadata.kind()));
-            if (singleCodexSource) citationMin = Math.min(citationMin, filteredDistinctLocatorCount);
+            if (singleCodexSource && !corroborationRequested && !namedDocument) citationMin = Math.min(citationMin, filteredDistinctLocatorCount);
             citationSoftPassed = citationGate == null ? (!dynamic || sources.size() >= citationMin) : citationGate.ok(sources, citationMin, 0.0d);
             citationMinPassed = citationGate == null ? (!dynamic || sources.size() >= citationMin) : sources.size() >= citationMin;
             if (corroborationRequested) {
@@ -574,7 +601,7 @@ public class RagEvidenceAttributionService {
             unverifiedCitation = singleCodexSource || citationMin < strictMin
                     && sources.size() >= citationMin
                     && sources.size() < strictMin;
-            if (candidates.isEmpty()) {
+            if (candidates.isEmpty() || (javaSource != null && rawCitableCandidates.isEmpty())) {
                 reason = PromotionReason.NO_CITABLE_LOCATOR;
             } else if (!evidencePassed) {
                 reason = PromotionReason.EVIDENCE_GATE_BLOCKED;
@@ -590,7 +617,7 @@ public class RagEvidenceAttributionService {
             citationMinPassed = false;
             reason = PromotionReason.GATE_EXCEPTION;
             long stageMs = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
-            recordPromotion(question, candidates, List.of(), false, false,
+            recordPromotion(question, candidates, rawCitableCandidates, List.of(), false, false,
                     false, citationMin, null, null, reason.traceValue(), stageMs, false);
             return new PromotionResult(
                     PromotionStatus.FAILED,
@@ -619,7 +646,7 @@ public class RagEvidenceAttributionService {
             reason = PromotionReason.NO_CITABLE_LOCATOR;
         }
         long stageMs = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
-        recordPromotion(question, candidates, promoted, evidencePassed, citationSoftPassed,
+        recordPromotion(question, candidates, rawCitableCandidates, promoted, evidencePassed, citationSoftPassed,
                 citationMinPassed, citationMin, filteredCandidates.size(), filteredDistinctLocatorCount,
                 reason.traceValue(), stageMs, unverifiedCitation);
         return new PromotionResult(
@@ -1162,6 +1189,7 @@ public class RagEvidenceAttributionService {
     private void recordPromotion(
             String question,
             List<Candidate> candidates,
+            List<Candidate> citableCandidates,
             List<RagEvidenceMetadata> promoted,
             boolean evidencePassed,
             boolean citationSoftPassed,
@@ -1174,7 +1202,6 @@ public class RagEvidenceAttributionService {
             boolean unverifiedCitation) {
         int candidateCount = candidates == null ? 0 : candidates.size();
         int promotedCount = promoted == null ? 0 : promoted.size();
-        List<Candidate> citableCandidates = citableCandidates(candidates);
         int citableLocatorCount = citableCandidates.size();
         long distinctCitableLocatorCount = citableCandidates.stream()
                 .map(c -> locatorKey(c.metadata))
@@ -1732,14 +1759,12 @@ public class RagEvidenceAttributionService {
         }).toList());
     }
 
-    private static List<Candidate> filteredCitableCandidates(String question, List<Candidate> candidates) {
-        List<Candidate> citable = citableCandidates(candidates);
-        var javaSource = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(question);
+    private static List<Candidate> filteredCitableCandidates(String question, List<Candidate> citable,
+            com.example.lms.util.QueryTypeHeuristics.JavaOfficialSource javaSource, String nasaMission) {
         if (javaSource != null) {
             return citable.stream().filter(candidate -> "WEB".equals(candidate.metadata.kind())
                     && javaSource.matches(candidate.metadata.source())).toList();
         }
-        String nasaMission = namedOfficialNasaMission(question);
         if (nasaMission != null) {
             Pattern passageTopic = Pattern.compile(
                     "(?<!\\p{L})(?i:아르테미스|Artemis)\\s+(?i:" + Pattern.quote(nasaMission) + ")"

@@ -182,8 +182,18 @@ export function zipEntryBytes(zip, name) {
 }
 
 // Expected asset shas from a boot jar: BOOT-INF/classes/static/{js,css}/**.
-export function expectedAssetsFromJar(jarPath) {
+export function expectedAssetsFromJar(jarPath, design = {}) {
   const zip = readZipEntries(fs.readFileSync(jarPath));
+  const props = zipEntryBytes(zip, 'BOOT-INF/classes/git.properties')?.toString('utf8') || '';
+  const pins = props.match(/^awx\.design\.introSha256=.*$/gm) || [];
+  if (pins.length) {
+    const html = zipEntryBytes(zip, 'BOOT-INF/classes/templates/chat-ui.html');
+    if (!html || pins.length !== 1 || pins[0] !== 'awx.design.introSha256=' + sha256(html))
+      throw new Error('design_intro_pin_invalid');
+    const blocks = html.toString('utf8').match(/<details class="rag-intro__details">[\s\S]*?<\/details>/g);
+    if (blocks?.length !== 1) throw new Error('design_intro_scope_invalid');
+    design.intro = { html: blocks[0], sha256: sha256(html) };
+  }
   const map = new Map();
   for (const name of zip.entries.keys()) {
     const m = name.match(/^BOOT-INF\/classes\/static\/(js\/.+\.js|css\/.+\.css)$/);
@@ -229,8 +239,9 @@ function newReport(target) {
 function freshnessExpectations(opts) {
   const map = new Map();
   if (opts.bootJarPath) {
-    for (const [k, v] of expectedAssetsFromJar(opts.bootJarPath)) map.set(k, v);
-    return { map, mode: 'boot-jar' };
+    const design = {};
+    for (const [k, v] of expectedAssetsFromJar(opts.bootJarPath, design)) map.set(k, v);
+    return { map, mode: 'boot-jar', design };
   }
   if (opts.expectedJsSha) map.set('/js/chat.js', opts.expectedJsSha.toLowerCase());
   if (opts.expectedCssSha) map.set('/css/chat-style.css', opts.expectedCssSha.toLowerCase());
@@ -1034,6 +1045,23 @@ export async function verifyChatPage(opts, deps = {}) {
       }
     }
     await probeHeartbeat(ctx, opts.target.origin, opts.expectedBuildId, report, opts);
+    if (expected.design?.intro) {
+      const intro = expected.design.intro;
+      const matched = await page.evaluate(html => {
+        const actual = document.querySelectorAll('details.rag-intro__details');
+        const reference = new DOMParser().parseFromString(html, 'text/html').body.firstElementChild;
+        const summary = actual[0]?.querySelector(':scope > summary');
+        if (actual.length !== 1 || !summary?.getClientRects().length || !actual[0].isEqualNode(reference))
+          return false;
+        const initial = actual[0].open;
+        summary.click();
+        const toggled = actual[0].open !== initial;
+        summary.click();
+        return toggled && actual[0].open === initial;
+      }, intro.html);
+      if (matched) report.dom.introSha256 = intro.sha256;
+      else report.errors.push('design_intro_mismatch');
+    }
     if (opts.verifyModals) await verifyModalDisclosure(page, report);
     if (opts.screenshot) {
       const shot = path.join(path.dirname(opts.outPath), 'screenshot.png');

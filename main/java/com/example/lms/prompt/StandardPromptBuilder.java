@@ -833,8 +833,9 @@ public class StandardPromptBuilder implements PromptBuilder {
                 && Integer.valueOf(0).equals(ctx.minWordCount()));
         boolean adaptiveDepth = !metaFocus && !boundedOutput
                 && !com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(safeQuery);
-        boolean compactAttachmentAnswer = boundedOutput && !focusOutput && ctx != null
-                && !ctx.evidence().isEmpty() && ctx.evidence().stream().allMatch(item -> item.attachment() != null);
+        boolean attachmentOnly = !metaFocus && ctx != null && !ctx.evidence().isEmpty()
+                && ctx.evidence().stream().allMatch(item -> item != null && item.attachment() != null);
+        boolean compactAttachmentAnswer = boundedOutput && attachmentOnly;
 
         // [NEW] AnswerMode / MemoryMode 결정 (null 방어)
         AnswerMode answerMode = (ctx != null && ctx.answerMode() != null) ? ctx.answerMode() : AnswerMode.ALL_ROUNDER;
@@ -935,6 +936,12 @@ public class StandardPromptBuilder implements PromptBuilder {
         } else {
             sb.append("### INSTRUCTIONS: Synthesize answers from relevant sources (higher authority first). Cite the parts that sources directly support, distinguish source opinions from facts, and mark unsupported source-dependent points as unconfirmed. Respect the requested source scope.\n");
         }
+        if (attachmentOnly) {
+            sb.append("For a requested calculation, derive a result only when the supplied starting facts "
+                    + "and the cited rules determine it. Apply the operations in order. Distinguish an operation's "
+                    + "return value from the resulting state. Use the requested labels, types and units, and cite "
+                    + "the supporting [D] passage. If an input or rule is missing, identify the gap.\n");
+        }
         if (citableEvidenceAvailable && !nativeFocusSearch && !retrievalOffDirectMode
                 && QueryTypeHeuristics.companyDefinitionSubject(safeQuery) != null) {
             sb.append("If the current citable passages establish the intended company and its main business, "
@@ -995,7 +1002,7 @@ public class StandardPromptBuilder implements PromptBuilder {
                     ### ATTACHMENT-ONLY ANSWER
                     - Answer the requested fields only, in one or two sentences with their [D] citations.
                     - Use the cited attachment as the source. Preserve exact labels and values. Prefer a short verbatim sentence when it answers the question.
-                    - If a requested value is absent, say it is not specified in the attachment and omit hypothetical amounts, examples and guesses.
+                    - If a requested value is neither stated nor derivable, say it is not specified in the attachment and omit hypothetical amounts, examples and guesses.
                     - Omit repeated summaries, headings, tables and next steps.
                     """);
         } else if (boundedOutput) {

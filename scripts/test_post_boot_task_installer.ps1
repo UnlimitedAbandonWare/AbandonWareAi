@@ -234,6 +234,15 @@ try {
     Assert-TestTrue (Test-ParseOk $script:CutoverPath) 'cutover PowerShell parser accepts script'
 
     $installerText = [IO.File]::ReadAllText($script:InstallerPath)
+    $identityAst = [Management.Automation.Language.Parser]::ParseInput($installerText, [ref]$null, [ref]$null)
+    $identityDef = $identityAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-PbtSameIdentity'
+    }, $true)
+    . ([scriptblock]::Create($identityDef.Extent.Text))
+    $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent()
+    Assert-TestTrue (Test-PbtSameIdentity $currentUser.Name $currentUser.User.Value) 'equivalent account and SID reuse the current task'
+    Assert-TestTrue (-not (Test-PbtSameIdentity $currentUser.Name 'S-1-0-0')) 'a different SID cannot reuse the task'
+    Assert-TestTrue (-not (Test-PbtSameIdentity '' $currentUser.Name)) 'an unspecified account cannot reuse the task'
     $cutoverText = [IO.File]::ReadAllText($script:CutoverPath)
     foreach ($needle in @('[switch]$AuditAll', '[switch]$Rollback', 'PT15S', 'PT30S', 'missing-executionpolicy-bypass', 'empty-working-directory', 'overlapping-boot-logon-triggers-0x800710E0-risk', 'duplicate-oauth-keepalive', 'antigravity-task-registration-refused')) {
         Assert-TestTrue ($installerText.Contains($needle)) "installer static contract contains $needle"

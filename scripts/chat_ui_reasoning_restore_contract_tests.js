@@ -223,7 +223,8 @@ function hydrationHarness() {
     ...source.split('\n').filter(line => /^let restoredSessionHydrat(?:ed|ionGeneration|ionPending|ionBlocked) = /.test(line)),
     'let sessionSelectionGeneration = 0, sessionListRefreshGeneration = 0, localControlOverrideActive = false;',
     source.slice(source.indexOf('const CHAT_SCROLL_BOTTOM_TOLERANCE_PX'), source.indexOf('function messageAriaLabel')),
-    ...['restoredMessageRenderState', 'appendRestoredTranscriptMessage', 'hydrateRestoredSessionTranscript', 'isRestoredSessionReplayBlocked',
+    source.match(/^const renderedAnswerBodies = .*;$/m)[0],
+    ...['rememberAnswerBody', 'restoredMessageRenderState', 'appendRestoredTranscriptMessage', 'hydrateRestoredSessionTranscript', 'isRestoredSessionReplayBlocked',
       'appendMessage', 'normalizeMessageTurnId', 'strictBackendSessionId',
       'selectSessionCandidate', 'startNewChatSession', 'latestEvidenceRail', 'mountEvidenceRail'].map(activeFunction),
   ].join('\n'), context);
@@ -286,7 +287,7 @@ function activeRunRestoreHarness(runState = { attachable: true, runStatus: 'runn
   };
   Object.assign(h.context, {
     sendMessageInFlight: false, activeSessionId: 42, activeRunToken: 'synthetic-run',
-    activeRunGeneration: 1, activeStreamAssistant: null, restoredRunResumeInFlight: null,
+    activeRunGeneration: 1, lastAttachGeneration: -1, activeStreamAssistant: null, restoredRunResumeInFlight: null,
     assistantMessageSequence: 0, activeRunUnderstandingRequested: false, streamCancelRequested: false,
     setComposerBusy() {}, setCoreStatus() {}, syncSendButtonState() {},
     clearOrphanedSessionlessTranscript: () => false,
@@ -304,7 +305,7 @@ function activeRunRestoreHarness(runState = { attachable: true, runStatus: 'runn
     },
   });
   h.run([
-    'resumeStoredRunIfNeeded', 'activeRunIdentitySnapshot', 'normalizeRunToken', 'sameActiveRunIdentity',
+    'resumeStoredRunIfNeeded', 'claimRunAttach', 'activeRunIdentitySnapshot', 'normalizeRunToken', 'sameActiveRunIdentity',
     'clearActiveRunIdentityIfMatch', 'showRestoredUnansweredStatus', 'isChatSendInFlight', 'reconcileRestoredSessionTranscript',
     'scheduleRestoredSessionTranscriptReconcile',
   ].map(activeFunction).join('\n'));

@@ -9,6 +9,8 @@ Verify end-to-end evidence delivery from query routing (`SearchDecisionService`,
 
 ## Key Checks
 
+For a reproduced defect, send the first failed boundary and redacted trace with the original bundle to [codex-defect-handoff](../codex-defect-handoff/SKILL.md). Keep scenario and turn IDs for [the post-fix comparison](../conversation-regression/SKILL.md). A missing observation alone calls for evidence, not a Java patch.
+
 Label each tool and turn required, unnecessary, forbidden or optional before testing. Compare plans, client attempts, provider receipts and final use separately. Report FP/(FP+TN) and FN/(TP+FN) only with observed denominators. Keep duplicates, missing measurements and forbidden calls separate. For mixed turns trace each claim through selection, prompt, promotion and final display. Keep independent answers within their source scope. Recheck after routing, attribution or trace schema changes.
 
 - **BUG-01 (Web Search Unexecuted)**: `SCN-04` -> verify `prompt.webCount > 0` or explicit provider receipt.

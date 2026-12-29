@@ -67,6 +67,90 @@ def seed(repo, paths):
     return result["committed"]
 
 
+class DailyJournalTest(unittest.TestCase):
+    """Use the real local journal and receipt writer without touching a Git index."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        self.task = "daily-auto-0123456789ab-1"
+        self.sha = "a" * 40
+        self.path = "scripts/example.py"
+
+    def run_daily(self, *, fail_link=False, fail_final=False, missing_proof=False):
+        def unit(repo, args, receipt):
+            receipt.update(paths=[self.path], verificationCount=1,
+                           verificationCompletedAtUtc="2026-12-21T00:00:00+00:00",
+                           verification=[{"ordinal": 1, "exit": 0}])
+            orchestrator.commit(repo, args, [self.path], "fixture", receipt)
+            if missing_proof:
+                receipt.pop("verificationCompletedAtUtc")
+
+        def helper(repo, tool, argv, timeout):
+            self.assertEqual(tool, "agent_git_vibe_commit.py")
+            status = orchestrator.journal_note(repo, self.task, "fixture", commit=self.sha)
+            return 0, {"outcome": "committed", "committed": self.sha, "journalNote": status}
+
+        original = orchestrator.journal_note
+        write = orchestrator.write_json
+
+        def persist(path, data):
+            if fail_final and "journalNoteVerification" in data:
+                raise OSError("interrupted final save")
+            write(path, data)
+
+        def note(*args, **kwargs):
+            return "failed:2" if fail_link and kwargs.get("ref") else original(*args, **kwargs)
+
+        with (patch.object(orchestrator, "exact_root", return_value=True),
+              patch.object(orchestrator.gate, "repo_allowed", return_value=True),
+              patch.object(orchestrator, "Store"), patch.object(orchestrator, "run_unit", unit),
+              patch.object(orchestrator, "tool_json", side_effect=helper) as call,
+              patch.object(orchestrator, "journal_note", side_effect=note),
+              patch.object(orchestrator, "write_json", side_effect=persist),
+              patch.object(orchestrator, "emit", side_effect=lambda r, code: r)):
+            result = orchestrator.main(["--repo", str(self.repo), "--agent", "daily-git-autocommit",
+                                        "--task-id", self.task, "--auto-verify", "--path", self.path])
+        saved = json.loads((self.repo / result["receipt"]).read_text(encoding="utf-8"))
+        if fail_final:
+            self.assertEqual(result["outcome"], "deferred")
+        else:
+            self.assertEqual(saved, result)
+        return saved, call.call_count
+
+    def test_daily_commit_links_persisted_receipt_once(self):
+        import work_journal
+        saved, calls = self.run_daily()
+        self.assertEqual(calls, 1)
+        self.assertEqual(saved["journalNote"], "ok")
+        self.assertEqual(saved["journalNoteVerification"], "ok")
+        _, journal = work_journal.load(self.repo, self.task)
+        self.assertEqual(journal["status"], "closed")
+        self.assertEqual(journal["plannedScope"], [self.path])
+        links = [e for e in journal["events"] if saved["receipt"] in e["refs"]]
+        self.assertEqual([e["commits"] for e in links], [[self.sha]])
+        replay, calls = self.run_daily()
+        self.assertEqual((replay["outcome"], calls), ("deferred", 0))
+
+    def test_failed_final_save_keeps_recoverable_sha_on_disk(self):
+        saved, calls = self.run_daily(fail_final=True)
+        self.assertEqual((saved["committed"], calls), (self.sha, 1))
+        self.assertEqual((saved["outcome"], saved["statusClass"]), ("deferred", "deferred_hold"))
+        self.assertEqual(saved["deferred"], "commit-recorded-needs-reconciliation")
+
+    def test_missing_link_proof_keeps_recoverable_sha_on_disk(self):
+        saved, calls = self.run_daily(missing_proof=True)
+        self.assertEqual((saved["committed"], calls), (self.sha, 1))
+        self.assertEqual(saved["outcome"], "deferred")
+
+    def test_failed_link_persists_original_sha_without_second_commit(self):
+        saved, calls = self.run_daily(fail_link=True)
+        self.assertEqual((saved["committed"], calls), (self.sha, 1))
+        self.assertEqual(saved["journalNoteVerification"], "failed:2")
+        self.assertEqual(saved["outcome"], "deferred")
+
+
 class OrchestratorTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -41,25 +41,36 @@ test('logical retry shares a volatile key while resend and attach stay distinct'
 
 test('persisted reconnect binds a unique execution snapshot only to the exact same-session turn',async()=>{
   const seen=[];
-  const target={isConnected:true,dataset:{turnId:'12',sessionId:'77'}};
-  const detail={messages:[11,12].map(turnId=>({role:'assistant',turnId,content:'same'})),
+  const target={isConnected:true,dataset:{turnId:'12',sessionId:'77',speaker:'assistant',state:'ready'},textContent:'same'};
+  const detail={messages:[{role:'user',turnId:10,content:'question'},
+    ...[11,12].map(turnId=>({role:'assistant',turnId,content:'same'}))],
     turnTraces:[{turnId:11,snapshotId:'older'},{turnId:12,snapshotId:'right'}]};
   const context=vm.createContext({
-    state:{currentSessionId:77}, dom:{chatMessages:{children:[]}}, visibleFinalRuns:new Map(),
+    state:{currentSessionId:77}, dom:{chatMessages:{children:[target]}}, visibleFinalRuns:new Map(), renderedAnswerBodies:new WeakMap(),
+    AbortController, activeStreamAssistant:target, streamCancelRequested:false,
+    isAssistantStreamStopped:()=>false, cancelScheduledStreamRender:()=>{}, setMessageContent:()=>{},
+    assistantReasoningStates:new WeakMap(),
     apiCall:async()=>({json:async()=>detail}), chatTraceRequestUrl:url=>url,
     validateSessionDetail:(_,value)=>value, projectExecutionTraceForEvidence:()=>null,
     sameTurnEvidenceRailInput:()=>({render:false}), enhanceAnswerPresentation:()=>{},
     sameActiveRunIdentity:run=>run?.sessionId===77,
-    window:{AwxChatTraceUi:{restore:(node,trace)=>seen.push([node,trace.snapshotId])}},
+    window:{setTimeout,clearTimeout,AwxChatTraceUi:{restore:(node,trace)=>seen.push([node,trace.snapshotId])}},
   });
   vm.runInContext(source.match(/^const TURN_TRACE_SNAPSHOT_ID = .*;$/m)[0],context);
   loadFunctions(context,'normalizeSessionIdValue','normalizeMessageTurnId','turnTracesByTurnId',
-    'renderRestoredTurnTrace','restorePersistedRunAnswer');
-  const recover=(id,node)=>context.restorePersistedRunAnswer({sessionId:77},'same',id,node);
+    'renderRestoredTurnTrace','rememberAnswerBody','visibleAnswerElement','hasVisibleAnswer','restorePersistedRunAnswer');
+  if(/^function hasAnswerBody\(/m.test(source)) {
+    loadFunctions(context,'filterAssistantReasoningChunk','stripAssistantReasoningBlocks',
+      'cleanAssistantProseArtifacts','hasAnswerBody');
+  }
+  context.rememberAnswerBody(target,'same');
+  const recover=(id,node)=>context.restorePersistedRunAnswer({sessionId:77},
+    {currentRun:true,persisted:true,userMessageId:10,assistantMessageId:id,lastAssistant:'same'},node);
   assert.equal(await recover(11,target),false);
   assert.equal(await recover(12,target),true);
   assert.deepEqual(seen,[[target,'right']]);
-  const live={dataset:{}};
+  const live={dataset:{state:'ready',speaker:'assistant'},isConnected:true,textContent:'same'};
+  context.rememberAnswerBody(live,'same');
   context.dom.chatMessages.children=[live];
   context.visibleFinalRuns.set(live,{sessionId:77});
   assert.equal(await recover(12,null),true);
@@ -69,6 +80,142 @@ test('persisted reconnect binds a unique execution snapshot only to the exact sa
   context.state.currentSessionId=88;
   assert.equal(await recover(12,target),false);
   assert.equal(seen.length,2);
+});
+
+function deliveryFixture() {
+  const run={sessionId:77,runToken:'owned',generation:1};
+  const body='x'.repeat(240)+'correct';
+  const receipt={persisted:true,currentRun:true,userMessageId:10,assistantMessageId:12,lastAssistant:body};
+  const detail={messages:[{role:'user',turnId:10,content:'repeat'},{role:'assistant',turnId:12,content:body}]};
+  const children=[], observed={acks:0,checks:0,pending:0};
+  const context=vm.createContext({
+    state:{currentSessionId:77},dom:{chatMessages:{children}},visibleFinalRuns:new WeakMap(),
+    renderedAnswerBodies:new WeakMap(),streamCancelRequested:false,window:{},sendFailureNotice:'',
+    isAssistantStreamStopped:node=>node?.dataset.state==='stopped',
+    apiCall:async url=>{
+      assert.equal(url,'/api/chat/sessions/77?restoreProbe=true');
+      observed.checks++;
+      return {json:async()=>detail};
+    },
+    chatTraceRequestUrl:url=>url,validateSessionDetail:(_,value)=>value,turnTracesByTurnId:()=>new Map(),
+    sameTurnEvidenceRailInput:()=>({render:false}),enhanceAnswerPresentation:()=>{},
+    projectExecutionTraceForEvidence:()=>null,sameActiveRunIdentity:r=>r===run,
+    acknowledgeExactRun:async(...args)=>{assert.deepEqual(args,[77,'owned','recovery']);observed.acks++;return true;},
+    clearActiveRunIdentityIfMatch:()=>{},setCoreStatus:()=>{},exactDeliveryPending:()=>{observed.pending++;},
+    isRestoredSessionReplayBlocked:error=>{throw error;}
+  });
+  loadFunctions(context,'normalizeSessionIdValue','normalizeMessageTurnId','rememberAnswerBody',
+    'visibleAnswerElement','hasVisibleAnswer','restorePersistedRunAnswer','confirmPersistedDelivery');
+  const node=(text=body)=>{
+    const n={isConnected:true,dataset:{turnId:'12',sessionId:'77',speaker:'assistant',state:'ready',
+      ariaText:text.slice(0,240)},textContent:text,remove(){children.splice(children.indexOf(this),1);}};
+    children.push(n);
+    context.rememberAnswerBody(n,text);
+    return n;
+  };
+  return {context,children,observed,run,receipt,detail,node,body,confirm:()=>context.confirmPersistedDelivery(run,receipt,null)};
+}
+
+for(const [label,mutate] of [
+  ['newOnlyClipped missing question',f=>f.detail.messages.shift()],
+  ['same words on an older pair',f=>{f.detail.messages[0].turnId=7;f.detail.messages[1].turnId=8;}],
+  ['missing question ID',f=>delete f.receipt.userMessageId],
+  ['other execution',f=>f.receipt.runToken='other'],
+  ['stale run',f=>f.receipt.currentRun=false],
+  ['unbound duplicate',f=>delete f.node().dataset.sessionId],
+  ['conflicting duplicate after the 240th character',f=>f.node('x'.repeat(240)+'wrong')],
+  ['detached result',f=>f.children[0].isConnected=false],
+  ['removed loader and missing chat surface',f=>f.children.length=0],
+  ['mutated rendered text',f=>f.children[0].textContent=f.body.slice(0,240)],
+  ['appended answer after render',f=>{
+    const n=f.children[0];
+    const part=textContent=>({parentElement:n,nodeType:1,isConnected:true,textContent});
+    n.childNodes=[part(f.body)];
+    f.context.rememberAnswerBody(n,f.body);
+    n.childNodes.push(part('another answer'));
+  }],
+  ['reordered paragraphs after render',f=>{
+    const n=f.children[0];
+    n.childNodes=[f.body.slice(0,240),f.body.slice(240)].map(textContent=>
+      ({parentElement:n,nodeType:1,isConnected:true,textContent}));
+    f.context.rememberAnswerBody(n,f.body);
+    n.childNodes.reverse();
+  }],
+  ['hidden ancestor',f=>f.children[0].parentElement={hidden:true}],
+  ['citation with same host and wrong path',f=>{
+    f.detail.messages[1].evidence=[{title:'ref',url:'https://example.org/right'}];
+    f.children[0].__awxEvidenceRailItems=[{title:'ref',url:'https://example.org/wrong'}];
+  }],
+  ['different attachment',f=>{
+    f.detail.messages[1].evidence=[{marker:'A1',attachmentId:2}];
+    f.children[0].__awxEvidenceRailItems=[{marker:'A1',attachmentId:1}];
+  }],
+  ['switch during history read',f=>f.context.apiCall=async()=>({json:async()=>{f.context.state.currentSessionId=88;return f.detail;}})],
+  ['Stop during history read',f=>f.context.apiCall=async()=>({json:async()=>{f.context.streamCancelRequested=true;return f.detail;}})]
+]) test('no ACK while unconfirmed: '+label,async()=>{
+  const f=deliveryFixture();f.node();mutate(f);
+  const before=f.children.slice();
+  assert.equal(await f.confirm(),false);
+  assert.deepEqual(f.children,before);
+  assert.equal(f.observed.acks,0);
+  assert.equal(f.observed.pending,1);
+});
+
+test('two identical bound nodes normalize once, a delivered live answer never ACKs twice',async()=>{
+  const f=deliveryFixture(),first=f.node();f.node();
+  assert.equal(await f.confirm(),true);
+  assert.deepEqual(f.children,[first]);assert.equal(f.observed.acks,1);
+  f.receipt.finalDeliveryAccepted=true;
+  assert.equal(await f.confirm(),true);
+  assert.deepEqual(f.children,[first]);assert.equal(f.observed.acks,1);
+});
+
+test('ACK response loss checks the same run once without repeating the POST',async()=>{
+  const run={sessionId:77,runToken:'owned'};
+  let posts=0,checks=0;
+  const context=vm.createContext({window:{setTimeout,clearTimeout},blockedDeliveryRun:null,AbortController,FINAL_ACK_TIMEOUT_MS:100,
+    activeRunIdentitySnapshot:()=>run,normalizeRunToken:v=>v,withChatCorrelationHeaders:()=>({}),
+    isRestoredSessionReplayBlocked:()=>false,apiCall:async(url,options)=>{
+      posts++;assert.equal(url,'/api/chat/ack');assert.equal(options.method,'POST');throw new TypeError('lost');
+    },exactRunStateForCancel:async r=>{checks++;assert.equal(r,run);return {currentRun:true,persisted:true,finalDeliveryAccepted:true};}
+  });
+  loadFunctions(context,'acknowledgeExactRun');
+  assert.equal(await context.acknowledgeExactRun(77,'owned','final'),true);
+  assert.deepEqual([posts,checks],[1,1]);
+});
+
+for (const status of [401,403,429]) test('terminal ACK denial is never replayed: '+status,async()=>{
+  let posts=0;
+  const context=vm.createContext({
+    window:{setTimeout,clearTimeout},AbortController,FINAL_ACK_TIMEOUT_MS:100,state:{currentSessionId:77},
+    blockedDeliveryRun:null,restoredSessionHydrationGeneration:5,restoredSessionHydrationBlocked:null,
+    normalizeRunToken:v=>v,withChatCorrelationHeaders:()=>({}),isHttp403:e=>e.status===403,
+    apiCall:async()=>{posts++;throw {status};}
+  });
+  loadFunctions(context,'normalizeSessionIdValue','isRestoredSessionReplayBlocked','acknowledgeExactRun');
+  for (const phase of ['final','recovery']) assert.equal(await context.acknowledgeExactRun(77,'owned',phase),false);
+  assert.equal(posts,1);
+  assert.equal(context.restoredSessionHydrationBlocked.sessionId,77);
+});
+
+test('refreshing history cannot unlock a clipped or unrelated submission',async()=>{
+  const fence={id:3,key:'owned',sessionId:77,requireCheckFirst:true};
+  let requests=0;
+  const context=vm.createContext({sendMessageInFlight:false,restoredRunResumeInFlight:false,streamCancelRequested:false,blockedDeliveryRun:null,
+    currentUnconfirmedFence:()=>fence,normalizeRunToken:v=>v,activeRunIdentitySnapshot:()=>null,
+    chatTraceRequestUrl:url=>url,withChatCorrelationHeaders:h=>h,rememberActiveRunIdentity:()=>{},
+    confirmPersistedDelivery:async()=>false,isRestoredSessionReplayBlocked:e=>{throw e;},
+    apiCall:async(url,options)=>{
+      requests++;
+      assert.equal(url,'/api/chat/state?sessionId=77');assert.equal(options.method,undefined);
+      assert.equal(options.headers['Idempotency-Key'],'owned');
+      return {json:async()=>({runToken:'matched',currentRun:true,persisted:true})};
+    }
+  });
+  Object.assign(context, {AbortController,window:{setTimeout,clearTimeout}});
+  loadFunctions(context,'lookupSubmissionReceipt','reviewUnconfirmedSubmission');
+  await context.reviewUnconfirmedSubmission(3);
+  assert.equal(requests,1);assert.equal(fence.requireCheckFirst,true);
 });
 
 function parserFixture() {
@@ -167,12 +314,14 @@ function setup({type='text/event-stream', wire='', wires=null, run=null, abort=f
     withChatCorrelationHeaders:x=>x,generationIdempotencyHeaders:()=>({}),streamServerBudgetHeaders:()=>({}),
     responseHeader:(response,name)=>response.headers.get(name),
     applyChatResponseHeaders(){},
+    state:{currentSessionId:run?.sessionId},sessionIdFromPayload:data=>data?.sessionId ?? null,
     activeRunIdentitySnapshot:()=>activeRun,clearActiveRunIdentity(){activeRun=null;},
     clearActiveRunIdentityIfMatch(expected){if(activeRun===expected)activeRun=null;},
     isActiveStreamRenderTarget:()=>true,isAssistantStreamStopped:()=>false,
     assistantReasoningStates:new WeakMap(),pendingStreamRenderFrames:new WeakMap(),assistantStreamRenderState:new WeakMap(),
     renderChatEvent:(payload,element,event,finalRun)=>{
       observed.rendered.push({event,payload,finalRun});
+      if(event==='final') return true;
       if(event==='token'||event==='message') {
         element.dataset.ariaText=(element.dataset.ariaText||'')+context.filterAssistantReasoningChunk(payload.data,element);
         context.recordClientStreamMetric(element,{firstRender:true});
@@ -271,10 +420,10 @@ function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDurin
     return {json:async()=>{
       if(replaceDuringState)
         vm.runInContext('rememberActiveRunIdentity('+sessionId+', "replacement-run")',context);
-      return {persisted:false,runStatus:'running',attachable:true};
+      return {currentRun:true,persisted:false,runStatus:'running',attachable:true};
     }};
   };
-  vm.runInContext('let activeSessionId=null; let activeRunToken=null; let activeRunGeneration=0; let sessionSelectionGeneration=0; let pendingStopBeforeToken=null; const ACTIVE_RUN_STORAGE_KEY="chat.activeRun"; const CURRENT_SESSION_STORAGE_KEY="chat.currentSessionId";',context);
+  vm.runInContext('let activeSessionId=null; let activeRunToken=null; let activeRunGeneration=0; let lastAttachGeneration=-1; let sessionSelectionGeneration=0; let pendingStopBeforeToken=null; const ACTIVE_RUN_STORAGE_KEY="chat.activeRun"; const CURRENT_SESSION_STORAGE_KEY="chat.currentSessionId";',context);
   loadFunctions(context,'normalizeSessionIdValue','strictBackendSessionId',
     'invalidatePendingSessionSelectionForTranscriptOwnership','normalizeRunToken',
     'runTokenFromPayload','rememberActiveRunIdentity','restoreActiveRunIdentity',
@@ -290,7 +439,7 @@ function setupExactRecovery({sessionId=711,runToken='synthetic-run',replaceDurin
     return fixtureRender(payload,bubble,type);
   };
   vm.runInContext('renderChatEvent=__renderTransportEvent',context);
-  loadFunctions(context,'recoverExactRunAfterTransportLoss');
+  loadFunctions(context,'claimRunAttach','recoverExactRunAfterTransportLoss');
   return s;
 }
 test('HTTP 200 HTML is cancelled before SSE parsing and never retried',async()=>{
@@ -357,6 +506,8 @@ test('known session EOF checks exact state then attaches the same run without ne
   assert.equal(attach.headers['x-chat-run-token'],'run-711-eof');
   assert.equal(JSON.parse(attach.body).attach,true);
   assert.equal(JSON.parse(attach.body).runToken,'run-711-eof');
+  assert.equal(s.context.claimRunAttach(expected),false);
+  assert.equal(s.observed.fetchCalls.length,2);
 });
 test('full exact replay restarts the reasoning filter at the matching session event', async()=>{
   const session=event('session',{sessionId:711,data:'synthetic-run'});
@@ -616,6 +767,102 @@ test('continuously renewed transport still detaches at the four-budget absolute 
   assert.equal(s.observed.heartbeatCleared,1);
 });
 
+test('one pending Stop shares cancellation between session frame and submission receipt',async()=>{
+  const run={sessionId:711,runToken:'synthetic-run'};
+  const pending={receipt:{sessionId:711,key:'submission'}};
+  let resolveReceipt,finishCancel,posts=0,checks=0,stops=0;
+  const cancelResponse=new Promise(resolve=>{finishCancel=resolve;});
+  const context=vm.createContext({
+    pendingStopBeforeToken:pending,state:{currentSessionId:711},
+    window:{setTimeout,clearTimeout},SERVER_CANCEL_TIMEOUT_MS:2000,
+    normalizeSessionIdValue:x=>x,normalizeRunToken:x=>x,
+    activeRunIdentitySnapshot:()=>run,sameActiveRunIdentity:value=>value===run,
+    lookupSubmissionReceipt:()=>new Promise(resolve=>{resolveReceipt=resolve;}),
+    requestServerCancelWithTimeout:(sid,token)=>{
+      assert.deepEqual([sid,token],[run.sessionId,run.runToken]);
+      posts++;
+      return cancelResponse;
+    },
+    exactRunStateForCancel:async()=>{checks++;return {terminal:true,runStatus:'cancelled'};},
+    applySuccessfulStreamCancel:()=>{stops++;context.pendingStopBeforeToken=null;return true;}
+  });
+  loadFunctions(context,'reconcilePendingStopRequest','completePendingStopBeforeToken');
+  const receipt=context.reconcilePendingStopRequest(pending);
+  const frame=context.completePendingStopBeforeToken(run.sessionId,run.runToken,pending);
+  resolveReceipt(run);
+  await new Promise(setImmediate);
+  finishCancel({outcome:'requested'});
+  const results=await Promise.all([frame,receipt]);
+  assert.equal(posts,1);
+  assert.equal(checks,1);
+  assert.equal(stops,1);
+  assert.deepEqual(results,[true,true]);
+});
+
+test('a late session frame rechecks an unresolved Stop without another POST until a fresh click',async()=>{
+  for(const lateTerminal of [true,false]){
+    const run={sessionId:711,runToken:'synthetic-run',generation:2};
+    const pending={receipt:{sessionId:711,key:'submission'}};
+    let posts=0,checks=0;
+    const context=vm.createContext({
+      pendingStopBeforeToken:pending,state:{currentSessionId:711},streamCancelInFlight:null,
+      activeSessionId:run.sessionId,activeRunToken:run.runToken,
+      window:{setTimeout,clearTimeout},SERVER_CANCEL_TIMEOUT_MS:2000,
+      normalizeSessionIdValue:x=>x,normalizeRunToken:x=>x,
+      activeRunIdentitySnapshot:()=>run,sameActiveRunIdentity:value=>value===run,
+      lookupSubmissionReceipt:async()=>run,showRetryableCancelOutcome:()=>{},
+      requestServerCancelWithTimeout:async()=>{posts++;return {outcome:'timeout'};},
+      exactRunStateForCancel:async()=>++checks>1 && (lateTerminal || posts===2)
+        ? {terminal:true,runStatus:'cancelled'} : {terminal:false,runStatus:'running'},
+      applySuccessfulStreamCancel:()=>{context.pendingStopBeforeToken=null;return true;}
+    });
+    loadFunctions(context,'cancelActiveStream','reconcilePendingStopRequest','completePendingStopBeforeToken');
+    assert.equal(await context.reconcilePendingStopRequest(pending),false);
+    assert.equal(pending.unresolved,true);
+    assert.equal(await context.completePendingStopBeforeToken(run.sessionId,run.runToken,pending),lateTerminal);
+    assert.equal(posts,1);
+    assert.equal(checks,2);
+    if(!lateTerminal){
+      assert.equal(await context.cancelActiveStream(),false);
+      assert.equal(posts,1);
+      assert.equal(await context.cancelActiveStream({retryPendingStop:true}),true);
+      assert.equal(posts,2);
+    }
+    assert.equal(context.pendingStopBeforeToken,null);
+  }
+});
+
+test('a pending Stop consumes transport errors and never replays a denied POST or state lookup',async()=>{
+  for(const stage of ['post','state']) for(const status of [0,401,403,429]){
+    const run={sessionId:711,runToken:'synthetic-run',generation:2};
+    const pending={receipt:{sessionId:711,key:'submission'}};
+    let posts=0,checks=0,lookups=0;
+    const fail=()=>{throw Object.assign(new TypeError('request failed'),{status});};
+    const context=vm.createContext({
+      pendingStopBeforeToken:pending,state:{currentSessionId:711},streamCancelInFlight:null,
+      activeSessionId:run.sessionId,activeRunToken:run.runToken,
+      window:{setTimeout,clearTimeout},SERVER_CANCEL_TIMEOUT_MS:2000,
+      normalizeSessionIdValue:x=>x,normalizeRunToken:x=>x,
+      activeRunIdentitySnapshot:()=>run,sameActiveRunIdentity:value=>value===run,
+      lookupSubmissionReceipt:async()=>{lookups++;return run;},
+      showRetryableCancelOutcome:()=>{},chatTraceRequestUrl:x=>x,withChatCorrelationHeaders:()=>({}),
+      requestServerCancelWithTimeout:async()=>{posts++;if(stage==='post')fail();return {outcome:'requested'};},
+      apiCall:async()=>{checks++;if(stage==='state')fail();return {json:async()=>({runStatus:'running'})};}
+    });
+    loadFunctions(context,'isHttp403','isRestoredSessionReplayBlocked','exactRunStateForCancel',
+      'cancelActiveStream','reconcilePendingStopRequest','completePendingStopBeforeToken');
+    assert.equal(await context.reconcilePendingStopRequest(pending),false);
+    assert.equal(await context.completePendingStopBeforeToken(run.sessionId,run.runToken,pending),false);
+    if(status){
+      assert.equal(pending.blocked,true);
+      assert.equal(await context.cancelActiveStream({retryPendingStop:true}),false);
+      assert.equal(lookups,1);
+    }
+    assert.equal(posts,1);
+    assert.equal(checks,status ? Number(stage==='state') : 2);
+  }
+});
+
 test('explicit concurrent user Stop posts the exact cancel once after transport detach',async()=>{
   const s=setup({stall:true,deadline:1500,run:timeoutRun});
   const rejected=assert.rejects(s.send(),{name:'DeadlineError'});
@@ -625,8 +872,9 @@ test('explicit concurrent user Stop posts the exact cancel once after transport 
   Object.assign(s.context,{streamCancelInFlight:null,activeSessionId:timeoutRun.sessionId,
     activeRunToken:timeoutRun.runToken,pendingStopBeforeToken:null,dom:{stopBtn:{}},
     normalizeRunToken:x=>x,sameActiveRunIdentity:expected=>s.context.activeRunIdentitySnapshot()===expected,
+    exactRunStateForCancel:async run=>{assert.deepEqual(run,timeoutRun);return {runStatus:'cancelled',terminal:true};},
     apiCall:async(url,options)=>{s.observed.stateCalls.push({url,options});
-      await new Promise(setImmediate);return {json:async()=>({cancelled:true})};},
+      await new Promise(setImmediate);return {json:async()=>({cancelled:true,mainCancelled:true})};},
     applySuccessfulStreamCancel:(expected,options)=>{s.context.streamCancelRequested=true;
       s.context.streamRenderSuppressed=true;options.controller.abort();
       s.context.clearActiveRunIdentityIfMatch(expected);return true;}
@@ -688,6 +936,72 @@ test('a legacy conversation inherits the owner RAG default when its stored setti
     assert.equal(useRag.dataset.ragExplicit,undefined);
   }
 });
+
+for (const mode of ['headers','first','body','eof','blank','ambiguous','forbidden','stop','deadlineDenied']) {
+  test('receipt recovery preserves single generation on '+mode, async()=>{
+    const harness=fs.readFileSync('scripts/chat_ui_stream_contract_tests.js','utf8');
+    const fixtureEnd=harness.indexOf('const script = fs.readFileSync(');
+    assert(fixtureEnd>=0);
+    const scenario=async()=>{
+      const posted=[],lookups=[],delivered=[];
+      state.currentSessionId=['first','stop'].includes(__mode)?null:711;
+      const cancelled=[];
+      requestServerCancelWithTimeout=async(sid,token)=>{cancelled.push([sid,token]);return {outcome:'accepted'};};
+      exactRunStateForCancel=async()=>({terminal:true,runStatus:'cancelled'});
+      const original=state.currentSessionId;
+      const wire=__mode==='blank'
+        ?'event: session\ndata: {"type":"session","sessionId":711,"data":"synthetic-run"}\n\nevent: final\ndata: {"type":"final","sessionId":711,"data":""}\n\n':'';
+      const header=(options,name)=>Object.entries(options.headers||{}).find(([k])=>k.toLowerCase()===name)?.[1];
+      window.fetch=async(url,options)=>{
+        if(String(url)!=='/api/chat/stream')throw new Error('unexpected transport');
+        posted.push(header(options,'idempotency-key'));
+        if(__mode==='stop'){await cancelActiveStream();throw new TypeError('dropped');}
+        if(__mode==='deadlineDenied')throw Object.assign(new Error('timeout'),{name:'StreamClientDeadlineError'});
+        if(['headers','first','ambiguous'].includes(__mode))throw new TypeError('dropped');
+        let sent=false;
+        const forbidden=__mode==='forbidden';
+        return {ok:!forbidden,status:forbidden?403:200,headers:{get:k=>k.toLowerCase()==='content-type'?'text/event-stream':null},
+          body:__mode==='body'?null:{getReader:()=>({read:async()=>sent||!wire?{done:true}
+            :(sent=true,{done:false,value:new TextEncoder().encode(wire)}),cancel:async()=>{},releaseLock(){}})}};
+      };
+      apiCall=async(url,options)=>{
+        if(!url.startsWith('/api/chat/state'))throw new Error('unexpected lookup');
+        lookups.push({key:header(options,'idempotency-key'),run:header(options,'x-chat-run-token'),url});
+        if(__mode==='deadlineDenied')throw Object.assign(new Error('rate limited'),{status:429});
+        if(__mode==='stop')return {ok:true,json:async()=>({sessionId:711,runToken:'synthetic-run',
+          currentRun:true,persisted:false,attachable:true,runStatus:'running'})};
+        return {ok:true,json:async()=>__mode==='ambiguous'?{currentRun:false}
+          :{sessionId:711,runToken:'synthetic-run',currentRun:true,persisted:true,
+            userMessageId:51,assistantMessageId:52,lastAssistant:'persisted body'}};
+      };
+      refreshSessionList=async()=>{};
+      acknowledgeExactRun=async()=>true;
+      confirmPersistedDelivery=async(run,receipt)=>{
+        delivered.push([run.sessionId,run.runToken,receipt.assistantMessageId]);
+        lastAcknowledgedTerminalRun=run;
+        return true;
+      };
+      await sendMessageUnlocked('synthetic recovery turn');
+      if(__mode==='deadlineDenied')await reviewUnconfirmedSubmission(currentUnconfirmedFence()?.id);
+      return {posted,lookups,delivered,original,cancelled,blocked:currentUnconfirmedFence()?.blocked};
+    };
+    const result=await vm.runInNewContext(harness.slice(0,fixtureEnd)+
+      'context.document.addEventListener=()=>{}; context.__mode=mode; vm.runInContext(productSource,context); '+
+      'vm.runInContext("("+scenario+")()",context)',
+      {require,console,process,Buffer,TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,
+       setTimeout,clearTimeout,setInterval,clearInterval,productSource:source,scenario:String(scenario),mode,
+       __dirname:require('node:path').resolve('scripts')},{timeout:10000});
+    assert.equal(result.posted.length,1);
+    assert.ok(result.posted[0]);
+    assert.equal(result.lookups.length,mode==='forbidden'?0:1);
+    if(mode==='blank')assert.equal(result.lookups[0].run,'synthetic-run');
+    else if(mode!=='forbidden')assert.equal(result.lookups[0].key,result.posted[0]);
+    assert.deepEqual(JSON.parse(JSON.stringify(result.delivered)),
+      ['ambiguous','forbidden','stop','deadlineDenied'].includes(mode)?[]:[[711,'synthetic-run',52]]);
+    if(mode==='stop')assert.deepEqual(JSON.parse(JSON.stringify(result.cancelled)),[[711,'synthetic-run']]);
+    if(mode==='deadlineDenied')assert.equal(result.blocked,true);
+  });
+}
 
 test('submission retains its settings and context while previous cancellation is pending',async(t)=>{
   const harness=fs.readFileSync('scripts/chat_ui_stream_contract_tests.js','utf8');

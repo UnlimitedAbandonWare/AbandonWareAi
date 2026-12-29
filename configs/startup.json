@@ -1200,7 +1200,7 @@
       "health": {
         "file": [
           {
-            "path": "C:/Users/nninn/grokbot-tools/hashverify/LATEST.json",
+            "path": "C:/Users/nninn/grokbot-tools/hashverify/reports/auto/LATEST.json",
             "maxAgeMinutes": 1440
           }
         ]

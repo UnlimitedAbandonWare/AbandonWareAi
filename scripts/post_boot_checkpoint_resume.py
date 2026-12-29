@@ -23,6 +23,9 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+# A direct CLI launch also needs the project package used by devin_fleet_progress.
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(1, str(SCRIPT_DIR.parent))
 
 import agent_scope_lease
 import central_exec_coordinator as central_coord
@@ -600,17 +603,20 @@ def run_id_from_brief(value: Any) -> str | None:
 def _recent_subdirs(directory: Path, cap: int) -> tuple[list[Path], dict[str, Any]]:
     info = {"path": str(directory).replace("\\", "/"), "exists": directory.is_dir(),
             "scanned": 0, "cap": cap, "truncated": False, "error": None}
-    if not directory.is_dir():
+    if not info["exists"]:
         return [], info
     try:
-        rows = [path for path in directory.iterdir() if path.is_dir()]
-        rows.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        # On Windows directory enumeration already provides type and mtime.
+        # Preserve the full inventory, stable tie order and previous error policy.
+        with os.scandir(directory) as entries:
+            rows = [(item.stat().st_mtime, item.name) for item in entries if item.is_dir()]
+        rows.sort(key=lambda row: row[0], reverse=True)
     except OSError as exc:
         info["error"] = clean_text(f"{exc.__class__.__name__}:scan-failed", limit=120)
         return [], info
     info["scanned"] = min(len(rows), cap)
     info["truncated"] = len(rows) > cap
-    return rows[:cap], info
+    return [directory / name for _, name in rows[:cap]], info
 
 
 def _json_doc_or_empty(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1791,7 +1797,9 @@ def compact_plan_lines(plan: dict[str, Any], *, max_rows: int = 24) -> list[str]
         lines.append("PLAN {} {} runId={} canonical={} action={} resumeAllowed={} hash={} "
                      "bootClassification={} nextAction={}".format(
             row.get("type") or "item",
-            clean_text(row.get("id") or "-", limit=100),
+            # A composite fleet:job label can look like a credential. Keep exact run IDs.
+            ("job-" + stable_json_sha256(row.get("id"))[:16] if row.get("type") == "fleetJob"
+             else clean_text(row.get("id") or "-", limit=100)),
             clean_text(row.get("exactRunId") or row.get("runId") or "-", limit=120),
             row.get("canonicalState") or "UNKNOWN",
             row.get("action") or "none",

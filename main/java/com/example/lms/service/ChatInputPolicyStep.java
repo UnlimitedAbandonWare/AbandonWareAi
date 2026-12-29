@@ -1,6 +1,7 @@
 package com.example.lms.service;
 
 import com.example.lms.dto.ChatRequestDto;
+import com.example.lms.gptsearch.decision.ConstraintRoutingResolver;
 import com.example.lms.gptsearch.dto.SearchMode;
 
 import dev.langchain4j.rag.content.Content;
@@ -46,8 +47,7 @@ public final class ChatInputPolicyStep {
 
     static Result evaluate(ChatRequestDto request) {
         String userQuery = Optional.ofNullable(request.getMessage()).orElse("");
-        boolean explicitNoAdditionalSearch = NoEvidenceChatFallback.isExplicitNoAdditionalSearch(
-                com.example.lms.gptsearch.decision.ConstraintRoutingResolver.routingInstruction(userQuery));
+        boolean explicitNoAdditionalSearch = ConstraintRoutingResolver.hasExplicitWebSearchProhibition(userQuery);
         boolean evidenceReleaseRequired = EvidenceNeededDirectivePolicy.requiresEvidenceNeeded(userQuery);
         String requestedModel = Optional.ofNullable(request.getModel()).orElse("");
         boolean forceLightSearchMode = request.getSearchMode() == SearchMode.FORCE_LIGHT;

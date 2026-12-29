@@ -1,6 +1,7 @@
 package com.example.lms.gptsearch.decision;
 
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
+import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.search.TraceStore;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -13,6 +14,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SearchDecisionVolatileVsStableTest {
     private final SearchDecisionService decisions = new SearchDecisionService();
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "피타고라스 공식이 뭐야?", "이차방정식 근의 공식이 뭐야?", "등비수열의 합 공식은 무엇인가요?",
+            "비공식 모임 이름을 두 개 지어 줘.", "비공식 독서회 별명을 세 가지 만들어 주세요."
+    })
+    void mathematicalFormulaAndCreativeNamingNeedNoOfficialLookup(String query) {
+        var decision = decisions.decideForPublicChatSurface(query, SearchMode.AUTO, 8);
+        assertEquals(DynamicRagRoute.DIRECT_ANSWER, decision.route());
+        assertFalse(decision.shouldSearch());
+        assertFalse(SearchDecisionService.mayRefinePublicPrefetch(query, false));
+        assertTrue(decisions.decide(query, SearchMode.FORCE_DEEP, null, 8).shouldSearch());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "피타고라스 공식을 공식 문서에서 확인해 줘.", "이차방정식 근의 공식을 공식 출처로 검증해 줘.",
+            "비공식 모임 일정을 공식 홈페이지에서 확인해 줘.", "비공식 모임 이름을 지어 줘. 최신 순위도 찾아 줘."
+    })
+    void explicitSourceRequestsStillNeedSearch(String query) {
+        assertTrue(decisions.decideForPublicChatSurface(query, SearchMode.AUTO, 8).shouldSearch());
+    }
 
     @AfterEach
     void clearTrace() {

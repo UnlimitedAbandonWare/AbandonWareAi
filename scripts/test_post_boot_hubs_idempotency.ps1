@@ -42,6 +42,10 @@ function Invoke-WebRequest {
 function Get-ScheduledTask {
     [CmdletBinding()]
     param([string]$TaskPath, [string]$TaskName)
+    if ($TaskName -eq 'MemHub*' -and $TaskPath -eq '\') {
+        if ($global:W17PostBootMock.owner -eq 'unavailable') { throw 'scheduler probe failed' }
+        return [pscustomobject]@{ TaskName = 'MemHub'; State = $global:W17PostBootMock.owner; Actions = @([pscustomobject]@{ Arguments = $global:W17PostBootMock.ownerArgs }) }
+    }
     if ($TaskName -ne 'OpenClaw Gateway' -or $TaskPath -ne '\') { throw 'unexpected scheduled task' }
     return [pscustomobject]@{ State = 'Running'; Settings = [pscustomobject]@{ Enabled = $true } }
 }
@@ -138,6 +142,14 @@ try {
     $global:W17PostBootMock.health = 503
     $global:W17PostBootMock.listeners = @()
     $global:W17PostBootMock.processes = @()
+    $global:W17PostBootMock.ownerArgs = $hub.launcher.arguments
+    foreach ($owner in 'Queued', 'Running', 'unavailable') {
+        $global:W17PostBootMock.owner = $owner
+        $check = Invoke-TestLauncher 'post_boot_hubs_ctl.ps1' $hubArgs
+        $expected = if ($owner -eq 'unavailable') { 'restart-hold' } else { 'attach-starting' }
+        Assert-Check ($check.result.startedCount -eq 0 -and $check.result.results[0].action -eq $expected) "legacy task $owner with no listener never spawns a competing supervisor"
+    }
+    $global:W17PostBootMock.owner = 'Ready'
     $global:W17PostBootMock.allowStart = $true
     $check = Invoke-TestLauncher 'post_boot_hubs_ctl.ps1' $hubArgs
     Assert-Check ($check.code -eq 0 -and $check.result.startedCount -eq 1 -and $global:W17PostBootMock.lastStart.directory -eq $temp -and $global:W17PostBootMock.lastStart.windowStyle -eq 'Hidden') 'cold hub launch passes explicit working directory and hidden window style'
@@ -149,14 +161,31 @@ try {
 
     $pidFile = Join-Path $temp 'gateway.pid'
     '{"pid":8373}' | Set-Content -LiteralPath $pidFile -Encoding ASCII
-    $global:W17PostBootMock.processes = @([pscustomobject]@{ ProcessId = 8373; ExecutablePath = (Join-Path $temp 'pythonw.exe'); CommandLine = 'pythonw.exe -m hermes_cli.main gateway run' })
-    $hermesArgs = @{ Headless = $true; HermesHome = $temp; WorkingDirectory = $temp; PythonwPath = $global:W17PostBootMock.processes[0].ExecutablePath; PidFile = $pidFile }
-    $hermesArgs.DryRun = $true
-    $check = Invoke-TestLauncher 'post_boot_hermes_launch.ps1' $hermesArgs
-    Assert-Check ($check.code -eq 0 -and $check.result.status -eq 'DRY_RUN' -and $check.result.wouldReuse -and $check.result.workingDirectory -eq $temp) 'Hermes headless dry run verifies the existing PID and directory'
-    $hermesArgs.Remove('DryRun')
-    $check = Invoke-TestLauncher 'post_boot_hermes_launch.ps1' $hermesArgs
-    Assert-Check ($check.code -eq 0 -and $check.result.reasonCode -eq 'ALREADY_RUNNING' -and $check.result.pid -eq 8373 -and -not $check.result.spawned) 'Hermes reuses the verified gateway PID'
+    # An invented CIM PID cannot hold the profile lock. Use the existing isolated
+    # gateway fixture, including the PID, cwd, lock and exact-one-start checks.
+    $fixture = Join-Path $PSScriptRoot 'tests\test_post_boot_06_hermes.py'
+    $probe = @'
+import runpy, sys
+Gateway = runpy.run_path(sys.argv[1])['TestPostBoot06Hermes']
+class ReuseProbe(Gateway):
+    observed = False
+    def run_launcher(self, args, env_extra=None):
+        if self.observed:
+            dry = super().run_launcher([*args, '-DryRun'], env_extra=env_extra)
+            self.assertEqual(dry.returncode, 0)
+            plan = self.output_json(dry)
+            self.assertEqual(plan['status'], 'DRY_RUN')
+            self.assertTrue(plan['wouldReuse'])
+            self.assertEqual(plan['workingDirectory'], str(args[args.index('-WorkingDirectory') + 1]))
+        self.observed = True
+        return super().run_launcher(args, env_extra=env_extra)
+case = ReuseProbe('test_live_matching_gateway_pid_is_reused_without_duplicate_spawn')
+case.debug()
+if not case.observed:
+    raise AssertionError('fixture did not run')
+'@
+    $probe | & python.exe -B - $fixture
+    Assert-Check ($LASTEXITCODE -eq 0) 'Hermes headless dry run checks the working directory and reuses the locked PID without a second spawn'
 
     $helperConfigPath = Join-Path $temp 'helpers.json'
     $helperConfig = @{ schema = 'post-boot-startup-dropin/v1'; services = @(@{

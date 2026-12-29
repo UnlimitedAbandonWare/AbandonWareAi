@@ -26,6 +26,9 @@ Operational guide SSOT: [DEMO1-SHARED-VISION-ORCHESTRATION.md](../../../docs/age
    - `PARALLEL_OK` / `COORDINATE_NOTIFY`: proceed to acquire existing coordinator lease (`central_exec_coordinator.py claim-edit`) and keep disjoint edits parallel.
    - `CONDITIONAL_WAIT` / `REASSIGN_OR_COLLABORATE` (with file/symbol/config/import overlap) / `BLOCK_DUPLICATE` / `BLOCK_STALE_BASE`: defer, reuse existing work, or coordinate with owner. Cross-domain notices without concrete overlap attach as advisory context rather than hard-blocking parallel work.
 
+### demo1-agent-change-plane
+For a parallel ChangeIntent, match task ID, owner, paths and existing receipts in `scripts/agent_change_plane.py` first. Registration, status refresh and planning can write state. Never auto-register a read-only request. Reuse an existing intent, request release once on a collision and verify release, lease and preimages before editing. An intent grants no write authority.
+
 ## 2. Conditional Triggers (`T1`–`T7`) & Inbox
 Evaluate cooperative triggers and drain redacted `awx.shared-vision.event.v1` notifications:
 ```powershell

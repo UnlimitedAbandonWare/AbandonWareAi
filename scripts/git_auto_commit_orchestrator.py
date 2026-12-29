@@ -228,6 +228,16 @@ def _evaluate_materiality(args, selected, commands):
 
 
 def commit(repo, args, paths, message, receipt):
+    # The daily runner generates a new task ID, unlike callers with an open journal.
+    # Reserve that ID before invoking the helper so a replay cannot commit twice.
+    if (args.agent == "daily-git-autocommit" and args.auto_verify and not args.dry_run
+            and re.fullmatch(r"daily-(?:auto-[0-9a-f]{12}-[1-9][0-9]*|[0-9a-f]{32})", args.task_id)):
+        from work_journal import open_journal
+        try:
+            open_journal(repo, args.task_id, args.agent, "Preserve verified daily unit", paths)
+        except (OSError, ValueError) as exc:
+            raise CycleError("daily-journal-needs-reconciliation") from exc
+        receipt["dailyJournalOpened"] = True
     with tempfile.TemporaryDirectory(prefix="awx-auto-commit-") as folder:
         msg = Path(folder) / "message.txt"
         msg.write_text(message, encoding="utf-8", newline="\n")
@@ -437,14 +447,38 @@ def main(argv=None):
         receipt.update(outcome="deferred", deferred="cycle-input-or-io-error", statusClass="deferred_hold")
         code = 2
     if log is not None and log.exists():
+        pending_link = receipt.get("dailyJournalOpened") and receipt.get("committed")
+        hold = dict(outcome="deferred", deferred="commit-recorded-needs-reconciliation",
+                    statusClass="deferred_hold")
         try:
             receipt["receipt"] = log.relative_to(repo).as_posix()
-            write_json(log, receipt)
+            # Persist the SHA before linking. Interruption must leave a recoverable
+            # hold, never a successful audit with an unconfirmed journal link.
+            write_json(log, {**receipt, **hold} if pending_link else receipt)
         except OSError:
-            receipt.update(outcome="deferred", deferred="audit-write-failed")
+            receipt.update(outcome="deferred", deferred="audit-write-failed", statusClass="deferred_hold")
             code = 2
         else:
             _link_verification_receipt(repo, args.task_id, receipt)
+            if receipt.get("dailyJournalOpened"):
+                from work_journal import close_journal
+                linked = receipt.get("journalNoteVerification") == "ok" and receipt.get("helperExit") == 0
+                try:
+                    if linked or not pending_link:
+                        close_journal(repo, args.task_id, "verified" if linked else "partial",
+                                      f"Daily unit {receipt['runId']} verification link: {linked}",
+                                      touch_status=False)
+                except (OSError, ValueError):
+                    linked = False
+                if not linked and pending_link:
+                    receipt.update(hold)
+                    code = 2
+            if pending_link:
+                try:
+                    write_json(log, receipt)
+                except OSError:
+                    receipt.update(outcome="deferred", deferred="audit-write-failed", statusClass="deferred_hold")
+                    code = 2
     return emit(receipt, code)
 
 

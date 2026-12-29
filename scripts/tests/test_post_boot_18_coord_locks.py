@@ -59,9 +59,22 @@ class TestCentralCoordinatorBootReap(unittest.TestCase):
             'worker': worker,
             'pid': pid,
             'pidStart': pid_start,
+            'hostHash': self.mod.machine_host_hash(),
             'acquiredAt': acquired.isoformat(),
             'expiresAt': (expires or (NOW + timedelta(hours=2))).isoformat(),
         }
+
+    def test_pid_without_local_host_proof_is_not_reaped_or_probed(self):
+        for host in (None, 'other-machine'):
+            with self.subTest(host=host):
+                claim = self.entry('unverified', BOOT - timedelta(minutes=10), pid=101, pid_start=555)
+                claim['hostHash'] = host
+                doc = {'claims': [claim], 'portAuth': None}
+                with mock.patch.object(self.mod, 'windows_last_boot_time', return_value=BOOT), \
+                        mock.patch.object(self.mod, 'pid_state') as probe:
+                    self.assertEqual(0, self.mod.reap_stale(doc, NOW)['claimsReaped'])
+                    probe.assert_not_called()
+                    self.assertEqual([claim], doc['claims'])
 
     def test_reap_stale_reaps_preboot_null_dead_and_reused_but_keeps_postboot_entries(self):
         preboot = BOOT - timedelta(minutes=10)

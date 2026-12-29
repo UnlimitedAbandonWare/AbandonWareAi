@@ -82,6 +82,7 @@ async function probe({ type = 'final', close = false, readError = false,
     isActiveStreamRenderTarget: () => !stale,
     recordChatTransitionDebug: noop,
     cancelScheduledStreamRender: noop, recordClientStreamMetric: noop,
+    state: { currentSessionId: activeRun?.sessionId }, sessionIdFromPayload: data => data?.sessionId ?? null,
     activeRunIdentitySnapshot: () => activeRun,
     clearActiveRunIdentity: () => { activeRun = null; },
     acknowledgeExactRun: async () => { ackCount++; return false; },
@@ -95,6 +96,7 @@ async function probe({ type = 'final', close = false, readError = false,
       if (renderError) throw new Error('fixture render failed');
       rendered.push({ payload, eventType });
       assistant.dataset.ariaText = payload.data || '';
+      return eventType === 'final' && Boolean(assistant.dataset.ariaText);
     },
     // Use the production parser and decoder. This fixture mocks only the DOM,
     // HTTP response and lifecycle collaborators, not the reader being tested.
@@ -110,7 +112,7 @@ async function probe({ type = 'final', close = false, readError = false,
   vm.runInContext(section('function createSseEventParser(', 'function streamClientDeadlineError('), context);
   if (productionRenderer) {
     Object.assign(context, {
-      state: { currentSessionId: null }, dom: { modelSelect: { value: 'fixture' } },
+      state: { currentSessionId: activeRun?.sessionId }, dom: { modelSelect: { value: 'fixture' } },
       assistantReasoningStates: new WeakMap(), currentTurnHealthOverlay: null,
       assistantStreamTextBuffers: new WeakMap(), pendingStreamRenderFrames: new WeakMap(),
       assistantStreamRenderState: new WeakMap(), recordClientStreamMetric: noop,
@@ -121,7 +123,7 @@ async function probe({ type = 'final', close = false, readError = false,
         renderCount++;
         bubble.dataset.ariaText = text;
       },
-      setStatusRailValue: noop, modelStatusRailValue: value => value,
+      rememberAnswerBody: noop, setStatusRailValue: noop, modelStatusRailValue: value => value,
       renderExecutionModeReceipt: noop, suppressDirectLiteralDiagnostics: () => true,
       suppressCompactExternalProofDiagnostics: () => true, suppressLocalUiModeDiagnostics: () => true,
       resetCurrentTurnHealthOverlay: noop, renderPrimaryDiagnostic: noop,

@@ -43,6 +43,10 @@ function createStreamHarness() {
   let metricWrites = 0;
 
   const context = vm.createContext({
+    streamController: new AbortController(),
+    activeStreamAssistant: null,
+    streamCancelRequested: false,
+    streamRenderSuppressed: false,
     assistantStreamTextBuffers: buffers,
     pendingStreamRenderFrames: pendingFrames,
     assistantStreamRenderState: renderState,
@@ -74,6 +78,7 @@ function createStreamHarness() {
   loadFunctions(
     context,
     'isAssistantStreamStopped',
+    'isActiveStreamRenderTarget',
     'rememberAssistantStreamText',
     'cancelScheduledStreamRender',
     'flushScheduledStreamRender',
@@ -129,6 +134,7 @@ test('rememberAssistantStreamText reconciles terminal prefixes without regressin
 test('renderChatEvent batches token deltas into one animation frame and renders only new text', () => {
   const harness = createStreamHarness();
   const bubble = makeBubble();
+  harness.context.activeStreamAssistant = bubble;
 
   harness.context.renderChatEvent({ type: 'token', data: '안녕' }, bubble, 'token');
   harness.context.renderChatEvent({ type: 'token', data: '안녕' }, bubble, 'token');
@@ -155,9 +161,22 @@ test('renderChatEvent batches token deltas into one animation frame and renders 
   assert.equal(harness.metricWrites(), 2);
 });
 
+test('a queued frame cannot write into a replacement stream', () => {
+  const harness = createStreamHarness();
+  const bubble = makeBubble();
+  harness.context.activeStreamAssistant = bubble;
+  harness.context.renderChatEvent({ type: 'token', data: '이전' }, bubble, 'token');
+  assert.equal(harness.scheduled.length, 1);
+  harness.context.streamController = new AbortController();
+  harness.scheduled[0].callback();
+  assert.deepEqual(harness.appended, []);
+  assert.equal(harness.pendingFrames.has(bubble), false);
+});
+
 test('stop latch cancels a pending animation frame and blocks late token and final events', () => {
   const harness = createStreamHarness();
   const bubble = makeBubble();
+  harness.context.activeStreamAssistant = bubble;
   bubble.dataset.ariaText = '부분 답변';
 
   harness.context.renderChatEvent({ type: 'token', data: '부분' }, bubble, 'token');

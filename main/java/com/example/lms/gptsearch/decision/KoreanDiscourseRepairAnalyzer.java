@@ -51,7 +51,8 @@ public final class KoreanDiscourseRepairAnalyzer {
     private static final Pattern COUNT_REPAIR = Pattern.compile(
             "(?iu)(?:말고|아니(?:라|고)?[,\\s]*)\\s*(?<count>\\d+|한|두|세|네|다섯)\\s*(?:개|가지|줄|문장|단계)");
     private static final Pattern INTERNAL_ONLY_SCOPE = Pattern.compile(
-            "(?iu)(?:내부\\s*(?:자료|문서|근거|데이터|지식)\\s*만\\s*(?:확인|사용|참고|검색)|"
+            "(?iu)(?:내부\\s*(?:자료|문서|근거|데이터|지식)\\s*만\\s*(?:확인|사용|참고|검색)"
+                    + "(?!\\s*(?:하?(?:지는?|진)\\s*(?:말|마|않)|할\\s*(?:게|것이)\\s*아니))|"
                     + "외부\\s*검색\\s*(?:말고|없이)\\s*내부\\s*(?:자료|문서|근거))");
     private static final Pattern BOTH_RAG_AND_GRAPHRAG = Pattern.compile(
             "(?iu)(?:일반\\s*RAG(?:와|과|랑)\\s*GraphRAG(?:를|을)?\\s*모두|"
@@ -112,6 +113,10 @@ public final class KoreanDiscourseRepairAnalyzer {
             boolean priorTurnNoSearchDropped) {
     }
 
+    static boolean requestsInternalOnly(String instruction) {
+        return INTERNAL_ONLY_SCOPE.matcher(instruction).find();
+    }
+
     public static DiscourseAnalysis analyze(String rawQuery) {
         if (rawQuery == null || rawQuery.isBlank()) {
             return new DiscourseAnalysis("", List.of(), false, false, false, false, null, null,
@@ -150,7 +155,7 @@ public final class KoreanDiscourseRepairAnalyzer {
             repairedCount = parseKoreanCount(countMatcher.group("count"));
         }
 
-        boolean internalOnly = INTERNAL_ONLY_SCOPE.matcher(cleaned).find();
+        boolean internalOnly = requestsInternalOnly(cleaned);
         boolean bothRagAndGraph = BOTH_RAG_AND_GRAPHRAG.matcher(cleaned).find();
         String withoutConditionalCue = cleaned
                 .replaceAll("(?iu)(?:잘\\s*모르겠으면|확실하지\\s*않으면|근거(?:가)?\\s*부족하면)\\s*(?:그때만\\s*|필요할\\s*때만\\s*|모르면\\s*)?(?:찾아|검색|확인)\\s*(?:해\\s*)?(?:봐|줘|보|해)?", " ")

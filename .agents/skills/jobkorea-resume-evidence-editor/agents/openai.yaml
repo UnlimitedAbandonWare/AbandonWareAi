@@ -1,0 +1,4 @@
+interface:
+  display_name: "잡코리아 이력서와 자기소개서"
+  short_description: "실무 경험과 개인 개발 사례를 근거와 대조하고 Skydive 편집을 준비합니다"
+  default_prompt: "$jobkorea-resume-evidence-editor 잡코리아용 이력서와 자소서를 지정한 HR 자료와 공개 코드에 맞춰 다듬어 줘. 실무와 개인 프로젝트를 구분하고, 화면에 접속하지 말고 초안과 근거만 보여 줘."

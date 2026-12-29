@@ -343,7 +343,9 @@ class EvidenceRollupTests(unittest.TestCase):
             def native(argv, *_args):
                 if argv[0] == "status":
                     return {"runs": [{"run_id": rid, "result_dir": str(result_dir)}]}
-                return {"ok": True, "state": "DONE", "accepted": True, "result_json": result}
+                self.assertEqual(argv, ["result", "--max-chars", "0", "--run-id", rid])
+                return {"ok": True, "results": [{"run_id": rid, "ok": True, "state": "DONE",
+                        "accepted": True, "acceptanceStatus": "PASS", "result_json": result}]}
 
             with mock.patch.object(fleet, "run_devin_sub", side_effect=native) as call:
                 with mock.patch("devin_fleet_rebalancer._locate_via_devin_sub_ledger", return_value=export) as locate:

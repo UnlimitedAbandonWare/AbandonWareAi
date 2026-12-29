@@ -22,6 +22,8 @@ class ChatCancellationCommandHandlerTest {
         var result = new ChatCancellationCommandHandler().cancel(42L, "original-run", () -> true, null,
                 marker::incrementAndGet, () -> { derived.incrementAndGet(); return true; });
         assertTrue(result.cancelled());
+        assertEquals(false, result.body().get("mainCancelled"));
+        assertEquals(true, result.body().get("derivedCancelled"));
         assertEquals(0, marker.get());
         assertEquals(1, derived.get());
     }
@@ -86,6 +88,8 @@ class ChatCancellationCommandHandlerTest {
 
         assertTrue(result.cancelled());
         assertEquals("cancelled", result.reason());
+        assertEquals(true, result.body().get("mainCancelled"));
+        assertEquals(false, result.body().get("derivedCancelled"));
         assertEquals(1, markerCalls.get());
         verify(registry).cancelExact(eq(42L), eq("run"), any(Runnable.class));
     }

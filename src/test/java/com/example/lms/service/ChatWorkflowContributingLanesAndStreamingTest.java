@@ -61,6 +61,19 @@ class ChatWorkflowContributingLanesAndStreamingTest {
     }
 
     @Test
+    void creditsOnlyTheCitedVersionWhenTwoWebLanesShareAUrl() {
+        sharedUrlReceipts();
+        TraceStore.putInternal("web.legacy.adoptedContentKeys", Set.of(key(LEGACY)));
+        TraceStore.putInternal("web.codex.adoptedContentKeys", Set.of(key(CODEX)));
+        var legacy = web(LEGACY, Map.of("provider", "exa"));
+        var codex = web(CODEX, Map.of("provider", "codex_auth"));
+
+        assertThat(lanesFor(List.of(webCitation(1)), legacy, codex)).isEqualTo("LEGACY_WEB");
+        assertThat(lanesFor(List.of(webCitation(2)), legacy, codex)).isEqualTo("CODEX_WEB");
+        assertThat(lanes(legacy, codex)).isEqualTo("LEGACY_WEB,CODEX_WEB");
+    }
+
+    @Test
     void creditsBothLanesWhenBothConflictingVersionsSurvive() {
         sharedUrlReceipts();
         TraceStore.putInternal("web.legacy.adoptedContentKeys", Set.of(key(LEGACY)));

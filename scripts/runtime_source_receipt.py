@@ -86,7 +86,10 @@ def extract_path_tokens(cmdline):
     """Path-shaped tokens only; strips -Dname= prefixes and never keeps values
     that look like key/secret material."""
     out, seen = [], set()
-    for token in _flat_tokens(cmdline):
+    # Mask before stripping property names or splitting classpaths.
+    for token in _flat_tokens(launcher.mask(cmdline)):
+        if "***" in token or re.match(r"(?i)^(?:-D|--)?[\w.-]*(?:api[._-]?key|secret|password|token|credential)=", token):
+            continue
         for piece in token.split(";"):
             piece = piece.strip().strip('"')
             if not piece:
@@ -103,7 +106,8 @@ def extract_path_tokens(cmdline):
                 candidate = piece
             else:
                 continue
-            if launcher.SECRETISH.search(candidate):
+            if (launcher.mask(candidate) != candidate or "://" in candidate
+                    or re.search(r"(?i)(?:^|[/\\@])(?:\.env(?:\..*)?|\.secrets|auth\.json|credentials\.json)(?:[/\\]|$)", candidate)):
                 continue
             key = candidate.lower()
             if key not in seen:
@@ -228,16 +232,27 @@ def _jar_entry_stage(jars, entry_name):
     for jar in jars:
         try:
             with zipfile.ZipFile(jar) as zf:
-                try:
-                    info = zf.getinfo(entry_name)
-                except KeyError:
+                names = ("BOOT-INF/classes/" + entry_name, entry_name)
+                matches = [i for i in zf.infolist() if i.filename in names]
+                if not matches:
                     continue
-                data = zf.read(info)
+                if len(matches) != 1:
+                    return None
+                info = matches[0]
+                prefix = info.filename.removesuffix(".class") + "$"
+                nested = {}
+                for member in zf.infolist():
+                    name = member.filename
+                    if name.startswith(prefix) and name.endswith(".class") and "/" not in name[len(prefix):]:
+                        key = name.rsplit("/", 1)[-1]
+                        if key in nested:
+                            return None
+                        nested[key] = hashlib.sha256(zf.read(member)).hexdigest()
+                digest = hashlib.sha256(zf.read(info)).hexdigest()
                 stamp = datetime(*info.date_time, tzinfo=timezone.utc).isoformat()
                 return {"status": "measured", "form": "jar-entry",
-                        "jar": str(jar), "entry": entry_name,
-                        "sha256": hashlib.sha256(data).hexdigest(),
-                        "sha12": hashlib.sha256(data).hexdigest()[:12].upper(),
+                        "jar": str(jar), "entry": info.filename, "nested": nested,
+                        "sha256": digest, "sha12": digest[:12].upper(),
                         "bytes": info.file_size,
                         "mtimeUtc": stamp + " (jar-local)",
                         "mtimeNs": None}
@@ -312,6 +327,11 @@ def build_receipt(root, sources, port, *, host="127.0.0.1", listener_probe=None,
     for cmd in cmds:
         tokens.extend(extract_path_tokens(cmd))
     origin, token_rows, jars = classify_tokens(tokens, root)
+    # Do not use an ancestor's JAR or a path in an unrelated JVM option.
+    args = _flat_tokens(launcher.mask(cmds[0])) if cmds and cmds[0] else []
+    at = args.index("-jar") + 1 if "-jar" in args else len(args)
+    target = _resolve_token(args[at], root) if at < len(args) else None
+    runtime_jars = [j for j in jars if j == target and j.is_relative_to(root)]
     res_dirs = _classpath_dirs(token_rows, root, "resources/main")
     cls_dirs = _classpath_dirs(token_rows, root, "classes/java/main")
     main_class = next((m for m in (extract_main_class(c) for c in cmds) if m), None)
@@ -355,19 +375,17 @@ def build_receipt(root, sources, port, *, host="127.0.0.1", listener_probe=None,
         elif kind == "java":
             class_rel = rel[len(JAVA_PREFIX):][:-len(".java")] + ".class"
             class_path = root / "build/classes/java/main" / class_rel
+            entry = _jar_entry_stage(runtime_jars, class_rel) if origin == "jar" else None
             if class_path.is_file():
                 built = _file_stage(class_path)
                 built["form"] = "class-file"
                 built["path"] = "build/classes/java/main/" + class_rel
             else:
-                entry = _jar_entry_stage(jars, class_rel)
                 built = entry or {"status": "unknown", "reason": "class_or_jar_entry_absent",
                                   "path": "build/classes/java/main/" + class_rel}
-        if kind == "java" and jars and class_rel:
-            entry = _jar_entry_stage(jars, class_rel)
             if entry:
                 built["runtimeJarEntry"] = {k: entry[k] for k in
-                                            ("jar", "entry", "sha12", "mtimeUtc")}
+                                            ("jar", "entry", "sha256", "sha12", "mtimeUtc", "nested")}
         stages["built"] = built
 
         if listener is None:
@@ -394,6 +412,15 @@ def build_receipt(root, sources, port, *, host="127.0.0.1", listener_probe=None,
                 inner = rel[len(JAVA_PREFIX):][:-len(".java")] + ".class"
                 stages["running"]["classpathClass"] = _classpath_copy(
                     cls_dirs, inner, stages["built"].get("sha256"))
+            elif kind == "java" and origin == "jar":
+                # Only a local build can independently corroborate the live archive.
+                proof = {"status": "absent-on-classpath", "inner": class_rel}
+                if entry and built.get("form") == "class-file":
+                    nested = {p.name: _file_stage(p)["sha256"]
+                              for p in class_path.parent.glob(class_path.stem + "$*.class")}
+                    proof.update(status="measured", equal=(
+                        entry["sha256"] == built["sha256"] and entry["nested"] == nested))
+                stages["running"]["classpathClass"] = proof
 
         if kind == "static":
             url = "http://%s:%d/%s" % (host, port, rel[len(STATIC_PREFIX):])

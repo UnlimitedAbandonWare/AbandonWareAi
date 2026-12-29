@@ -13,7 +13,7 @@
   ]);
   const SEARCH_MODES = Object.freeze([
     ["AUTO", "자동 검색", "필요할 때만 웹 근거 보완"],
-    ["OFF", "검색 끄기", "로컬 대화와 모델만 사용"],
+    ["OFF", "검색 끄기", "웹 검색 없이 답변 · 지식 자료 설정은 유지"],
     ["FORCE_LIGHT", "빠른 검색", "짧은 웹 검색을 항상 수행"],
     ["FORCE_DEEP", "깊은 검색", "추가 근거까지 확인"]
   ]);
@@ -206,19 +206,17 @@
   }
 
   function selectCanUseValue(select, value) {
+    if (!select || select.disabled || select.matches?.(":disabled")) return false;
     const desired = String(value);
     const options = Array.from(select?.options || []);
-    return options.length === 0 || options.some(option => option.value === desired);
+    return options.some(option => option.value === desired && !option.disabled && !option.matches?.(":disabled"));
   }
 
   function setSelectValue(select, value) {
-    if (!select || select.disabled === true || !selectCanUseValue(select, value)) return false;
-    const doc = select.ownerDocument || null;
-    const win = doc?.defaultView || null;
-    withViewTransition({ document: doc, window: win }, () => {
-      select.value = String(value);
-      dispatchDomEvents(select, ["input", "change"]);
-    });
+    if (!selectCanUseValue(select, value)) return false;
+    // A submission immediately after Enter must observe the selection synchronously.
+    select.value = String(value);
+    dispatchDomEvents(select, ["input", "change"]);
     return true;
   }
 
@@ -290,7 +288,28 @@
       }
     ];
 
+    const strategy = resolveFirst(doc, "#executionModeSelect");
+    for (const option of Array.from(strategy?.options || [])) {
+      const value = option.value;
+      if (!["AUTO", "STRIKE", "SELF_ASK"].includes(value) || !selectCanUseValue(strategy, value)) continue;
+      const label = option.textContent.trim();
+      commands.push({
+        id: "strategy-" + value.toLowerCase(),
+        group: "응답 설정",
+        title: "실행 전략 · " + label,
+        subtitle: "다음 질문에 적용",
+        keywords: "search mode 검색 실행 전략 " + value.toLowerCase(),
+        run() {
+          if (!selectCanUseValue(strategy, value)) return false;
+          strategy.dataset.executionModeEdited = "true";
+          return setSelectValue(strategy, value);
+        }
+      });
+    }
+
+    const searchMode = resolveFirst(doc, "#searchModeSelect");
     for (const [value, label, subtitle] of SEARCH_MODES) {
+      if (!selectCanUseValue(searchMode, value)) continue;
       commands.push({
         id: "search-" + value.toLowerCase().replace(/_/g, "-"),
         group: "검색",
@@ -347,7 +366,8 @@
   function createCommandPalette(doc, options = {}) {
     if (!doc?.createElement) throw new TypeError("createCommandPalette requires a document");
     const win = options.window || doc.defaultView || null;
-    const commands = Array.isArray(options.commands)
+    const trigger = resolveFirst(doc, "#commandPaletteTrigger");
+    let commands = Array.isArray(options.commands)
       ? options.commands
       : buildDefaultCommands({ document: doc, window: win });
     const serial = ++paletteSequence;
@@ -455,6 +475,8 @@
 
     function open() {
       if (openState) return;
+      if (doc.querySelector?.('dialog[open], [aria-modal="true"]:not([hidden])')?.getClientRects?.().length) return;
+      if (!Array.isArray(options.commands)) commands = buildDefaultCommands({ document: doc, window: win });
       openState = true;
       lastFocus = doc.activeElement || null;
       overlay.hidden = false;
@@ -478,7 +500,7 @@
 
     function execute(command) {
       if (!command || typeof command.run !== "function") return false;
-      close({ restoreFocus: false });
+      close();
       let completed = false;
       try {
         completed = command.run({ document: doc, window: win, palette: api }) !== false;
@@ -498,6 +520,7 @@
     }
 
     function onInputKeydown(event) {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "ArrowDown") {
         event.preventDefault?.();
         setActive(activeIndex + 1);
@@ -517,11 +540,11 @@
     }
 
     function onDocumentKeydown(event) {
-      if (event.defaultPrevented) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const key = String(event.key || "").toLowerCase();
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && key === "k") {
         event.preventDefault?.();
-        toggle();
+        if (!event.repeat) toggle();
         return;
       }
       if (openState && key === "escape") {
@@ -539,6 +562,13 @@
     overlay.addEventListener("click", event => {
       if (event.target === overlay) close();
     });
+    function openFromMenu() {
+      const menu = trigger.closest?.("details");
+      if (menu) menu.open = false;
+      if (!focusComposer(doc)) menu?.querySelector("summary")?.focus();
+      open();
+    }
+    trigger?.addEventListener("click", openFromMenu);
     doc.addEventListener?.("keydown", onDocumentKeydown);
     (doc.body || doc.documentElement)?.appendChild?.(overlay);
     render();
@@ -563,6 +593,8 @@
       list,
       destroy() {
         doc.removeEventListener?.("keydown", onDocumentKeydown);
+        trigger?.removeEventListener("click", openFromMenu);
+        installedDocuments.delete(doc);
         overlay.remove?.();
       }
     });

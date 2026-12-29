@@ -241,6 +241,7 @@ let sendFailureNotice = "";
 let followUpComposerOpen = false;
 let queuedFollowUp = null;
 let lastAcknowledgedTerminalRun = null;
+let blockedDeliveryRun = null;
 let activeSessionId = null;
 let activeRunToken = null;
 let activeRunGeneration = 0;
@@ -257,6 +258,7 @@ let restoredSessionHydrationGeneration = 0;
 let restoredSessionHydrationPending = null;
 let restoredSessionHydrationBlocked = null;
 let restoredRunResumeInFlight = null;
+let lastAttachGeneration = -1;
 const visibleFinalRuns = new WeakMap();
 const assistantStreamTextBuffers = new WeakMap();
 const pendingStreamRenderFrames = new WeakMap();
@@ -699,12 +701,11 @@ function renderChatFailureNotice(assistant, meta, recovery = null) {
         }
       } else {
         openChatDrawer(document.getElementById("historyPanel"));
-        const current = strictBackendSessionId(state.currentSessionId);
-        const verified = current !== null && !sendMessageInFlight && !restoredRunResumeInFlight
-          ? await selectSessionCandidate(current)
-          : await refreshSessionList("failure-review");
-        if (verified === true && recovery?.fenceId != null && typeof clearUnconfirmedSubmissionReview === "function") {
-          clearUnconfirmedSubmissionReview(recovery.fenceId);
+        if (recovery?.fenceId != null) await reviewUnconfirmedSubmission(recovery.fenceId);
+        else {
+          const current = strictBackendSessionId(state.currentSessionId);
+          if (current !== null && !sendMessageInFlight && !restoredRunResumeInFlight) await selectSessionCandidate(current);
+          else await refreshSessionList("failure-review");
         }
       }
     });
@@ -1948,12 +1949,17 @@ function applyPendingRestoredModelRoute(detail = {}) {
     return false;
   }
   if (detail?.hydrated !== true) return false;
-  const option = selectableOptionForValue(dom.modelSelect, pending.model);
+  // AUTO is a request mode. The picker lists concrete catalog IDs only.
+  const restoringAuto = pending.mode === "auto" && pending.model === "llmrouter.auto";
+  const option = restoringAuto
+    ? selectableOptionForValue(dom.modelSelect, dom.modelSelect.value)
+      || selectableOptionForValue(dom.modelSelect, dom.modelSelect.dataset.awxServerDefaultModel)
+    : selectableOptionForValue(dom.modelSelect, pending.model);
   if (option) {
     const previousModel = dom.modelSelect.value;
     const previousMode = dom.modelSelectionMode?.value;
     if (pending.mode && dom.modelSelectionMode) dom.modelSelectionMode.value = pending.mode;
-    dom.modelSelect.value = pending.model;
+    dom.modelSelect.value = option.value;
     clearPendingRestoredModelRoute();
     notifyRestoredModelRoute(dom.modelSelect.value !== previousModel || dom.modelSelectionMode?.value !== previousMode);
     syncControlStatus({ persist: false });
@@ -2254,71 +2260,211 @@ function appendRestoredTranscriptMessage(message, sid, traces) {
       try { window.AwxChatProgressView?.restore?.(node, { legacyUnobserved: true }); } catch {}
     }
     if (message.legacyTrace && !trace) traceUi?.upsertLegacySummary?.(node, true);
+    if (node.dataset.state === "ready") rememberAnswerBody(node, message.content);
   }
   return node;
 }
 
-async function restorePersistedRunAnswer(expectedRun, answer, exactAssistantId = null, target = null) {
-  const sid = expectedRun.sessionId;
-  const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
-  const detail = validateSessionDetail(sid, await response.json());
-  if (normalizeSessionIdValue(state.currentSessionId) !== sid) return false;
-  if (target) {
-    if (!target.isConnected || target.dataset.turnId !== String(exactAssistantId)
-        || target.dataset.sessionId !== String(sid)) return false;
-  } else if (!sameActiveRunIdentity(expectedRun)) return false;
-  const message = detail?.messages.findLast(row => row.role === "assistant"
-    && (exactAssistantId === null || row.turnId === exactAssistantId));
-  if (!message?.turnId || message.content.trim() !== answer) return false;
-  const evidenceContext = {
-    answerMode: message.answerMode,
-    model: message.model,
-    executionTrace: projectExecutionTraceForEvidence(message.executionTrace)
-  };
-  const exactTrace = exactAssistantId === null ? null : turnTracesByTurnId(detail.turnTraces).get(exactAssistantId);
-  if (target) {
-    enhanceAnswerPresentation(target, message);
-    if (exactTrace) renderRestoredTurnTrace(target, exactTrace);
-    const exactEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
-    if (exactEvidenceInput.render) {
-      renderEvidenceRail(exactEvidenceInput.evidence, target, {
-        answerText: message.content,
-        ...evidenceContext,
-        evidenceReceipt: exactEvidenceInput.receipt,
-        diagnosticOnly: exactEvidenceInput.diagnosticOnly
-      });
-    }
-    window.ChatEvidenceGraph?.restore(target, { sessionId: sid, turnId: message.turnId,
-      evidence: message.evidence, answerText: message.content });
-    if (message.executionTrace) window.AwxChatTraceUi?.upsertSummary?.(target,
-      { executionTrace: message.executionTrace, planStages: message.planStages,
-        traceEvidence: message.evidence }, { restored: true });
-    return true;
+// Capture the source and the rendered body separately. ariaText is a short accessibility label.
+const renderedAnswerBodies = new WeakMap();
+
+function rememberAnswerBody(node, source) {
+  const isBodyPart = part => part.dataset?.role !== "evidence"
+    && !part.matches?.("button, input, .evidence-rail, [data-selection-entropy-card], [data-graph-source-appendix], [data-chat-diagnostic], [data-trace-summary]")
+    && part.textContent?.trim();
+  renderedAnswerBodies.set(node, {
+    source: String(source).trim(),
+    isBodyPart,
+    parts: Array.from(node.childNodes || []).filter(isBodyPart).map(part => ({ part, text: part.textContent })),
+    plain: !node.childNodes ? node.textContent : null
+  });
+}
+
+function visibleAnswerElement(element) {
+  if (!element?.isConnected) return false;
+  if (element.checkVisibility && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+  for (let parent = element; parent; parent = parent.parentElement) {
+    const style = window.getComputedStyle?.(parent) || parent.style;
+    if (parent.hidden || parent.getAttribute?.("aria-hidden") === "true"
+        || style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse"
+        || style?.opacity === "0" || style?.contentVisibility === "hidden") return false;
   }
-  const nodes = Array.from(dom.chatMessages?.children || []);
-  const turnId = String(message.turnId);
-  if (nodes.some(node => node.dataset.turnId === turnId)) return true;
-  const liveFinal = nodes.find(node => sameActiveRunIdentity(visibleFinalRuns.get(node)));
-  if (liveFinal) {
-    enhanceAnswerPresentation(liveFinal, message);
-    liveFinal.dataset.turnId = turnId;
-    liveFinal.dataset.sessionId = String(sid);
-    if (exactAssistantId !== null) {
-      if (exactTrace) renderRestoredTurnTrace(liveFinal, exactTrace);
-      const liveEvidenceInput = sameTurnEvidenceRailInput(message.evidence, evidenceContext);
-      if (liveEvidenceInput.render) {
-        renderEvidenceRail(liveEvidenceInput.evidence, liveFinal, {
-          answerText: message.content,
-          ...evidenceContext,
-          evidenceReceipt: liveEvidenceInput.receipt,
-          diagnosticOnly: liveEvidenceInput.diagnosticOnly
-        });
+  return true;
+}
+
+function hasVisibleAnswer(node, source) {
+  const body = renderedAnswerBodies.get(node);
+  if (!body || !source || body.source !== source.trim() || node.dataset.state !== "ready"
+      || node.dataset.speaker !== "assistant" || isAssistantStreamStopped(node)
+      || !visibleAnswerElement(node)) return false;
+  if (!body.parts.length) return Boolean(body.plain?.trim()) && node.textContent === body.plain;
+  const current = Array.from(node.childNodes || []).filter(body.isBodyPart);
+  // A visible wrapper does not guarantee that the paragraphs or table cells inside it are visible.
+  const visibleContents = part => {
+    if (!visibleAnswerElement(part.nodeType === 3 ? node : part)) return false;
+    if (part.nodeType !== 1 || !part.ownerDocument?.createTreeWalker) return true;
+    const texts = part.ownerDocument.createTreeWalker(part, NodeFilter.SHOW_TEXT);
+    const checked = new Set([part]);
+    for (let child; (child = texts.nextNode());) {
+      if (!child.textContent.trim()) continue;
+      // The source dialog is closed until its citation is selected. Its trigger stays in the body.
+      if (child.parentElement.closest('span.citation-popover[popover="auto"][role="dialog"][data-tts-ignore="1"]')) continue;
+      // MathML includes a non-rendered TeX annotation alongside the rendered expression.
+      const container = child.parentElement.closest("math") || child.parentElement;
+      if (checked.has(container)) continue;
+      if (!visibleAnswerElement(container)) return false;
+      checked.add(container);
+    }
+    return true;
+  };
+  return current.length === body.parts.length && body.parts.every(({ part, text }, index) => {
+    const now = current[index];
+    // Equivalent text nodes have no independent layout. Element identity still binds markup.
+    return (now === part || (now.nodeType === 3 && part.nodeType === 3))
+      && now.parentElement === node && now.textContent === text && visibleContents(now);
+  });
+}
+
+function exactDeliveryPending(expectedRun) {
+  if (!sameActiveRunIdentity(expectedRun) || streamCancelRequested
+      || normalizeSessionIdValue(state.currentSessionId) !== expectedRun.sessionId) return;
+  const notice = "저장된 답변의 표시와 수신 여부를 확인하지 못했습니다. 질문을 다시 보내지 않고 기존 실행을 확인할 수 있습니다.";
+  sendFailureNotice = notice;
+  syncChatAccessNotice();
+  setCoreStatus("streaming", "persisted display pending");
+  window.AwxChatProgressView?.announce?.(notice);
+  if (dom.traceStatus) setStatusRailValue(dom.traceStatus, notice);
+}
+
+async function restorePersistedRunAnswer(expectedRun, runState, loader = null) {
+  const sid = expectedRun.sessionId;
+  const questionId = Number.isSafeInteger(runState?.userMessageId) ? normalizeMessageTurnId(runState.userMessageId) : null;
+  const answerId = Number.isSafeInteger(runState?.assistantMessageId) ? normalizeMessageTurnId(runState.assistantMessageId) : null;
+  const answer = typeof runState?.lastAssistant === "string" ? runState.lastAssistant.trim() : "";
+  const current = () => sameActiveRunIdentity(expectedRun) && normalizeSessionIdValue(state.currentSessionId) === sid
+    && !streamCancelRequested && !isAssistantStreamStopped(loader);
+  if (!current() || runState?.currentRun !== true || runState.persisted !== true
+      || (runState.runToken != null && runState.runToken !== expectedRun.runToken)
+      || !questionId || !answerId || questionId === answerId || !answer) return false;
+
+  const response = await apiCall(chatTraceRequestUrl(`/api/chat/sessions/${sid}?restoreProbe=true`));
+  if (response?.ok === false || !current()) return false;
+  const detail = validateSessionDetail(sid, await response.json());
+  if (!detail || !current()) return false;
+  const questions = detail.messages.filter(row => row.turnId === questionId);
+  const answers = detail.messages.filter(row => row.turnId === answerId);
+  const message = answers[0];
+  if (questions.length !== 1 || questions[0].role !== "user" || answers.length !== 1
+      || message.role !== "assistant" || message.content.trim() !== answer) return false;
+
+  const turnId = String(answerId);
+  const nodes = () => Array.from(dom.chatMessages?.children || []);
+  const matches = () => nodes().filter(node => node.dataset?.turnId === turnId);
+  const existing = matches();
+  const live = nodes().filter(node => sameActiveRunIdentity(visibleFinalRuns.get(node)) && !existing.includes(node));
+  if (live.length > 1 || live.some(node => node.dataset.turnId)) return false;
+  const candidates = [...existing, ...live];
+  const sameAnswer = node => (!visibleFinalRuns.has(node) || sameActiveRunIdentity(visibleFinalRuns.get(node)))
+    && (node.dataset.sessionId === String(sid) || (!node.dataset.sessionId && visibleFinalRuns.has(node)))
+    && hasVisibleAnswer(node, answer);
+  // Compare the actual source identities in memory. Titles and host names alone collide.
+  const evidenceKeys = items => JSON.stringify(items.slice(0, 20).map(item => typeof item === "string" ? item :
+    ["marker", "title", "url", "href", "link", "source", "attachmentId", "fileId", "documentId", "scope"]
+      .map(key => item?.[key] ?? null)));
+  const evidenceMatches = node => !message.evidence?.length
+    || evidenceKeys(node.__awxEvidenceRailItems || []) === evidenceKeys(message.evidence);
+  if (candidates.some(node => !sameAnswer(node)
+      || (node.__awxEvidenceRailItems?.length && !evidenceMatches(node)))) return false;
+  let target = candidates[0];
+  if (!target && loader) {
+    if (!nodes().includes(loader) || !visibleAnswerElement(loader) || loader.dataset.turnId
+        || loader.dataset.speaker !== "assistant" || (loader.dataset.sessionId && loader.dataset.sessionId !== String(sid))
+        || (loader.dataset.state === "ready" && renderedAnswerBodies.has(loader))) return false;
+    setMessageContent(loader, "assistant", message.content);
+    loader.dataset.sessionId = String(sid);
+    target = loader;
+  }
+  const traces = turnTracesByTurnId(detail.turnTraces);
+  if (!target) {
+    if (!visibleAnswerElement(dom.chatMessages)) return false;
+    target = appendRestoredTranscriptMessage(message, sid, traces);
+  } else {
+    if (!sameAnswer(target)) return false;
+    target.dataset.turnId = turnId;
+    target.dataset.sessionId = String(sid);
+    enhanceAnswerPresentation(target, message);
+    const trace = traces.get(answerId);
+    if (trace) renderRestoredTurnTrace(target, trace);
+    const context = { answerMode: message.answerMode, model: message.model,
+      executionTrace: projectExecutionTraceForEvidence(message.executionTrace) };
+    const input = sameTurnEvidenceRailInput(message.evidence, context);
+    if (input.render) {
+      renderEvidenceRail(input.evidence, target, { answerText: message.content, ...context,
+        evidenceReceipt: input.receipt, diagnosticOnly: input.diagnosticOnly });
+    }
+    window.ChatEvidenceGraph?.restore(target, { sessionId: sid, turnId: answerId,
+      evidence: message.evidence, answerText: message.content });
+    if (message.executionTrace || message.planStages || runState.planStages) {
+      window.AwxChatTraceUi?.upsertSummary?.(target, { executionTrace: message.executionTrace,
+        planStages: message.planStages || runState.planStages, traceEvidence: message.evidence }, { restored: true });
+    }
+  }
+  if (runState.executionEvents?.length || Number(runState.omittedExecutionEventCount) > 0) {
+    window.AwxChatProgressView?.restoreExecutionEvents?.(target, runState.executionEvents || [], {
+      omittedExecutionEventCount: runState.omittedExecutionEventCount,
+      terminalCategory: runState.terminalCategory, terminalCause: runState.terminalCause
+    });
+  }
+  if (!current() || !evidenceMatches(target)) return false;
+  if (message.evidence?.length) {
+    const rail = latestEvidenceRail(target);
+    if (!rail || !target.contains(rail) || Number(rail.dataset.count) < 1) return false;
+  }
+  // Markdown tables and citation chips can reparent the initial body synchronously.
+  if (renderedAnswerBodies.has(target)) rememberAnswerBody(target, message.content);
+  if (!sameAnswer(target)) return false;
+  for (const duplicate of candidates.slice(1)) duplicate.remove();
+  if (loader && loader !== target && loader.isConnected && !loader.dataset.turnId
+      && !loader.dataset.ariaText && !loader.textContent?.trim()) loader.remove();
+  if (matches().length !== 1 || matches()[0] !== target || !sameAnswer(target)) return false;
+  visibleFinalRuns.set(target, expectedRun);
+  return true;
+}
+
+async function confirmPersistedDelivery(expectedRun, runState, loader) {
+  try {
+    if (await restorePersistedRunAnswer(expectedRun, runState, loader)
+        && sameActiveRunIdentity(expectedRun) && !streamCancelRequested) {
+      const targets = Array.from(dom.chatMessages?.children || []).filter(node =>
+        node.dataset?.turnId === String(runState.assistantMessageId));
+      if (targets.length !== 1 || !sameActiveRunIdentity(visibleFinalRuns.get(targets[0]))
+          || !hasVisibleAnswer(targets[0], runState.lastAssistant)) {
+        exactDeliveryPending(expectedRun);
+        return false;
+      }
+      const acknowledged = runState.finalDeliveryAccepted === true
+        || await acknowledgeExactRun(expectedRun.sessionId, expectedRun.runToken, "recovery");
+      if (acknowledged && sameActiveRunIdentity(expectedRun)) {
+        lastAcknowledgedTerminalRun = expectedRun;
+        clearActiveRunIdentityIfMatch(expectedRun);
+        sendFailureNotice = "";
+        setCoreStatus("done", "restored final acknowledged");
+        return true;
       }
     }
-    visibleFinalRuns.delete(liveFinal);
-  } else {
-    appendRestoredTranscriptMessage(message, sid, turnTracesByTurnId(detail.turnTraces));
+  } catch (error) {
+    if (isRestoredSessionReplayBlocked(error)) {
+      restoredSessionHydrationBlocked = { sessionId: expectedRun.sessionId, generation: restoredSessionHydrationGeneration };
+    }
   }
+  exactDeliveryPending(expectedRun);
+  return false;
+}
+
+// Transport recovery and session hydration can race to attach the same run.
+function claimRunAttach(expected) {
+  if (!sameActiveRunIdentity(expected) || lastAttachGeneration === expected.generation) return false;
+  lastAttachGeneration = expected.generation;
   return true;
 }
 
@@ -2349,20 +2495,11 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
       const runState = await response.json();
       if (!sameActiveRunIdentity(expectedRun)) return false;
       if (runState?.persisted === true) {
-        const restoredAnswer = typeof runState?.lastAssistant === "string"
-          ? runState.lastAssistant.trim()
-          : "";
-        if (runState?.currentRun === true && restoredAnswer) {
-          if (!await restorePersistedRunAnswer(expectedRun, restoredAnswer, normalizeMessageTurnId(runState.assistantMessageId))
-              || !sameActiveRunIdentity(expectedRun)) return false;
-          const acknowledged = await acknowledgeExactRun(
-            expectedRun.sessionId, expectedRun.runToken, "recovery");
-          if (acknowledged) clearActiveRunIdentityIfMatch(expectedRun);
-          setCoreStatus("done", acknowledged ? "restored final acknowledged" : "restored final pending ack");
-          return true;
+        if (runState.currentRun !== true) {
+          clearActiveRunIdentityIfMatch(expectedRun);
+          return false;
         }
-        clearActiveRunIdentityIfMatch(expectedRun);
-        return false;
+        return await confirmPersistedDelivery(expectedRun, runState, null);
       }
       const status = String(runState?.runStatus || "").toLowerCase();
       const replayableStatus = status === "running" || status === "committing" ||
@@ -2372,6 +2509,7 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
         return false;
       }
 
+      if (!claimRunAttach(expectedRun)) return false;
       const loaderId = `assistant-resume-${Date.now()}-${++assistantMessageSequence}`;
       const transcriptTail = status === "cancelled"
         && dom.chatMessages?.lastElementChild?.dataset?.speaker === "assistant"
@@ -2447,7 +2585,7 @@ async function resumeStoredRunIfNeeded(expectedSessionId) {
   }
 }
 
-async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
+async function recoverExactRunAfterTransportLoss(expectedRun, loaderId, originalLoader, receipt = null) {
   // 재연결(attach) 시도 직전에 사용자가 읽고 있던 부분 답변을 보관한다.
   // attach가 실패하면 기존 부분-실패 경로(renderChatFailureNotice가 실패 안내를
   // 부분 답변 뒤에 붙임)이 그대로 동작하도록 보관분을 되돌린다.
@@ -2481,7 +2619,7 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
   if (!sameActiveRunIdentity(expectedRun)) return false;
   const recoveryStateTimeoutMs = 5000;
   const stateAbort = new AbortController();
-  const stateRequest = apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
+  const stateRequest = receipt ? Promise.resolve(receipt) : apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${expectedRun.sessionId}`), {
     headers: withChatCorrelationHeaders({}, expectedRun),
     signal: stateAbort.signal
   }).then(response => sameActiveRunIdentity(expectedRun) && response?.ok !== false ? response.json() : null);
@@ -2499,49 +2637,17 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
   }
   if (!runState || !sameActiveRunIdentity(expectedRun)) return false;
   if (runState?.persisted === true) {
-    const restoredAnswer = typeof runState?.lastAssistant === "string"
-      ? runState.lastAssistant.trim()
-      : "";
-    if (runState?.currentRun !== true || !restoredAnswer) {
+    if (runState.currentRun !== true) {
       clearActiveRunIdentityIfMatch(expectedRun);
       return false;
     }
-    const recoveredAssistant = document.getElementById(loaderId);
-    if (recoveredAssistant) {
-      clearAssistantPendingPlaceholder(recoveredAssistant);
-      setMessageContent(recoveredAssistant, "assistant", restoredAnswer);
-      visibleFinalRuns.set(recoveredAssistant, expectedRun);
-      const exactAssistantId = normalizeMessageTurnId(runState.assistantMessageId);
-      if (exactAssistantId !== null) {
-        recoveredAssistant.dataset.turnId = String(exactAssistantId);
-        recoveredAssistant.dataset.sessionId = String(expectedRun.sessionId);
-        if (Array.isArray(runState.planStages) || Array.isArray(runState.executionEvents)) {
-          try {
-            window.AwxChatTraceUi?.upsertSummary?.(recoveredAssistant, {
-              planStages: Array.isArray(runState.planStages) ? runState.planStages : undefined,
-              executionEvents: Array.isArray(runState.executionEvents) ? runState.executionEvents : undefined
-            }, { restored: true });
-          } catch { /* Optional observations must not delay the existing recovery ACK. */ }
-        }
-        if ((Array.isArray(runState.executionEvents) && runState.executionEvents.length > 0)
-            || Number(runState.omittedExecutionEventCount) > 0) {
-          try {
-            window.AwxChatProgressView?.restoreExecutionEvents?.(recoveredAssistant, runState.executionEvents || [], {
-              omittedExecutionEventCount: runState.omittedExecutionEventCount,
-              terminalCategory: runState.terminalCategory,
-              terminalCause: runState.terminalCause
-            });
-          } catch { /* Optional execution ledger restore cannot block recovery. */ }
-        }
-        void restorePersistedRunAnswer(expectedRun, restoredAnswer, exactAssistantId, recoveredAssistant)
-          .catch(() => {}); // The exact receipt is optional for ACK and can also be restored from history.
-      }
+    const loader = document.getElementById(loaderId);
+    if (loader && originalLoader && loader !== originalLoader) {
+      exactDeliveryPending(expectedRun);
+      return null;
     }
-    const acknowledged = await acknowledgeExactRun(
-      expectedRun.sessionId, expectedRun.runToken, "recovery");
-    if (acknowledged) clearActiveRunIdentityIfMatch(expectedRun);
-    setCoreStatus("done", acknowledged ? "recovered final acknowledged" : "recovered final pending ack");
-    return true;
+    // null means persisted with display or ACK still pending. Never turn this into a send failure.
+    return await confirmPersistedDelivery(expectedRun, runState, loader) ? true : null;
   }
   const status = String(runState?.runStatus || "").toLowerCase();
   const replayableStatus = status === "running" || status === "committing" ||
@@ -2550,6 +2656,7 @@ async function recoverExactRunAfterTransportLoss(expectedRun, loaderId) {
     clearActiveRunIdentityIfMatch(expectedRun);
     return false;
   }
+  if (!claimRunAttach(expectedRun)) return false;
   const replayAssistant = document.getElementById(loaderId);
   let replaySnapshot = null;
   if (replayAssistant) {
@@ -3846,7 +3953,11 @@ function setMessageContent(node, role, text, state) {
   if (role !== "assistant" || effectiveState !== "ready" || !renderAssistantAnswer(node, cleanText)) {
     node.textContent = cleanText;
   }
-  if (role === "assistant") delete node.dataset.pendingPlaceholder;
+  if (role === "assistant") {
+    delete node.dataset.pendingPlaceholder;
+    if (effectiveState === "ready") rememberAnswerBody(node, content);
+    else renderedAnswerBodies.delete(node);
+  }
   node.setAttribute("data-testid", "chat-message");
   node.dataset.messageRole = role;
   node.dataset.speaker = role;
@@ -6103,11 +6214,13 @@ function latestEvidenceRail(target) {
 function mountEvidenceRail(holder, target, items) {
   const existingRail = latestEvidenceRail(target);
   const existingCount = Number(existingRail?.dataset?.count || "0");
+  const links = rail => JSON.stringify(Array.from(rail.querySelectorAll?.("a.evidence-link") || [], link => link.href));
   if (existingRail && existingCount > 0 && items.length === 0 && holder.dataset.explicitEmpty !== "true") {
     return existingRail;
   }
   if (existingRail
     && existingRail.dataset?.signature === holder.dataset?.signature
+    && links(existingRail) === links(holder)
     && (existingRail.dataset?.citationState || "") === (holder.dataset?.citationState || "")
     && (existingRail.dataset?.evidenceQuality || "") === (holder.dataset?.evidenceQuality || "")
     && existingRail.getAttribute?.("aria-label") === holder.getAttribute?.("aria-label")) {
@@ -7988,6 +8101,9 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     const finalAnswer = authoritativeFinalAnswerText(payload, bubble);
     const completeAnswer = finalAnswer.text;
     if (!generationIncomplete && !completeAnswer) {
+      // A blank final cannot acknowledge delivery. Check the committed pair for this run.
+      if (exactFinalRun && !ephemeral && !payload.generationTermination
+          && (payload.data === "" || payload.answer === "")) return false;
       throw chatFailureError(classifyChatFailure({ protocolCode: "malformed_terminal_event" }));
     }
     const preservedChunkCount = assistantStreamRenderState.get(bubble)?.chunkCount || 0;
@@ -8025,9 +8141,6 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     } catch { /* Optional diagnostics must not interrupt final answer delivery or ACK. */ }
     if (bubble?.dataset.answerTraceSessionId === String(sid) && !ephemeral && !generationIncomplete &&
         window.AwxChatTraceUi?.needsRecovery?.(bubble)) void refreshVisibleTurnTraces();
-    if (bubble && completeAnswer && !generationIncomplete && sameActiveRunIdentity(exactFinalRun)) {
-      visibleFinalRuns.set(bubble, exactFinalRun);
-    }
     try {
       window.ChatEvidenceGraph?.finalize(bubble, {
         identity: exactFinalRun,
@@ -8101,7 +8214,7 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
     } catch {}
     if (generationIncomplete) {
       // A final transport receipt can carry partial generation. Keep its text
-      // and final ACK flow, but never publish it as a completed answer.
+      // visible, without acknowledging it as a complete answer.
       const failureMeta = classifyChatFailure({ protocolCode: "stream_incomplete" });
       try { renderChatFailureNotice(bubble, failureMeta); } catch {}
       try { applyChatFailureState(bubble, failureMeta); } catch {}
@@ -8125,10 +8238,18 @@ function renderChatEvent(payload, assistant, fallbackType = "message", exactFina
           learningContext: payload.learningContext || payload.learning_context || {}
         });
       } catch {}
+      if (bubble && completeAnswer) rememberAnswerBody(bubble, completeAnswer);
+      if (exactFinalRun && !hasVisibleAnswer(bubble, completeAnswer)) return false;
       try { window.AwxChatProgressView?.announce?.("응답이 완료되었습니다."); } catch {}
       setCoreStatus("done", finalMode || "done");
     }
     if (!ephemeral && strictBackendSessionId(sid) !== null) void refreshSessionList("final");
+    if (!generationIncomplete && !ephemeral && sameActiveRunIdentity(exactFinalRun)
+        && hasVisibleAnswer(bubble, completeAnswer)) {
+      visibleFinalRuns.set(bubble, exactFinalRun);
+      return true;
+    }
+    return false;
   } else if (type === "thought") {
     thoughtEventCount += 1;
     updateOrchestrationSignalBar({
@@ -8333,8 +8454,9 @@ async function requestServerCancel(sessionId, runToken) {
   });
   try {
     const result = await response.json();
-    return result?.cancelled === true
-      ? { outcome: "cancelled", reason: result?.reason || "cancelled" }
+    // The compatibility flag includes derived jobs. Main cancellation can still be committing.
+    return result?.mainCancelled === true || result?.cancelled === true
+      ? { outcome: "requested", reason: result?.reason || "cancel_requested" }
       : { outcome: "rejected", reason: result?.reason || "not_cancellable" };
   } catch {
     return { outcome: "invalid_response", reason: "cancel_response_invalid" };
@@ -8344,6 +8466,7 @@ async function requestServerCancel(sessionId, runToken) {
 async function acknowledgeExactRun(sessionId, runToken, phase = "ready") {
   const token = normalizeRunToken(runToken);
   if (!sessionId || !token) return false;
+  if (blockedDeliveryRun?.sessionId === sessionId && blockedDeliveryRun.runToken === token) return false;
   let timeoutId = null;
   const acknowledgementAbort = new AbortController();
   const timeoutMs = phase === "ready" ? READY_ACK_TIMEOUT_MS : FINAL_ACK_TIMEOUT_MS;
@@ -8367,12 +8490,13 @@ async function acknowledgeExactRun(sessionId, runToken, phase = "ready") {
         };
       }
       return ackOk;
-    } catch {
+    } catch (error) {
+      if (isRestoredSessionReplayBlocked(error)) throw error;
       return false;
     }
   })();
   try {
-    return await Promise.race([
+    const received = await Promise.race([
       acknowledgementTask,
       new Promise((resolve) => {
         timeoutId = window.setTimeout(() => {
@@ -8381,6 +8505,19 @@ async function acknowledgeExactRun(sessionId, runToken, phase = "ready") {
         }, timeoutMs);
       })
     ]);
+    if (received || phase === "ready") return received;
+    const expected = activeRunIdentitySnapshot();
+    if (!expected || expected.sessionId !== sessionId || expected.runToken !== token) return false;
+    const receipt = await exactRunStateForCancel(expected, timeoutMs);
+    if (receipt?.currentRun !== true || !receipt.persisted || !receipt.finalDeliveryAccepted) return false;
+    lastAcknowledgedTerminalRun = expected;
+    return true;
+  } catch (error) {
+    if (isRestoredSessionReplayBlocked(error) && normalizeSessionIdValue(state.currentSessionId) === sessionId) {
+      blockedDeliveryRun = { sessionId, runToken: token };
+      restoredSessionHydrationBlocked = { sessionId, generation: restoredSessionHydrationGeneration };
+    }
+    return false;
   } finally {
     if (timeoutId != null) window.clearTimeout(timeoutId);
   }
@@ -8405,7 +8542,7 @@ async function requestServerCancelWithTimeout(sessionId, runToken, timeoutMs = S
   }
 }
 
-async function exactRunStateForCancel(expectedRun, timeoutMs = SERVER_CANCEL_TIMEOUT_MS) {
+async function exactRunStateForCancel(expectedRun, timeoutMs = SERVER_CANCEL_TIMEOUT_MS, pending = null) {
   if (!sameActiveRunIdentity(expectedRun)) return null;
   let timeoutId = null;
   const stateTask = (async () => {
@@ -8415,8 +8552,10 @@ async function exactRunStateForCancel(expectedRun, timeoutMs = SERVER_CANCEL_TIM
       });
       if (!sameActiveRunIdentity(expectedRun) || response?.ok === false) return null;
       const runState = await response.json();
-      return sameActiveRunIdentity(expectedRun) ? runState : null;
-    } catch {
+      return sameActiveRunIdentity(expectedRun)
+        && (!runState?.runToken || runState.runToken === expectedRun.runToken) ? runState : null;
+    } catch (error) {
+      if (pending && isRestoredSessionReplayBlocked(error)) pending.blocked = true;
       return null;
     }
   })();
@@ -8465,46 +8604,50 @@ function applySuccessfulStreamCancel(expectedRun, options = {}) {
 }
 
 async function completePendingStopBeforeToken(sessionId, runToken, pending) {
-  if (!pending || pendingStopBeforeToken !== pending) return false;
+  if (!pending || pending.blocked || pendingStopBeforeToken !== pending) return false;
   const expectedRun = activeRunIdentitySnapshot();
   if (!expectedRun || expectedRun.sessionId !== normalizeSessionIdValue(sessionId) ||
       expectedRun.runToken !== normalizeRunToken(runToken)) return false;
-  const cancelResult = await requestServerCancelWithTimeout(expectedRun.sessionId, expectedRun.runToken);
-  if (pendingStopBeforeToken !== pending || !sameActiveRunIdentity(expectedRun)) return false;
-  if (pending.requireTerminal) {
-    const runState = await exactRunStateForCancel(expectedRun);
-    if (pendingStopBeforeToken !== pending || !sameActiveRunIdentity(expectedRun)) return false;
-    if (runState?.terminal === true && runState?.runStatus === "cancelled") {
+  // The session frame and the submission receipt can discover this run concurrently.
+  if (pending.cancelRun && !sameActiveRunIdentity(pending.cancelRun)) return false;
+  if (pending.cancelTask) return pending.cancelTask;
+  pending.cancelRun = expectedRun;
+  pending.cancelTask = (async () => {
+    // Late discovery may recheck terminal state, but only a new Stop click retries the POST.
+    try {
+      pending.cancelResult ??= await requestServerCancelWithTimeout(expectedRun.sessionId, expectedRun.runToken);
+    } catch (error) {
+      pending.cancelResult = { outcome: "unknown" };
+      if (isRestoredSessionReplayBlocked(error)) pending.blocked = true;
+    }
+    if (pending.blocked || pendingStopBeforeToken !== pending || !sameActiveRunIdentity(expectedRun)) return false;
+    const runState = await exactRunStateForCancel(expectedRun, undefined, pending);
+    if (pending.blocked || pendingStopBeforeToken !== pending || !sameActiveRunIdentity(expectedRun)) return false;
+    if (runState?.terminal === true && runState.runStatus === "cancelled") {
       return applySuccessfulStreamCancel(expectedRun, {
         ...pending.options, assistant: pending.assistant, controller: pending.controller
       });
     }
-    if (runState?.terminal !== true || runState?.runStatus !== "cancelled") {
-      pending.unresolved = true;
-      showRetryableCancelOutcome("cancel terminal not observed");
+    if (runState?.persisted || ["committing", "done"].includes(runState?.runStatus)) {
+      pendingStopBeforeToken = null;
       return false;
     }
+    if (pending.requireTerminal) pending.unresolved = true;
+    else pendingStopBeforeToken = null;
+    showRetryableCancelOutcome(["timeout", "unknown"].includes(pending.cancelResult.outcome)
+      ? "cancel outcome unknown" : "cancel terminal not observed");
+    return false;
+  })();
+  try {
+    return await pending.cancelTask;
+  } finally {
+    pending.cancelTask = null;
   }
-  if (cancelResult.outcome === "cancelled") return applySuccessfulStreamCancel(expectedRun, {
-    ...pending.options,
-    assistant: pending.assistant,
-    controller: pending.controller
-  });
-  if (pending.requireTerminal) pending.unresolved = true;
-  else pendingStopBeforeToken = null;
-  showRetryableCancelOutcome(cancelResult.outcome === "timeout"
-    ? "cancel outcome unknown"
-    : "cancel not acknowledged");
-  return false;
 }
 
 async function reconcilePendingStopRequest(pending) {
   const receipt = pending?.receipt;
-  if (!receipt?.sessionId || !receipt?.key || pendingStopBeforeToken !== pending) {
-    // 이미 unresolved인 pending stop은 receipt 세션 없이는 조회 채널이 없다
-    // (run이 서버에 등록되지 않았고 transport도 이미 끊겼다). 래치를 해제해
-    // 작성창 잠금을 푼다. 아직 대기 중인 pending은 session 이벤트 완료 경로를
-    // 그대로 둔다.
+  if (!receipt?.key || pendingStopBeforeToken !== pending) {
     if (pendingStopBeforeToken === pending && pending?.unresolved === true) {
       pendingStopBeforeToken = null;
     }
@@ -8524,25 +8667,27 @@ async function reconcilePendingStopRequest(pending) {
       }
       return false;
     }
-    const stateTask = (async () => {
-      const response = await apiCall(chatTraceRequestUrl(`/api/chat/state?sessionId=${receipt.sessionId}`), {
-        headers: withChatCorrelationHeaders({ "Idempotency-Key": receipt.key }, { sessionId: receipt.sessionId })
-      });
-      if (response?.ok === false) return null;
-      return response.json();
-    })();
+    if (pending.blocked) return false;
+    const stateTask = lookupSubmissionReceipt(receipt.sessionId, receipt.key);
     const runState = await Promise.race([stateTask, new Promise(resolve => {
       timeoutId = window.setTimeout(() => resolve(null), SERVER_CANCEL_TIMEOUT_MS);
     })]);
     if (pendingStopBeforeToken !== pending || normalizeSessionIdValue(state.currentSessionId) !== receipt.sessionId) return false;
     const token = normalizeRunToken(runState?.runToken);
     if (!token) return false; // Lookup miss is unknown; the original request may register later.
+    if (!receipt.sessionId) {
+      const sid = strictBackendSessionId(runState?.sessionId);
+      if (!sid || runState.currentRun !== true || activeRunIdentitySnapshot()) return false;
+      receipt.sessionId = sid;
+      rememberCurrentSessionId(sid);
+    }
     const active = activeRunIdentitySnapshot();
     if (active && (active.sessionId !== receipt.sessionId || active.runToken !== token)) return false;
     if (!active) rememberActiveRunIdentity(receipt.sessionId, token);
     pending.requireTerminal = true;
     return completePendingStopBeforeToken(receipt.sessionId, token, pending);
-  } catch {
+  } catch (error) {
+    if (isRestoredSessionReplayBlocked(error)) pending.blocked = true;
     return false;
   } finally {
     if (timeoutId != null) window.clearTimeout(timeoutId);
@@ -8551,6 +8696,11 @@ async function reconcilePendingStopRequest(pending) {
 
 async function cancelActiveStream(options = {}) {
   if (streamCancelInFlight) return streamCancelInFlight;
+  if (pendingStopBeforeToken?.blocked && pendingStopBeforeToken.cancelRun
+      && sameActiveRunIdentity(pendingStopBeforeToken.cancelRun)) return false;
+  if (options.retryPendingStop && pendingStopBeforeToken?.unresolved && !pendingStopBeforeToken.cancelTask) {
+    pendingStopBeforeToken.cancelResult = null;
+  }
   const cancelTask = (async () => {
     const sessionId = activeSessionId;
     const runToken = activeRunToken;
@@ -8588,14 +8738,11 @@ async function cancelActiveStream(options = {}) {
     try {
       const cancelResult = await requestServerCancelWithTimeout(sessionId, runToken);
       if (!sameActiveRunIdentity(expectedRun)) return false;
-      if (cancelResult.outcome === "cancelled") {
-        return applySuccessfulStreamCancel(expectedRun, exactCancelOptions);
-      }
-      if (["timeout", "rejected", "invalid_response"].includes(cancelResult.outcome)) {
+      if (["requested", "cancelled", "timeout", "rejected", "invalid_response"].includes(cancelResult.outcome)) {
         const runState = await exactRunStateForCancel(expectedRun);
         if (!sameActiveRunIdentity(expectedRun)) return false;
         const status = String(runState?.runStatus || "").toLowerCase();
-        if (status === "cancelled") {
+        if (status === "cancelled" && runState?.terminal === true) {
           return applySuccessfulStreamCancel(expectedRun, exactCancelOptions);
         }
         if (status === "committing" || status === "done") {
@@ -8635,11 +8782,11 @@ async function waitForPendingStreamCancel() {
   if (!streamCancelInFlight) return;
   if (dom.messageInput) dom.messageInput.disabled = true;
   syncSendButtonState();
-  setCoreStatus("stopped", "finishing server cancel");
+  setCoreStatus("streaming", "finishing server cancel");
   try {
     await streamCancelInFlight;
   } catch {
-    setCoreStatus("stopped", "server cancel unavailable");
+    setCoreStatus("streaming", "server cancel unavailable");
   } finally {
     if (dom.messageInput) dom.messageInput.disabled = false;
     syncSendButtonState();
@@ -9076,6 +9223,7 @@ async function sendMessageUnlocked(text, payload) {
       draftText,
       sessionId: catchSessionId,
       key: sameRequestSession ? actualKey : null,
+      run: expectedRun?.sessionId === catchSessionId ? expectedRun : null,
       requireCheckFirst
     });
     return fenceId;
@@ -9168,6 +9316,12 @@ async function sendMessageUnlocked(text, payload) {
       return null;
     }
     const completedSession = await streamChatWithAdmissionRetry(payload, loaderId);
+    const pending = completedSession == null && visibleFinalRuns.get(assistant);
+    if (pending && sameActiveRunIdentity(pending)) {
+      recordUnconfirmedFence({ nextAction: "check_run" }, pending);
+      exactDeliveryPending(pending);
+      return null;
+    }
     clearDraft = true;
     clearMatchingUnconfirmedSubmissionFence(text, initialRequestSessionId, completedSession);
     return completedSession;
@@ -9216,12 +9370,40 @@ async function sendMessageUnlocked(text, payload) {
       clearDraft = true;
     } else {
       const typedTerminalFailure = Boolean(error?.chatFailure || error?.streamFailureCode);
+      const transportLoss = error?.missingEventStream === true || error?.chatFailure?.serverCode === "stream_incomplete"
+        || (!typedTerminalFailure && ["TypeError", "StreamClientDeadlineError", "TimeoutError"].includes(error?.name));
       let expectedRun = null;
-      if (!typedTerminalFailure) {
+      // Report transport failures during an uncertain Stop without reattaching the run.
+      const stopping = pendingStop && pendingStopBeforeToken === pendingStop;
+      let lookupBlocked = stopping && pendingStop.blocked;
+      if (!stopping && (!typedTerminalFailure || transportLoss)) {
         expectedRun = activeRunIdentitySnapshot();
+        let receipt = null;
+        const key = !expectedRun && transportLoss && chatAdmissionKeys.get(payload);
+        if (key && !streamCancelRequested && normalizeSessionIdValue(state.currentSessionId) === initialRequestSessionId) {
+          const selection = sessionSelectionGeneration;
+          try {
+            receipt = await lookupSubmissionReceipt(initialRequestSessionId, key);
+            const sid = strictBackendSessionId(receipt?.sessionId);
+            if (selection !== sessionSelectionGeneration || activeRunIdentitySnapshot()
+                || normalizeSessionIdValue(state.currentSessionId) !== initialRequestSessionId) return null;
+            if (receipt?.currentRun === true && sid && (!initialRequestSessionId || sid === initialRequestSessionId)
+                && !streamCancelRequested && !isAssistantStreamStopped(assistant)
+                && rememberActiveRunIdentity(sid, receipt.runToken, payload.understandingRequested)) {
+              rememberCurrentSessionId(sid);
+              expectedRun = activeRunIdentitySnapshot();
+            }
+          } catch (lookupError) {
+            lookupBlocked = isRestoredSessionReplayBlocked(lookupError);
+          }
+        }
         if (expectedRun) {
           try {
-            const recovered = await recoverExactRunAfterTransportLoss(expectedRun, loaderId);
+            const recovered = await recoverExactRunAfterTransportLoss(expectedRun, loaderId, assistant, receipt);
+            if (recovered === null && sameActiveRunIdentity(expectedRun)) {
+              recordUnconfirmedFence({ nextAction: "check_run" }, expectedRun);
+              return null;
+            }
             if (recovered) {
               clearDraft = true;
               const recoveryAcked = typeof lastAcknowledgedTerminalRun !== "undefined"
@@ -9234,6 +9416,7 @@ async function sendMessageUnlocked(text, payload) {
               return null;
             }
           } catch (recoveryError) {
+            lookupBlocked = isRestoredSessionReplayBlocked(recoveryError);
             if (error?.name !== "TypeError") {
               try { renderMessageFailedDiagnostic(assistant, error, recoveryError); } catch {}
             }
@@ -9251,12 +9434,13 @@ async function sendMessageUnlocked(text, payload) {
           protocolCode: error?.streamFailureCode
         });
         const typedError = error?.chatFailure ? error : chatFailureError(failureMeta);
-        clearActiveRunIdentity();
+        if (!transportLoss || sameActiveRunIdentity(expectedRun)) clearActiveRunIdentity();
         if (failureMeta.serverCode === "session_forbidden") {
           forgetCurrentSessionId(currentSessionId);
         }
         try { clearSelectionEntropyTrace(assistant); } catch {}
         const fenceId = recordUnconfirmedFence(failureMeta, expectedRun);
+        if (lookupBlocked && fenceId != null) currentUnconfirmedFence().blocked = true;
         try { renderChatFailureNotice(assistant, failureMeta, { draftText, sessionId: currentSessionId, fenceId }); }
         catch { showSendFailureNotice(chatFailureMessage(failureMeta)); }
         applyChatFailureState(assistant, failureMeta);
@@ -9271,6 +9455,7 @@ async function sendMessageUnlocked(text, payload) {
       try { clearSelectionEntropyTrace(assistant); } catch {}
       const failureMeta = classifyChatFailure({ error });
       const fenceId = recordUnconfirmedFence(failureMeta, expectedRun);
+      if (lookupBlocked && fenceId != null) currentUnconfirmedFence().blocked = true;
       try { renderChatFailureNotice(assistant, failureMeta, {
         draftText,
         sessionId: normalizeSessionIdValue(state.currentSessionId),
@@ -9287,6 +9472,9 @@ async function sendMessageUnlocked(text, payload) {
   } finally {
     followUpComposerOpen = false;
     if (activeStreamAssistant === assistant) activeStreamAssistant = null;
+    if (pendingStopBeforeToken?.blocked && pendingStopBeforeToken.assistant === assistant) {
+      pendingStopBeforeToken = null;
+    }
     streamCancelRequested = false;
     streamRenderSuppressed = false;
     if (dom.stopBtn) dom.stopBtn.disabled = true;
@@ -9355,6 +9543,63 @@ function matchesUnconfirmedSubmission(draft = dom.messageInput?.value?.trim() ||
   const fence = currentUnconfirmedFence(sessionId);
   return Boolean(fence && fence.draftText === draft);
 }
+async function lookupSubmissionReceipt(sid, key) {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    const path = "/api/chat/state" + (sid ? "?sessionId=" + sid : "");
+    const response = await apiCall(chatTraceRequestUrl(path), {
+      headers: withChatCorrelationHeaders({ "Idempotency-Key": key }, { sessionId: sid }),
+      signal: controller.signal, cache: "no-store"
+    });
+    return await response.json();
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+async function reviewUnconfirmedSubmission(expectedId) {
+  const fence = currentUnconfirmedFence();
+  let sid = fence?.sessionId;
+  if (!fence || fence.id !== expectedId || !fence.requireCheckFirst || sendMessageInFlight
+      || restoredRunResumeInFlight || streamCancelRequested || fence.checking || fence.blocked) return;
+  const current = () => currentUnconfirmedFence() === fence && !sendMessageInFlight && !streamCancelRequested;
+  fence.checking = true;
+  try {
+    if (!fence.key && !fence.run) return;
+    if (blockedDeliveryRun?.sessionId === sid && blockedDeliveryRun.runToken === fence.run?.runToken) return;
+    const receipt = fence.run
+      ? await (await apiCall(chatTraceRequestUrl("/api/chat/state?sessionId=" + sid),
+          { headers: withChatCorrelationHeaders({}, fence.run) })).json()
+      : await lookupSubmissionReceipt(sid, fence.key);
+    const token = normalizeRunToken(fence.run?.runToken || receipt?.runToken);
+    if (!current() || !token || receipt?.currentRun !== true) return;
+    const active = activeRunIdentitySnapshot();
+    if (active && (active.sessionId !== sid || active.runToken !== token)) return;
+    if (receipt.persisted === true) {
+      if (!sid) {
+        sid = strictBackendSessionId(receipt.sessionId);
+        if (!sid || unconfirmedSubmissionFences.has(sid)) return;
+        unconfirmedSubmissionFences.delete(null);
+        fence.sessionId = sid;
+        unconfirmedSubmissionFences.set(sid, fence);
+        rememberCurrentSessionId(sid);
+      }
+      if (!active) rememberActiveRunIdentity(sid, token);
+      if (!await confirmPersistedDelivery(activeRunIdentitySnapshot(), receipt, null) || !current()) return;
+      clearMatchingUnconfirmedSubmissionFence(fence.draftText, sid);
+      if (dom.messageInput?.value?.trim() === fence.draftText) dom.messageInput.value = "";
+      syncSendButtonState();
+    } else if (receipt.persisted === false && receipt.terminal === true
+        && ["failed", "cancelled"].includes(receipt.runStatus)) {
+      clearUnconfirmedSubmissionReview(expectedId);
+    }
+  } catch (error) {
+    if (isRestoredSessionReplayBlocked(error)) fence.blocked = true;
+  } finally {
+    fence.checking = false;
+  }
+}
+
 function clearUnconfirmedSubmissionReview(expectedId) {
   if (expectedId == null) return;
   for (const [sid, fence] of unconfirmedSubmissionFences.entries()) {
@@ -9628,7 +9873,10 @@ async function streamChat(payload, loaderId, options = {}) {
       throw chatFailureError(meta);
     }
     if (!response.body) {
-      throw chatFailureError(classifyChatFailure({ streamCode: "stream_failed" }));
+      const failure = chatFailureError(classifyChatFailure({ streamCode: "stream_failed" }));
+      failure.missingEventStream = !response.redirected
+        && /^text\/event-stream(?:\s*;|$)/i.test(responseHeader(response, "Content-Type") || "");
+      throw failure;
     }
     if (response.redirected || !/^text\/event-stream(?:\s*;|$)/i.test(responseHeader(response, "Content-Type") || "")) {
       try { await response.body.cancel(); } catch { /* no parsing of HTML/JSON as SSE */ }
@@ -9723,6 +9971,14 @@ async function streamChat(payload, loaderId, options = {}) {
           ? activeRunIdentitySnapshot() : null;
         terminalEventSeen = terminalEventSeen || effectiveType === "final" || cancelledStatus;
         if (streamAbortRequested()) throw streamAbortOrTransportDropError();
+        if (exactFinalRun) {
+          const incomingSession = sessionIdFromPayload(eventPayload);
+          if ((incomingSession && incomingSession !== exactFinalRun.sessionId)
+              || normalizeSessionIdValue(state.currentSessionId) !== exactFinalRun.sessionId) {
+            throw new Error("exact_run_session_mismatch");
+          }
+        }
+        let finalDisplayed = false;
         if (isActiveStreamRenderTarget(assistant, currentStreamController)) {
           if (decoded.lastEventId && /^[1-9]\d{0,17}$/.test(decoded.lastEventId) && assistant?.dataset) {
             const incomingSeq = Number(decoded.lastEventId);
@@ -9732,7 +9988,7 @@ async function streamChat(payload, loaderId, options = {}) {
             }
           }
           updateRagProgress(cancelledStatus ? "cancelled" : effectiveType, eventPayload, statusSignal);
-          renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun);
+          finalDisplayed = renderChatEvent(eventPayload, assistant, effectiveType, exactFinalRun) === true;
           if (effectiveType === "session" && assistant?.dataset) {
             const requestHash = eventPayload?.traceSignal?.requestIdHash;
             if (/^hash:[a-f0-9]{12,64}$/i.test(requestHash || "")) assistant.dataset.streamRequestHash = requestHash;
@@ -9753,6 +10009,9 @@ async function streamChat(payload, loaderId, options = {}) {
         if (effectiveType === "final" && !awaitingPartialFinal) {
           if (exactFinalRun && eventPayload?.answerPersistence !== "EPHEMERAL"
               && !eventPayload?.generationTermination && responseHeader(response, "X-Idempotent-Replay") !== "true") {
+            if (!finalDisplayed || !isActiveStreamRenderTarget(assistant, currentStreamController)) {
+              throw new Error("exact_run_display_unconfirmed");
+            }
             finalizedSession = normalizeSessionIdValue(exactFinalRun.sessionId);
             finalAckPromise = acknowledgeExactRun(
               exactFinalRun.sessionId, exactFinalRun.runToken, "final")
@@ -9922,11 +10181,7 @@ function syncChatAccessNotice() {
     action.textContent = "기존 실행 확인";
     action.addEventListener("click", async () => {
       openChatDrawer(document.getElementById("historyPanel"));
-      const current = strictBackendSessionId(state.currentSessionId);
-      const verified = current !== null && !sendMessageInFlight && !restoredRunResumeInFlight
-        ? await selectSessionCandidate(current)
-        : await refreshSessionList("failure-review");
-      if (verified === true) clearUnconfirmedSubmissionReview(fenceId);
+      await reviewUnconfirmedSubmission(fenceId);
     });
   } else if (sendFailureNotice) {
     text = sendFailureNotice;
@@ -10246,7 +10501,7 @@ dom.micBtn?.addEventListener("click", () => {
 if (dom.micBtn && !micSupported()) dom.micBtn.hidden = true;
 
 dom.stopBtn?.addEventListener("click", () => {
-  void cancelActiveStream();
+  void cancelActiveStream({ retryPendingStop: true });
 });
 
 dom.sendBtn?.addEventListener("click", () => {

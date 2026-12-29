@@ -57,6 +57,28 @@ class ChatWorkflowCitableAliasSearchTest {
     }
 
     @Test
+    void anExplicitResultTypeDoesNotTriggerASecondLookupOrOverrideWebOff() {
+        String query = "Java 17 Stream.toList()가 반환하는 List의 수정 가능 여부를 공식 문서로 확인해 줘.";
+        String page = "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html";
+        var metadata = new HashMap<String, Object>();
+        var web = mock(WebSearchRetriever.class);
+        var passage = doc(page, "default List<T> toList() The returned List is unmodifiable.");
+        when(web.fetchUserSelectedDocument(eq(java.net.URI.create(page)), org.mockito.ArgumentMatchers.anyLong(),
+                eq(metadata), eq(query))).thenReturn(passage);
+        var request = new ChatWebRetrievalStep.Request(query, List.of(query), 4, 1L, metadata,
+                OrchestrationHints.builder().allowWeb(true).build(), false, null, false, true);
+        ChatWebRetrievalStep.HybridLookup unexpected = (queries, n, id, meta) -> {
+            throw new AssertionError("Unexpected fallback search");
+        };
+        assertEquals(List.of(passage), ChatWebRetrievalStep.run(request, unexpected, null, web, () -> false));
+        metadata.put("searchMode", "OFF");
+        assertTrue(ChatWebRetrievalStep.run(request, unexpected, null, web, () -> false).isEmpty());
+        verify(web).fetchUserSelectedDocument(eq(java.net.URI.create(page)), org.mockito.ArgumentMatchers.anyLong(),
+                eq(metadata), eq(query));
+        verify(web, never()).retrieve(any(Query.class));
+    }
+
+    @Test
     void lightRetrievalReceivesTheAdmittedCitationFloorInItsActualMetadata() {
         String query = "What is the release policy?";
         for (int minimum : List.of(2, 3)) {

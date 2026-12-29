@@ -75,6 +75,8 @@
           // Safe fallback for synthetic DOM hosts.
         }
       }
+      const dialog = panel.closest?.('dialog');
+      if (dialog?.open) dialog.close();
       if (typeof input.focus === 'function') {
         input.focus();
       }

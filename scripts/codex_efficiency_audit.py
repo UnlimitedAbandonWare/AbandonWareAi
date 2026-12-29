@@ -487,32 +487,29 @@ def _ms(seconds):
     return round(seconds * 1000, 1)
 
 
-def _read_stats_selected(sessions_dir, days, max_files, project_cwd=None):
+def _read_stats_selected(sessions_dir, days, max_files, project_files=None):
     """read_stats.scan(...) 의 파일 선택만 재현(내용은 읽지 않는다).
 
     -> (selected_paths, since, eligible_count, selected_count).
     """
     since = time.time() - days * 86400
     until = float("inf")
+    paths = (read_stats.expand_sessions([str(sessions_dir)]) if project_files is None
+             else map(str, project_files))
     candidates = sorted(((read_stats.session_ts(path, "name"), path)
-                         for path in
-                         read_stats.expand_sessions([str(sessions_dir)])),
+                         for path in paths),
                         reverse=True)
     eligible = [(ts, path) for ts, path in candidates if since <= ts <= until]
-    if project_cwd:
-        proj_norm = _normalize_project_cwd(project_cwd)
-        eligible = [(ts, path) for ts, path in eligible if _matches_project_cwd(path, proj_norm)]
     selected = eligible[:max_files]
     return ([path for _, path in selected], since,
             len(eligible), len(selected))
 
 
-def _uaw_selected(sessions_dir, days, max_sessions, project_cwd=None):
+def _uaw_selected(sessions_dir, days, max_sessions, project_files=None):
     ctx = uaw._observation_context(sessions_dir, days)
-    if project_cwd:
-        proj_norm = _normalize_project_cwd(project_cwd)
+    if project_files is not None:
         obs, selected = uaw._select_rollouts(ctx, max_sessions=10_000)
-        selected = [(mt, p) for mt, p in selected if _matches_project_cwd(p, proj_norm)][:max_sessions]
+        selected = [(mt, p) for mt, p in selected if p in project_files]
         return obs, selected
     return uaw._select_rollouts(ctx, max_sessions)
 
@@ -690,12 +687,15 @@ class _SinglePassCollector:
         return ctx
 
     def _select(self):
+        # In project mode select_files already checked the headers and capped
+        # the sample. Secondary date orderings must not pull in other sessions.
+        project_files = set(map(Path, self.files)) if self.project_cwd else None
         # read_stats selection — read_doc_stats 의 try/except -> None 의미 유지
         try:
             (self.rs_paths, self.rs_since, self.rs_eligible,
              self.rs_selected_n) = _read_stats_selected(
                 self.sessions_dir, self.days, self.max_files,
-                project_cwd=self.project_cwd)
+                project_files=project_files)
         except Exception as exc:
             friction._nmb_warn("read_doc_stats", exc)
             self.rs_dead = True
@@ -707,7 +707,7 @@ class _SinglePassCollector:
         try:
             self.uaw_obs, self.uaw_selected = _uaw_selected(
                 self.sessions_dir, self.days, self.max_files,
-                project_cwd=self.project_cwd)
+                project_files=project_files)
             self.uaw_skill_re, self.uaw_token_map = uaw._rollout_scan_plan(
                 self.uaw_obs["skillNames"])
         except Exception as exc:
@@ -1071,6 +1071,16 @@ def collect_single_pass(sessions_dir, days, max_files, files=None, top=10,
     sessions_dir = Path(sessions_dir)
     if files is None:
         files, _ = select_files(sessions_dir, days, max_files, project_cwd=project_cwd)
+    elif project_cwd:
+        # Explicit input lists have not necessarily been scoped by select_files.
+        scope = _normalize_project_cwd(project_cwd)
+        selected = []
+        for path in map(Path, files):
+            if len(selected) >= max_files:
+                break
+            if path.is_file() and _matches_project_cwd(path, scope):
+                selected.append(path)
+        files = selected
     return _SinglePassCollector(sessions_dir, days, max_files,
                                 files, top, tail_kib,
                                 project_cwd=project_cwd).run()
@@ -1130,8 +1140,8 @@ def build_report(sessions_dir, days, max_files, top, repo_root=None,
     report["window"]["filesSelected"] = len(files)
     if not sessions_dir.is_dir():
         report["errors"].append("sessions-dir-missing")
-    ctx = collect_single_pass(sessions_dir, days, max_files, files, top, tail_kib,
-                              project_cwd=proj_norm)
+    ctx = _SinglePassCollector(sessions_dir, days, max_files, files, top, tail_kib,
+                               project_cwd=proj_norm).run()
     report["coverage"] = {**ctx["coverage"], "eligible_audit_files": matched}
     out = ctx["out"]
     if ctx.get("script_refs"):

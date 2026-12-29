@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'post_boot_hermes_launch.ps1'
-MANIFEST = ROOT / 'data' / 'agent-handoff' / 'post-boot-20261127' / 'staged_configs' / 'startup.d' / 'hermes.json'
+MANIFEST = ROOT / 'configs' / 'post-boot.d' / 'hermes.json'
 EXPECTED_ARGS = ['-m', 'hermes_cli.main', 'gateway', 'run']
 
 
@@ -42,8 +42,10 @@ def wait_pid_exit(pid, timeout=5.0):
                     return kernel32.WaitForSingleObject(handle, wait_ms) == 0
                 finally:
                     kernel32.CloseHandle(handle)
-        except Exception:
-            pass
+        except OSError:
+            return False
+        # On Windows os.kill(pid, 0) can deliver CTRL_C_EVENT.
+        return kernel32.GetLastError() == 87
     while time.time() < deadline:
         try:
             os.kill(pid_int, 0)
@@ -72,7 +74,8 @@ class TestPostBoot06Hermes(unittest.TestCase):
         env = os.environ.copy()
         if env_extra:
             env.update(env_extra)
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=30, cwd=str(ROOT), env=env)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=40, cwd=str(ROOT), env=env,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     def output_json(self, completed):
         lines = [line for line in completed.stdout.splitlines() if line.strip().startswith('{')]
@@ -80,24 +83,46 @@ class TestPostBoot06Hermes(unittest.TestCase):
         return json.loads(lines[-1])
 
     def write_fake_gateway_package(self, base):
+        # A venv with Hermes installed must never be able to service a fixture
+        # import, even if the launcher returns while the child is still starting.
         package_root = Path(base) / 'pydeps'
+        check = subprocess.run(
+            [sys._base_executable, '-I', '-B', '-c',
+             "import importlib.util; assert importlib.util.find_spec('hermes_cli') is None"],
+            cwd=base, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(0, check.returncode, 'fixture needs a base interpreter without Hermes')
         package = package_root / 'hermes_cli'
         package.mkdir(parents=True)
         (package / '__init__.py').write_text('', encoding='utf-8')
         (package / 'main.py').write_text(textwrap.dedent('''
             import json
+            import msvcrt
             import os
+            import ctypes
             import time
 
             home = os.environ.get('HERMES_HOME')
             if not home:
                 raise SystemExit(2)
             os.makedirs(home, exist_ok=True)
+            if ctypes.windll.kernel32.GetConsoleWindow():
+                raise SystemExit(23)
+            with open(os.path.join(home, 'starts.log'), 'a', encoding='utf-8') as handle:
+                handle.write(str(os.getpid()) + '\\n')
+            print("gateway-start", flush=True)
+            if os.environ.get('FAKE_EXIT'):
+                raise SystemExit(17)
+            time.sleep(float(os.environ.get('FAKE_DELAY', '0')))
             record = {
                 'pid': os.getpid(),
                 'kind': 'hermes-gateway',
                 'argv': ['-m', 'hermes_cli.main', 'gateway', 'run'],
             }
+            lock = open(os.path.join(home, 'gateway.lock'), 'w+', encoding='utf-8')
+            json.dump(record, lock)
+            lock.flush()
+            lock.seek(1024 * 1024)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
             with open(os.path.join(home, 'gateway.pid'), 'w', encoding='utf-8') as handle:
                 json.dump(record, handle)
             with open(os.path.join(home, 'instances.log'), 'a', encoding='utf-8') as handle:
@@ -177,9 +202,13 @@ class TestPostBoot06Hermes(unittest.TestCase):
         task = service['scheduledTask']
         self.assertEqual('Hermes_Gateway', task['name'])
         self.assertEqual(r'%LOCALAPPDATA%\hermes\gateway-service\Hermes_Gateway.cmd', task['replaceWrapper'])
-        self.assertEqual(launcher['executable'], task['action']['execute'])
-        self.assertEqual('-m hermes_cli.main gateway run', task['action']['arguments'])
-        self.assertEqual(launcher['workingDirectory'], task['action']['workingDirectory'])
+        self.assertEqual('powershell.exe', task['action']['execute'])
+        self.assertEqual('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass '
+                         '-File "%PROJECT_ROOT%\\scripts\\post_boot_hermes_launch.ps1" -Headless',
+                         task['action']['arguments'])
+        self.assertEqual('%PROJECT_ROOT%', task['action']['workingDirectory'])
+        self.assertEqual('AWX-HermesEnsure', task['logonOwner'])
+        self.assertFalse(task['logonTriggerEnabled'])
         self.assertEqual('IgnoreNew', task['multipleInstances'])
         self.assertTrue(task['hidden'])
 
@@ -221,7 +250,9 @@ class TestPostBoot06Hermes(unittest.TestCase):
         self.assertIn("$gatewayArguments = @('-m', 'hermes_cli.main', 'gateway', 'run')", text)
         self.assertIn('Get-CimInstance -ClassName Win32_Process', text)
         self.assertIn('Test-GatewayCommandLine', text)
-        self.assertIn('-WindowStyle Hidden', text)
+        self.assertIn('-WindowStyle Hidden', load_json(MANIFEST)['services'][0]['scheduledTask']['action']['arguments'])
+        self.assertIn('subprocess.CREATE_NO_WINDOW', text)
+        self.assertIn('close_fds=True', text)
         self.assertIn('$env:HERMES_HOME = $HermesHome', text)
         self.assertIn("$env:PYTHONIOENCODING = 'utf-8'", text)
         self.assertIn("$env:HERMES_GATEWAY_DETACHED = '1'", text)
@@ -311,6 +342,123 @@ class TestPostBoot06Hermes(unittest.TestCase):
                 probe.kill()
 
     @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_delayed_pid_concurrent_launch_and_wrong_home(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, workdir = base / 'home', base / 'work'
+            home.mkdir()
+            workdir.mkdir()
+            env = {'PYTHONPATH': str(self.write_fake_gateway_package(base)), 'FAKE_DELAY': '3',
+                   'PYTHONNOUSERSITE': '1'}
+            args = self.launcher_args(sys._base_executable, home, workdir, base / 'venv')
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    runs = list(pool.map(lambda _: self.run_launcher(args, env), range(3)))
+                results = [self.output_json(run) for run in runs]
+                self.assertEqual([0]*3, [run.returncode for run in runs])
+                self.assertEqual(['LAUNCHED', 'REUSED', 'REUSED'], sorted(r['status'] for r in results))
+                owner = load_json(home / 'gateway.pid')['pid']
+                self.assertEqual({owner}, {r['pid'] for r in results})
+                self.assertEqual([str(owner)], (home / 'starts.log').read_text().splitlines())
+                other = base / 'other'
+                other.mkdir()
+                (other / 'gateway.pid').write_bytes((home / 'gateway.pid').read_bytes())
+                same_dir = self.launcher_args(sys._base_executable, other, workdir, base / 'venv')
+                for copied_lock in (False, True):
+                    if copied_lock:
+                        (other / 'gateway.lock').write_bytes((home / 'gateway.lock').read_bytes())
+                    status = self.output_json(self.run_launcher(['-DryRun'] + same_dir, env))
+                    self.assertEqual('hold-unverified-pid', status['action'])
+                    self.assertFalse(status['wouldLaunch'] or status['wouldReuse'])
+                elsewhere = self.launcher_args(sys._base_executable, other, base, base / 'venv')
+                wrong = self.output_json(self.run_launcher(['-DryRun'] + elsewhere, env))
+                self.assertFalse(wrong['wouldReuse'])
+                self.assertFalse(wrong['wouldLaunch'])
+                (home / 'gateway_state.json').write_text(json.dumps(
+                    {'pid': owner, 'gateway_state': 'starting'}))
+                reused = self.output_json(self.run_launcher(args, env))
+                self.assertEqual('starting', reused['gatewayState'])
+                self.assertFalse(reused['spawned'])
+            finally:
+                (home / 'stop').touch()
+                if (home / 'starts.log').exists():
+                    for pid in (home / 'starts.log').read_text().splitlines():
+                        wait_pid_exit(int(pid))
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_running_legacy_task_blocks_before_process_or_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / 'hermes'
+            command = (
+                f"$env:LOCALAPPDATA='{ps_quote(root)}';"
+                "function Get-ScheduledTask { [pscustomobject]@{ TaskName='Hermes_Gateway';"
+                "State='Running';Actions=[pscustomobject]@{Execute="
+                "'%s'}} };" % ps_quote(home / 'gateway-service' / 'Hermes_Gateway.cmd')
+            )
+            command += (f"& '{ps_quote(SCRIPT)}' -DryRun -HermesHome '{ps_quote(home)}' "
+                        f"-PythonwPath '{ps_quote(sys._base_executable)}' -WorkingDirectory '{ps_quote(root)}'")
+            run = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy',
+                                  'Bypass', '-Command', command], timeout=20, capture_output=True,
+                                 text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(0, run.returncode, run.stderr)
+            result = self.output_json(run)
+            self.assertEqual('legacy-task-in-flight', result['pidFileDetail'])
+            self.assertFalse(result['wouldLaunch'] or result['wouldReuse'])
+            self.assertFalse(home.exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_uv_windowless_child_with_pid_gap_and_wrapper_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home, work, venv = base / 'home', base / 'work', base / 'venv'
+            work.mkdir()
+            site = venv / 'Lib' / 'site-packages'
+            site.parent.mkdir(parents=True)
+            self.write_fake_gateway_package(base).rename(site)
+            runtime = Path(sys._base_executable).parent
+            (venv / 'pyvenv.cfg').write_text(f'home = {runtime}\nuv = test\n', encoding='utf-8')
+            args = self.launcher_args(venv / 'Scripts' / 'pythonw.exe', home, work, venv)
+            env = {'PYTHONNOUSERSITE': '1', 'PYTHONPATH': '', 'FAKE_EXIT': ''}
+            try:
+                result = self.output_json(self.run_launcher(args, env))
+                self.assertEqual('LAUNCHED', result['status'])
+                self.assertEqual(runtime / 'pythonw.exe', Path(result['executable']))
+                self.assertEqual(result['launchPid'], result['pid'])
+                (home / 'gateway.pid').unlink()
+                pending = self.output_json(self.run_launcher(['-DryRun'] + args, env))
+                self.assertEqual('hold-unverified-pid', pending['action'])
+                self.assertFalse(pending['wouldLaunch'])
+                self.assertEqual([str(result['pid'])], (home / 'starts.log').read_text().splitlines())
+            finally:
+                if home.exists():
+                    (home / 'stop').touch()
+                if (home / 'starts.log').exists():
+                    for pid in (home / 'starts.log').read_text().splitlines():
+                        wait_pid_exit(int(pid))
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
+    def test_early_exit_reported_and_stale_pid_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home = base / 'home'
+            home.mkdir()
+            (home / 'gateway.pid').write_text('2147483646')
+            env = {'PYTHONPATH': str(self.write_fake_gateway_package(base)), 'FAKE_EXIT': '1',
+                   'PYTHONNOUSERSITE': '1'}
+            args = self.launcher_args(sys._base_executable, home, base, base / 'venv')
+            run = self.run_launcher(args, env)
+            self.assertNotEqual(0, run.returncode)
+            result = self.output_json(run)
+            self.assertEqual('not-running', result['pidFileState'])
+            self.assertEqual('ERROR', result['status'])
+            self.assertEqual(17, result['exitCode'])
+            self.assertTrue(result['spawned'])
+            self.assertEqual(1, len((home / 'starts.log').read_text().splitlines()))
+            self.assertIn('gateway-start', Path(result['stdoutLog']).read_text())
+
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell behavioral tests require Windows')
     def test_live_matching_gateway_pid_is_reused_without_duplicate_spawn(self):
         gateway_pid = 0
         with tempfile.TemporaryDirectory() as tmp:
@@ -321,8 +469,8 @@ class TestPostBoot06Hermes(unittest.TestCase):
             home.mkdir()
             workdir.mkdir()
             package_root = self.write_fake_gateway_package(base)
-            env_extra = {'PYTHONPATH': str(package_root)}
-            args = self.launcher_args(sys.executable, home, workdir, virtualenv)
+            env_extra = {'PYTHONPATH': str(package_root), 'PYTHONNOUSERSITE': '1'}
+            args = self.launcher_args(sys._base_executable, home, workdir, virtualenv)
             try:
                 first = self.run_launcher(args, env_extra=env_extra)
                 self.assertEqual(0, first.returncode, first.stderr + first.stdout)

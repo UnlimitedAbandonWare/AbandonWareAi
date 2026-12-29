@@ -10,10 +10,14 @@ Detail split from `SKILL.md` (`demo1-devin-offload-orchestrator`) to stay within
 
 ## 4. Batched Polling (No Serial Per-Run Loops)
 
-- CLI: `python -B scripts/devin_offload_cli.py batch-status <rid...> [--watch]`; fleet: `python -B scripts/devin_fleet_orchestrate.py status --manifest m.json [--watch] [--delta]`.
-- MCP (`devin_sub` / `agy_fleet`): `devin_sub_wait(run_ids=[...], wait_mode="all", poll_sec=15)` + `devin_sub_results_batch(run_ids=[...])` (`summary_only=True` compact, ≤20 IDs/call) + `devin_sub_status(run_ids=[...], compact=True)`. On Antigravity, use `agy_fleet_pulse`, `agy_fleet_evidence`, and `agy_fleet_evidence_batch`. Never re-dispatch or model-swap queued/active IDs.
+- For `*.fleet-progress.json`, `python -B scripts/devin_fleet_orchestrate.py status --manifest var/job.fleet-progress.json --decision` reads a saved snapshot. Even `--watch` returns that snapshot. Only the authorized execution owner resumes `advance` below with the original plan and manifest. It can launch work. Legacy manifests support `status --manifest m.json --watch --delta`.
+- For known IDs choose one operation. Inspect with `devin_sub_status(run_ids=ids, compact=True)` or `python -B scripts/devin_offload_cli.py batch-status <rid...>`. To wait, use `devin_sub_wait_batch(run_ids=ids, mode="all")` and reuse its rows. Collect newly returned IDs with `devin_sub_results_batch(run_ids=ids, summary_only=True)` (≤20). On Antigravity use the corresponding `agy_fleet_pulse` or `agy_fleet_evidence_batch`. Reconcile missing IDs against the original registration. Never resend or switch models on uncertainty.
 
 ## 5. Collection, Finalize & Reallocate
+
+- Reconcile a held `existingRunId` before treating it as a bound `run_id`. If the compact return omits the reviewer or model, inspect that ID’s detailed receipt only.
+
+- Reuse matching acceptance or request [independent verification](fleet-commands.md) once. Bind task revision, original ID, observed route/model, owner, scope and input/result hashes. Distinguish registration, waiting, confirmed start, return and acceptance. Require `accepted=true`, `acceptanceStatus=PASS` and a distinct reviewer's evidence. Carry only unresolved checks, their owner and HOLD reason into the checkpoint.
 
 - Small path: `python -B scripts/devin_offload_cli.py collect-results <rid...> --out agg.json` (`--require-accepted`/`--require-terminal`).
 - Fleet: `python -B scripts/devin_fleet_orchestrate.py finalize --manifest m.json [--verify-chat] --rollup --sol-digest digest.md [--packet-out dir]` — releases terminal edit claims, collects SHA-256 evidence packets (`awx.sol-packet.v1`), and writes compact `.md`+`.json` SOL digests (`awx.sol-fleet-digest.v1`). Pass `--verify-chat` only when primary `/chat` deploy+verify is required.

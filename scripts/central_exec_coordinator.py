@@ -23,6 +23,7 @@ import re
 import stat
 import sys
 import time
+import threading
 from contextlib import contextmanager
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -247,6 +248,9 @@ class Store:
         self.dir = Path(path)
         self.state_path = self.dir / "state.json"
         self.lock_path = self.dir / "state.lock"
+        self.backup_path = self.dir / "state.json.bak"
+        self.digest_path = self.dir / "state.json.sha256"
+        self._lock_state = threading.local()
 
     @contextmanager
     def mutex(self, *, blocking=True, read_only=False):
@@ -289,9 +293,11 @@ class Store:
                 except BlockingIOError:
                     raise CoordError("state-lock-busy", 3) from None
                 locked = True
+            self._lock_state.writer = not read_only
             yield
         finally:
             if locked:
+                self._lock_state.writer = False
                 try:
                     handle.seek(0)
                     if os.name == "nt":
@@ -304,26 +310,91 @@ class Store:
                     pass  # unlock failure is harmless; handle still closes
             handle.close()
 
-    def load(self):
-        if not self.state_path.is_file():
-            return {"schemaVersion": SCHEMA, "claims": [],
-                    "verifyQueue": [], "portAuth": None}
-        try:
-            doc = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (ValueError, OSError) as exc:
-            raise CoordError(f"state-corrupt:{exc.__class__.__name__}")
-        for key, default in (("claims", []), ("verifyQueue", []),
-                             ("portAuth", None)):
-            doc.setdefault(key, default)
+    @staticmethod
+    def _decode(data, *, recovery=False):
+        doc = json.loads(data.decode("utf-8-sig"))
+        if isinstance(doc, dict) and doc.get("schemaVersion", SCHEMA) != SCHEMA:
+            raise CoordError("state-corrupt:unsupported-schema")
+        if (not isinstance(doc, dict) or "claims" not in doc
+                or (recovery and (doc.get("schemaVersion") != SCHEMA
+                                  or "verifyQueue" not in doc or "portAuth" not in doc))):
+            raise ValueError("invalid-state")
+        doc.setdefault("verifyQueue", [])
+        doc.setdefault("portAuth", None)
+        for key in ("claims", "verifyQueue"):
+            if not isinstance(doc[key], list) or not all(isinstance(row, dict) for row in doc[key]):
+                raise ValueError("invalid-entries")
+        if doc["portAuth"] is not None and not isinstance(doc["portAuth"], dict):
+            raise ValueError("invalid-authority")
         return doc
+
+    @staticmethod
+    def _read(path):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise CoordError("state-corrupt:unsafe-file")
+        return path.read_bytes()
+
+    def _atomic(self, path, data, *, commit=False):
+        tmp = self.dir / (path.name + ".tmp." + str(os.getpid()) + "." + os.urandom(8).hex())
+        try:
+            tmp.write_text(data.decode("utf-8"), encoding="utf-8", newline="")
+            with tmp.open("r+b") as handle:
+                os.fsync(handle.fileno())
+            if commit:
+                # Fence an old mirror before committing a new generation. A crash
+                # in the middle must not bring a released claim back to life.
+                self._atomic(self.digest_path, hashlib.sha256(data).hexdigest().encode("ascii"))
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def load(self):
+        try:
+            try:
+                return self._decode(self._read(self.state_path))
+            except FileNotFoundError:
+                if not self.digest_path.exists() and not self.backup_path.exists():
+                    return {"schemaVersion": SCHEMA, "claims": [], "verifyQueue": [], "portAuth": None}
+            except ValueError:
+                pass
+            data = self._read(self.backup_path)
+            if hashlib.sha256(data).hexdigest().encode("ascii") != self._read(self.digest_path):
+                raise CoordError("state-corrupt:backup-generation")
+            doc = self._decode(data, recovery=True)
+            # Status and dry-run callers may inspect the verified copy only.
+            if getattr(self._lock_state, "writer", False):
+                self._atomic(self.state_path, data)
+            return doc
+        except (ValueError, OSError) as exc:
+            raise CoordError(f"state-corrupt:{exc.__class__.__name__}") from exc
+
+    def seed_backup(self):
+        """Initialize a pre-upgrade store without changing the selected state."""
+        with self.mutex():
+            data = self._read(self.state_path)
+            self._decode(data, recovery=True)
+            self._atomic(self.digest_path, hashlib.sha256(data).hexdigest().encode("ascii"))
+            self._atomic(self.backup_path, data)
 
     def save(self, doc):
         doc["schemaVersion"] = SCHEMA
         doc["updatedAt"] = utc_now().isoformat()
-        tmp = self.dir / (f"state.json.tmp.{os.getpid()}")
-        tmp.write_text(json.dumps(doc, ensure_ascii=True, indent=1) + "\n",
-                       encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        data = (json.dumps(doc, ensure_ascii=True, indent=1) + "\n").encode("utf-8")
+        self._decode(data, recovery=True)
+        # Normal writers have loaded and repaired under the same mutex. A raw
+        # save over corrupt bytes must leave the last good backup untouched.
+        mirror = True
+        try:
+            self._decode(self._read(self.state_path))
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            mirror = False
+        self._atomic(self.state_path, data, commit=True)
+        if mirror:
+            self._atomic(self.backup_path, data)
 
 
 def reap_stale(doc, now=None, run_lookup=None, *, retain_claim=None):
@@ -888,6 +959,8 @@ def cmd_acquire_port_auth(store, args):
                 store.save(doc)
             return {"status": "conflict", "reason": "port-auth-held",
                     "holder": auth}, 7
+        if auth and auth.get("rolloutTickets"):
+            return {"status": "conflict", "reason": "ticket-in-rollout"}, 7
         doc["portAuth"] = _entry(worker, pid, args.ttl_sec, now)
         doc["portAuth"]["role"] = role
         doc["portAuth"]["fenceWriters"] = args.fence_writers
@@ -928,6 +1001,24 @@ def cmd_check_role(store, args):
     return body, 0 if allowed else 3
 
 
+def reserve_rollout_tickets(store, worker, tickets):
+    """Commit point for cancellation. Reserve only the still-pending images through port release."""
+    wanted = {row["id"] for row in tickets}
+    with store.mutex():
+        doc = store.load()
+        reap_stale(doc)
+        auth = doc.get("portAuth") or {}
+        if (not wanted or auth.get("worker") != worker or auth.get("pid") != os.getpid()
+                or not auth.get("fenceWriters") or auth.get("rolloutTickets")):
+            return False
+        live = [t for t in doc["verifyQueue"] if t["id"] in wanted and t["state"] == "pending"]
+        if live != tickets or len(live) != len(wanted):
+            return False
+        auth["rolloutTickets"] = sorted(wanted)
+        store.save(doc)
+        return True
+
+
 def cmd_resolve_verify(store, args):
     role = str(args.role or "worker")
     if role != "coordinator":
@@ -943,6 +1034,11 @@ def cmd_resolve_verify(store, args):
         reap_stale(doc, now)
         if args.worker and (doc.get("portAuth") or {}).get("worker") != args.worker:
             return {"status": "denied", "reason": "not-port-auth-holder"}, 3
+        auth = doc.get("portAuth") or {}
+        held = set(auth.get("rolloutTickets", ()))
+        if held and (not ticket_ids or held & ticket_ids) and not (
+                args.worker == auth.get("worker") == cycle_id and verdict == "verified" and ticket_ids == held):
+            return {"status": "denied", "reason": "ticket-in-rollout"}, 3
         for t in doc["verifyQueue"]:
             if t.get("state") != "pending":
                 continue
@@ -975,6 +1071,8 @@ def cmd_reconcile_verify(store, args):
         reaped = reap_stale(doc, now)
         if args.worker and (doc.get("portAuth") or {}).get("worker") != args.worker:
             return {"status": "denied", "reason": "not-port-auth-holder"}, 3
+        if old_id in (doc.get("portAuth") or {}).get("rolloutTickets", ()):
+            return {"status": "denied", "reason": "ticket-in-rollout"}, 3
         old_t = next((t for t in doc["verifyQueue"] if t.get("id") == old_id), None)
         if old_t is None:
             return {"status": "denied", "reason": "ticket-not-found"}, 3
@@ -1324,13 +1422,7 @@ def inspect_claim_liveness(entry, *, now, pid_alive_fn=None, run_lookup=None):
 
 
 def _inspection_state(store):
-    try:
-        doc = json.loads(store.state_path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(doc, dict) or not isinstance(doc.get("claims", []), list):
-        raise CoordError("state-corrupt:invalid-shape")
-    return doc
+    return store.load()
 
 
 def inspect_and_reap_stale(store, *, verify_runs=False, fleet_dir=None, dry_run=False,

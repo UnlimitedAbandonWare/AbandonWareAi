@@ -168,6 +168,17 @@ class WindowlessTest(unittest.TestCase):
         self.assertEqual(len(err), 0 if no_streams else 100000)
         return data, hashlib.sha256(out).digest(), hashlib.sha256(err).digest()
 
+    def test_logon_command_only_accepts_named_owner(self):
+        for name, (script, flags) in runtime.LOGON_JOBS.items():
+            (self.scripts / script).touch()
+            argv = runtime.logon_command(name)
+            self.assertEqual(Path(argv[0]).name.lower(), "powershell.exe")
+            self.assertEqual(argv[argv.index("-File") + 1:], [str(self.scripts / script), *flags])
+            self.assertEqual(argv[argv.index("-WindowStyle") + 1], "Hidden")
+            self.assertIn("-NonInteractive", argv)
+            self.assertEqual(runtime.main([name, "extra"]), 126)
+        self.assertEqual(runtime.main(["arbitrary.ps1"]), 126)
+
     def test_refresh_jobs(self):
         self.compare("AWX-Chat-Source-Refresh", (0, 1, 2))
         self.compare("AWX-Preview-Refresh", (0, 2))

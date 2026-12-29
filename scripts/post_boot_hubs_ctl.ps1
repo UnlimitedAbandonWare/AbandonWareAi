@@ -1218,6 +1218,22 @@ function Get-HubLaunchPresence([object]$Hub, [object]$Health) {
         $unverified = @($owners | Where-Object { $_ -notin $launcher.processIds }).Count -gt 0
         if ($unverified) { return @{ healthy = $false; running = $false; blocked = $true; detail = 'listener-owner-unverified' } }
         $healthy = [bool]$Health.healthy -and ($Health.kind -ne 'http' -or $owners.Count -gt 0)
+        # S4U startup may still be queued or invisible in this logon session.
+        # A second launcher here would race the boot owner before it binds.
+        $taskName = [string](Get-ObjectProperty $Hub 'taskName')
+        $arguments = [string](Get-ObjectProperty (Get-ObjectProperty $Hub 'launcher') 'arguments')
+        $scriptPattern = '(?:^|\s)-File\s+"?([^"]+\.ps1)"?(?:\s|$)'
+        if ($Ensure -and -not $healthy -and -not $launcher.running -and $taskName -in 'MemHub','MemHubWaveRunner' -and
+                $arguments -match $scriptPattern) {
+            $launchScript = $Matches[1]
+            $active = @(Get-ScheduledTask -TaskPath '\' -TaskName ($taskName + '*') -ErrorAction Stop | Where-Object {
+                $_.TaskName -eq $taskName -and $_.State -in 'Queued','Running' -and
+                    $_.Actions[0].Arguments -match $scriptPattern -and $Matches[1] -eq $launchScript
+            })
+            if ($active.Count -gt 0) {
+                return @{ healthy = $false; running = $true; blocked = $false; detail = 'scheduled owner queued or running' }
+            }
+        }
         return @{ healthy = $healthy; running = [bool]$launcher.running; blocked = $false; detail = 'verified launcher or listener process already present' }
     } catch {
         return @{ healthy = $false; running = $false; blocked = $true; detail = 'listener-or-process-inspection-failed' }

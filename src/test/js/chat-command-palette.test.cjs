@@ -397,6 +397,25 @@ test("view transitions run only when available and not reduced-motion", () => {
   assert.equal(withViewTransition({ document: doc, window: win }, () => "fallback"), "fallback");
 });
 
+test("only executable search modes are offered and disabled options stay inert", () => {
+  const doc = createDocument();
+  const modes = () => buildDefaultCommands({ document: doc }).filter(c => c.id.startsWith("search-"));
+  assert.deepEqual(modes(), []);
+  const select = appendControl(doc, "searchModeSelect", "select");
+  assert.deepEqual(modes(), []);
+  const option = doc.createElement("option");
+  option.value = "OFF";
+  select.appendChild(option);
+  assert.deepEqual(modes().map(c => c.id), ["search-off"]);
+  const off = modes()[0];
+  option.disabled = true;
+  assert.deepEqual(modes(), []);
+  assert.equal(off.run(), false);
+  option.disabled = false;
+  select.disabled = true;
+  assert.deepEqual(modes(), []);
+});
+
 test("default commands activate existing chat hooks and search state", () => {
   const doc = createDocument();
   const win = doc.defaultView;
@@ -506,6 +525,58 @@ test("palette opens with Ctrl+K, filters commands and Enter executes the active 
   assert.equal(palette.isOpen(), false);
   palette.destroy();
   assert.equal(doc.body.querySelector("[data-chat-command-palette]"), null);
+});
+
+test("menu opens the palette, skips IME Enter, restores focus and unbinds", () => {
+  const doc = createDocument();
+  const trigger = appendControl(doc, "commandPaletteTrigger");
+  const composer = appendControl(doc, "messageInput", "textarea");
+  const palette = createCommandPalette(doc, { window: doc.defaultView });
+  trigger.click();
+  assert.equal(palette.isOpen(), true);
+  palette.setQuery("focus");
+  palette.input.dispatchEvent(keyEvent(doc, "Enter", { isComposing: true }));
+  assert.equal(palette.isOpen(), true);
+  doc.dispatchEvent(keyEvent(doc, "Escape"));
+  assert.equal(doc.activeElement, composer);
+  palette.destroy();
+  trigger.click();
+  assert.equal(palette.isOpen(), false);
+});
+
+test("palette uses the enabled chat strategy and the normal request snapshot", () => {
+  const html = readFileSync(resolve(assets, "../templates/chat-ui.html"), "utf8");
+  const js = readFileSync(resolve(assets, "js/chat.js"), "utf8");
+  const select = html.match(/<select id="executionModeSelect"[^>]*>([\s\S]*?)<\/select>/);
+  assert.ok(select);
+  const snapshot = js.slice(js.indexOf("function snapshotChatSubmission("), js.indexOf("async function sendMessageUnlocked("));
+  const submit = new Function("dom", "modelSelectionPayload", snapshot + "\nreturn snapshotChatSubmission('draft');");
+  const doc = createDocument();
+  const control = appendControl(doc, "executionModeSelect", "select");
+  for (const [, value, label] of select[1].matchAll(/<option value="([^"]+)"[^>]*>([^<]+)</g)) {
+    const option = doc.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    control.appendChild(option);
+  }
+  control.disabled = true;
+  const palette = createCommandPalette(doc, { window: doc.defaultView });
+  const modes = () => palette.visibleCommands().filter(cmd => cmd.id.startsWith("strategy-"));
+  assert.deepEqual(modes(), []);
+  control.disabled = false;
+  palette.open();
+  let changes = 0;
+  control.addEventListener("change", () => { changes++; });
+  assert.deepEqual(modes().map(c => c.id), ["strategy-auto", "strategy-strike", "strategy-self_ask"]);
+  for (const cmd of modes()) {
+    assert.equal(cmd.run(), true);
+    const payload = submit({ executionMode: control }, () => ({}));
+    assert.equal(payload.executionMode, cmd.id.slice(9).toUpperCase());
+    assert.equal(payload.searchMode, undefined);
+    assert.equal(payload.useWebSearch, undefined);
+  }
+  assert.equal(changes, 3);
+  palette.destroy();
 });
 
 test("drop-in source is dependency-free and initializes on DOMContentLoaded without HTML injection", () => {

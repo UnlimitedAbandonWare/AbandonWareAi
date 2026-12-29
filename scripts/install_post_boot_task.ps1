@@ -204,6 +204,26 @@ function Get-DevinSubLogonPlan([string]$TaskUser, [bool]$IsDryRun) {
     }
 }
 
+function Get-PbtGuiAction([string]$ProjectRoot, [string]$Name, [string]$Child) {
+    # Use the same PE, venv and reparse checks as the scheduled entry point.
+    $entry = Join-Path $PSScriptRoot 'windowless_task.py'
+    $venv = Join-Path $env:LOCALAPPDATA 'hermes\hermes-agent\venv'
+    $expected = Join-Path $venv 'Scripts\pythonw.exe'
+    if ($Child -ine $expected -or $ProjectRoot -ine (Split-Path -Parent $PSScriptRoot) -or
+        -not (Test-Path -LiteralPath (Join-Path $venv 'pyvenv.cfg') -PathType Leaf)) { return }
+    $probe = 'import json,runpy,sys; w=runpy.run_path(sys.argv[1]); print(json.dumps([str(p) for p in w[''interpreters'']()]))'
+    $result = & python.exe -I -S -B -c $probe $entry
+    if ($LASTEXITCODE -ne 0) { throw 'windowless-interpreter-check-failed' }
+    $pair = ConvertFrom-Json -InputObject $result
+    if ($pair.Count -ne 2 -or $pair[1] -ine $expected) { throw 'windowless-child-mismatch' }
+    if ($Name -eq 'AWX-PostBootRecovery') {
+        $arguments = '-I -S -B "{0}" "{1}" -B "{2}" --watchdog-tick' -f $entry, $expected, (Join-Path $PSScriptRoot 'post_boot_recover.py')
+    } elseif ($Name -eq 'AWX-RuleBreakerEnsure') {
+        $arguments = '-I -S -B "{0}" AWX-RuleBreakerEnsure' -f $entry
+    } else { throw 'windowless-job-unsupported' }
+    return [ordered]@{ execute = $pair[0]; arguments = $arguments; workingDirectory = $ProjectRoot; usesPythonwNoConsole = $true }
+}
+
 function New-PostBootTaskPlan {
     param(
         [string]$Mode,
@@ -220,6 +240,11 @@ function New-PostBootTaskPlan {
     $actionArguments = '-B "{0}"' -f $actionScript
     if ($IncludeWatchdogTrigger) {
         $actionArguments = '{0} --watchdog-tick' -f $actionArguments
+    }
+    $gui = $null
+    if ($IncludeWatchdogTrigger -and $Name -eq 'AWX-PostBootRecovery') {
+        $gui = Get-PbtGuiAction $ProjectRoot $Name $Pythonw
+        if ($gui) { $Pythonw = $gui.execute; $actionArguments = $gui.arguments }
     }
     # Plan construction must work even when the scheduler CIM provider is unavailable.
     $existing = $null
@@ -241,7 +266,7 @@ function New-PostBootTaskPlan {
             execute = $Pythonw
             arguments = $actionArguments
             workingDirectory = $ProjectRoot
-            usesPythonwNoConsole = ([IO.Path]::GetFileName($Pythonw).Equals('pythonw.exe', [System.StringComparison]::OrdinalIgnoreCase))
+            usesPythonwNoConsole = ($null -ne $gui)
         }
         trigger = [ordered]@{
             type = 'AtLogOn'
@@ -769,7 +794,13 @@ function Get-PbtTaskAuditRow([object]$Spec, [object]$Snapshot, [string]$ProjectR
     }
     if ($name -eq 'AWX-PostBootRecovery') {
         $watchdogTriggers = @($enabledTriggers | Where-Object { $_.type -eq 'TimeTrigger' -and $_.repetitionInterval -eq 'PT5M' })
+        $gui = $null
+        if (@($actions | Where-Object { $_.arguments -like '-I -S -B *' }).Count) {
+            $gui = Get-PbtGuiAction $ProjectRoot $name (Resolve-PythonwPath '')
+        }
         $watchdogActions = @($actions | Where-Object {
+            ($gui -and $_.execute -ieq $gui.execute -and $_.arguments -ceq $gui.arguments -and
+                $_.workingDirectory -ieq $ProjectRoot) -or
             $_.arguments -match '^(?i)\s*-B\s+(?:"[^"]+"|\S+)\s+--watchdog-tick(?:\s|$)'
         })
         if ($watchdogTriggers.Count -eq 0 -or $watchdogActions.Count -eq 0) {
@@ -1375,6 +1406,18 @@ function Invoke-PbtAuditRollback([string]$ProjectRoot, [string]$RequestedBackupR
     }
 }
 
+function Test-PbtSameIdentity([string]$Actual, [string]$Expected) {
+    if (-not $Actual.Trim() -or -not $Expected.Trim()) { return $false }
+    if ($Actual -eq $Expected) { return $true }
+    try {
+        $ids = foreach ($name in @($Actual, $Expected)) {
+            if ($name -match '^S-1-') { [Security.Principal.SecurityIdentifier]::new($name).Value }
+            else { [Security.Principal.NTAccount]::new($name).Translate([Security.Principal.SecurityIdentifier]).Value }
+        }
+        return ($ids.Count -eq 2 -and $ids[0] -eq $ids[1])
+    } catch { return $false }
+}
+
 function New-RuleBreakerPlan([string]$ProjectRoot, [string]$TaskUser, [bool]$IsDryRun) {
     $name = 'AWX-RuleBreakerEnsure'
     $launcher = Join-Path $ProjectRoot 'scripts\post_boot_rule_breaker.ps1'
@@ -1398,9 +1441,14 @@ function New-RuleBreakerPlan([string]$ProjectRoot, [string]$TaskUser, [bool]$IsD
         trigger = [ordered]@{ type = 'AtLogOn'; user = $TaskUser; delay = 'PT25S' }
         alreadySatisfied = $false
     }
+    $gui = Get-PbtGuiAction $ProjectRoot $name (Resolve-PythonwPath '')
+    if ($gui) { $plan.action = $gui }
     if ($null -ne $existing) {
         $plan.alreadySatisfied = (@(Test-RegisteredTaskReadback $existing $plan).Count -eq 0 -and
-            $existing.Settings.Enabled -and [string]$existing.Principal.UserId -eq $TaskUser -and
+            $existing.Settings.Enabled -and $existing.Triggers[0].Enabled -and
+            (Test-PbtSameIdentity $existing.Principal.UserId $TaskUser) -and
+            (Test-PbtSameIdentity $existing.Triggers[0].UserId $TaskUser) -and
+            [string]$existing.Principal.LogonType -eq 'Interactive' -and
             [string]$existing.Principal.RunLevel -eq 'Limited')
     }
     return $plan
@@ -1488,7 +1536,7 @@ function Invoke-PostBootInstaller {
         throw "antigravity-task-registration-refused: $TaskName"
     }
     $backupPath = Save-ExistingTaskBackup -Name $TaskName -ProjectRoot $rootPath
-    $action = New-ScheduledTaskAction -Execute $pythonw -Argument ([string]$plan.action.arguments) -WorkingDirectory $rootPath
+    $action = New-ScheduledTaskAction -Execute $plan.action.execute -Argument ([string]$plan.action.arguments) -WorkingDirectory $rootPath
     $triggers = @(New-PostBootTriggerSet -TaskUser $taskUser -IncludeWatchdogTrigger $watchdogEnabled)
     $settings = New-ScheduledTaskSettingsSet -Hidden `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `

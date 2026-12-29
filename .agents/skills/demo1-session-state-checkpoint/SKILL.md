@@ -81,8 +81,8 @@ External compressors/backends stay OFF: no provider, DB, daemon, API key or netw
 
 ## Resuming in a fresh session
 
-1. Read `<taskDir>/state.md` first, then compare the latest actual user instruction.
-   Run the state check above; a mismatch is evidence needed, never silent resume.
+1. For a direct development resume, follow the project [AGENTS.md](../../../AGENTS.md) lookup once. Use `python -B scripts/memsync.py print --agent codex --task <id> --current-only` or, without an ID, replace `--task <id>` with `--resume-development`. Reuse an already verified current selection. On HOLD seek task-specific evidence. Never choose by recency or launch work from a status query.
+   Compare the selected `<taskDir>/state.md`, current instruction and revision with the [compaction card](../demo1-codex-context-compaction/SKILL.md). Run the state check above. Restore only matching scope, authorization, owner, source/candidate hashes and accepted run IDs. Carry unresolved failures and HOLD reasons forward. Resume at the first affected or unfinished check. A mismatch needs reconciliation.
 2. `python -B scripts/checkpoint_doctor.py --run <cycle>` for in-flight
    checkpoint state.
 3. `work_journal.py list --active` + lease `status` before any write —

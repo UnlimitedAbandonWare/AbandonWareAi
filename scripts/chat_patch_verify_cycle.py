@@ -186,6 +186,8 @@ def detect_role(env, override):
     return 'coordinator'
 
 def candidate_role_rejection(cfg, role):
+    if cfg.get('design_ticket') and role != 'coordinator':
+        return 'design-ticket-requires-coordinator'
     if cfg.get('audited_candidate') and role != 'coordinator':
         return 'audited-candidate-requires-coordinator'
     if (cfg.get('prepare_only') or cfg.get('promote_prepared')) and role != 'coordinator':
@@ -240,6 +242,44 @@ def invalid_test_selectors(tests):
     return [selector for selector in tests if not SELECTOR_RE.fullmatch(selector)]
 
 
+def bind_design_ticket(ctx):
+    from chat_static_release import StaticReleaseError, ticket_intent, postimages, plain
+    from vibe_chat_autorefresh import is_manual_stop_active, snapshot_digest
+    cfg = ctx['cfg']
+    root = cfg['root']
+    runtime = root / 'run/g2-runtime'
+    try:
+        if is_manual_stop_active(root):
+            fail(ctx, 'preflight', 'manual-stop-active')
+        if (runtime / 'access-boundary.json').exists():
+            fail(ctx, 'preflight', 'access-boundary')
+        tx = read_json(plain(root, runtime / 'transaction.json'))
+        selected = read_json(plain(root, runtime / 'current.json'))
+        if (tx.get('phase') not in ('complete', 'rolled-back') or not tx.get('release')
+                or tx['release'] != selected['release'] or tx.get('pid') != selected['pid']):
+            fail(ctx, 'preflight', 'runtime-recovery-pending')
+        state = root / 'var/chat-vibe-refresh/automatic/state.json'
+        if state.exists():
+            refresh = json.loads(plain(root, state).read_text(encoding='utf-8-sig'))
+            if refresh.get('target') != 'main' or not isinstance(refresh.get('baseline'), dict):
+                fail(ctx, 'preflight', 'design-refresh-state-invalid')
+            pin = refresh.get('pinnedRelease')
+            if (refresh.get('pendingAttempt') is not None or ('pinnedRelease' in refresh and
+                    (not isinstance(pin, dict) or pin.get('phase') not in ('passed', 'failed')))):
+                fail(ctx, 'preflight', 'main-release-intent-already-active')
+        doc, rc = coord(ctx, 'status', '--compact', '--read-only')
+        matches = [t for t in doc.get('verifyQueue', ()) if t.get('id') == cfg['design_ticket']]
+        if rc or len(matches) != 1:
+            fail(ctx, 'preflight', 'design-ticket-unavailable')
+        intent = ticket_intent(root, matches[0], cfg['expected_incumbent_sha256'])
+        cfg.update(static_overlay=intent, tickets=[cfg['design_ticket']],
+                   expected_packaged_sha=snapshot_digest(postimages(intent)))
+    except StaticReleaseError as error:
+        fail(ctx, 'preflight', str(error))
+    except (BadZipFile, KeyError, TypeError, OSError, ValueError, AttributeError) as error:
+        fail(ctx, 'preflight', 'design-evidence-unavailable', type(error).__name__)
+
+
 def step_preflight(ctx):
     cfg = ctx['cfg']
     bad = invalid_test_selectors(cfg['tests'])
@@ -251,6 +291,8 @@ def step_preflight(ctx):
     rejection = candidate_role_rejection(cfg, ctx['role'])
     if rejection:
         fail(ctx, 'preflight', rejection)
+    if cfg.get('design_ticket'):
+        bind_design_ticket(ctx)
     if cfg.get('scoped_chat_js') or cfg.get('promote_prepared'):
         from chat_static_release import plain
         try:
@@ -269,12 +311,12 @@ def step_preflight(ctx):
         except (OSError, RuntimeError, TypeError, AttributeError, ValueError, KeyError) as error:
             fail(ctx, 'preflight', 'prepared-candidate-evidence-invalid', type(error).__name__)
     if intent := cfg.get('static_overlay'):
-        from chat_static_release import StaticReleaseError, validate_intent
+        from chat_static_release import StaticReleaseError, validate_intent, postimages
         try:
             validate_intent(intent)
         except StaticReleaseError as error:
             fail(ctx, 'preflight', str(error))
-        expected = hashlib.sha256(json.dumps({intent['path']: intent['after']}, sort_keys=True).encode()).hexdigest()
+        expected = hashlib.sha256(json.dumps(postimages(intent), sort_keys=True).encode()).hexdigest()
         if (cfg['target'] != 'main' or ctx['role'] != 'coordinator' or cfg['verify_only']
                 or cfg.get('audited_candidate') or cfg.get('expected_packaged_sha') != expected
                 or cfg.get('expected_incumbent_sha256') != intent['baseJarSha256']):
@@ -388,7 +430,8 @@ def rollout_fence_paths(ctx):
     if scope := ctx.get('js_scope'):
         return (*AUDITED_DEPLOY_PATHS, *scope['inputs'], scope['bundle'])
     if intent := ctx.get('cfg', {}).get('static_overlay'):
-        return (*AUDITED_DEPLOY_PATHS, intent['path'])
+        from chat_static_release import postimages
+        return (*AUDITED_DEPLOY_PATHS, *postimages(intent))
     if build := ctx.get('audited_build'):
         if build.get('classOverlay'):
             return audited_fence_paths(build)
@@ -426,7 +469,8 @@ def conflicting_writer(ctx, claim):
 def step_writer_check(ctx):
     doc = writer_check(ctx, 'writer-check')
     selected = ctx['cfg'].get('tickets')
-    ctx['verify_tickets'] = ([] if ctx['cfg']['target'] != 'main' or ctx.get('audited_build') else [
+    ctx['verify_tickets'] = ([] if ctx['cfg']['target'] != 'main'
+                             or (ctx.get('audited_build') and not selected) else [
         ticket for ticket in doc.get('verifyQueue', ())
         if ticket.get('state') == 'pending' and (selected is None or ticket['id'] in selected)])
     mark(ctx, 'writer-check', 'PASS', evidence={'verifyPending': len(ctx['verify_tickets']),
@@ -434,6 +478,7 @@ def step_writer_check(ctx):
 
 
 def matching_verify_tickets(ctx):
+    from chat_static_release import postimages
     from central_exec_coordinator import canon, CoordError, has_completed_edit_binding
     from vibe_chat_autorefresh import scoped_postimages
     root = ctx['cfg']['root']
@@ -441,8 +486,19 @@ def matching_verify_tickets(ctx):
     for ticket in ctx['verify_tickets']:
         images = ticket.get('postimages')
         intent = ctx['cfg'].get('static_overlay')
-        if intent and images != {intent['path']: intent['after']}:
+        if intent and images != postimages(intent):
             continue
+        if build := ctx.get('audited_build'):
+            overlay = build.get('classOverlay') or {}
+            sources = overlay.get('sourcePaths') or [overlay.get('sourcePath')]
+            if (not isinstance(images, dict) or not images or not all(sources)
+                    or not has_completed_edit_binding(ticket)
+                    or ticket['completion']['taskId'] != build['handoff']
+                    or ticket.get('paths') != sorted(images)
+                    or sorted(source.lower() for source in sources) != sorted(images)
+                    or images != build['handoffPostimages']
+                    or overlay.get('compiledSources') != images):
+                continue
         try:
             if images is None or (isinstance(images, dict) and images and has_completed_edit_binding(ticket)
                     and all(path == canon(path) for path in images)
@@ -466,10 +522,11 @@ def freeze_rollout_sources(ctx):
         paths = overlay.get('sourcePaths') or [overlay['sourcePath']]
         postimages = ctx['audited_build']['handoffPostimages']
         targets = [{'path': source, 'sha256': postimages[source.lower()]} for source in paths]
+    elif intent:
+        from chat_static_release import postimages
+        targets = [{'path': name, 'sha256': image} for name, image in postimages(intent).items()]
     else:
-        anchor = intent['path'] if intent else 'build.gradle.kts'
-        sha = intent['after'] if intent else sha256_file(cfg['root'] / anchor)
-        targets = [{'path': anchor, 'sha256': sha}]
+        targets = [{'path': 'build.gradle.kts', 'sha256': sha256_file(cfg['root'] / 'build.gradle.kts')}]
     target_paths = {row['path'].lower() for row in targets}
     reserves = [name for name in rollout_fence_paths(ctx) if name.lower() not in target_paths]
     save_json(path, {'targets': targets,
@@ -494,9 +551,39 @@ def freeze_rollout_sources(ctx):
         if rc != 0:
             mark(ctx, 'rollout-lease-release', 'FAIL', 'rollout-source-lease-release-failed')
 
+DESKTOP_BUILD_BASE = Path('D:/auto/build')
+
+
+def cycle_build_root(root, base):
+    identity = os.environ.get('COMPUTERNAME', '') + '\0' + os.path.normcase(str(root))
+    return base / ('cycle-' + hashlib.sha256(identity.encode()).hexdigest()[:16])
+
+
+def recorded_desktop_jar(root, jar, expected):
+    """Trust only this checkout's exact Gradle output with a matching local receipt."""
+    from chat_static_release import plain
+    base = cycle_build_root(root, DESKTOP_BUILD_BASE)
+    try:
+        run, project, folder, name = jar.relative_to(base).parts
+        if (not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', run) or (project, folder) != ('root', 'libs')
+                or not name.endswith('.jar') or ':' in name or name.endswith('-plain.jar')):
+            return False
+        receipt = root / 'var/chat-vibe-refresh/cycles' / run / 'build.json'
+        for path in (jar, receipt):
+            if plain(Path(path.anchor), path).stat().st_nlink != 1:
+                return False
+        doc = read_json(receipt)
+        return (_completed_build(doc) and doc.get('buildId') == run and doc.get('sha256') == expected
+                and doc.get('jar') == str(jar) and doc.get('testIdentitySchema') == 1
+                and bool(doc.get('selectors')) and doc['selectors'] == doc.get('observedSelectors'))
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
 def gradlew_argv(cfg):
     argv = ['cmd.exe', '/d', '/c', 'gradlew.bat', '--offline', '--no-daemon',
             '--max-workers=2', '-Pawx.splitBuildOutputs=true',
+            '-Pawx.buildRootDir=' + (str(cfg['build_root']) if cfg.get('external_build') else ''),
             '-Pawx.buildHostId=' + cfg['cycle_id'], '--init-script',
             str(cfg['root'] / 'scripts/chat_verify_test_identity.gradle'), ':test']
     for selector in cfg['selectors']:
@@ -574,15 +661,20 @@ def reuse_prior_build(ctx, source):
     for path in sorted(cycles.glob('*/build.json'),
                        key=lambda p: p.stat().st_mtime, reverse=True):
         doc = read_json(path)
-        if not _completed_build(doc):
+        # A scoped archive can share the checkout fingerprint with a full build.
+        if not _completed_build(doc) or any(k in doc for k in ('scopedChatJs', 'classOverlay', 'staticOverlay')):
             continue
         jar = Path(str(doc.get('jar') or ''))
         src_sha, pkg_sha, head = source
         if (doc.get('sourceSha256'), doc.get('packagedDigestsSha256')) != (src_sha, pkg_sha):
             continue
-        selectors = list(ctx['cfg']['selectors'])
-        if (doc.get('testIdentitySchema') != 1 or doc.get('selectors') != selectors
-                or doc.get('observedSelectors') != selectors):
+        # Gradle --tests filters form a set. Keep the original proof and require
+        # every recorded selector to have run, even when only argument order changed.
+        selectors = doc.get('selectors')
+        if (doc.get('testIdentitySchema') != 1 or not isinstance(selectors, list)
+                or not selectors or not all(isinstance(item, str) for item in selectors)
+                or doc.get('observedSelectors') != selectors
+                or sorted(selectors) != sorted(ctx['cfg']['selectors'])):
             continue
         provenance = doc.get('sourceProvenance')
         if doc.get('target') == ctx['cfg']['target'] and doc.get('startedAt') and doc.get('sha256') \
@@ -778,7 +870,7 @@ def audited_candidate(ctx, step):
                     raise ValueError('duplicate class overlay source')
                 compiled_sources[canon(source)] = digest
             source_paths = [row['path'] for row in delta['sources']]
-            if len(source_paths) < 2:
+            if not source_paths or (len(source_paths) == 1 and not cfg.get('tickets')):
                 raise ValueError('class overlay source inventory')
             overlay = {'sourcePaths': source_paths, 'compiledSources': compiled_sources,
                        'changedEntries': verify_audited_java_archive_delta(
@@ -920,6 +1012,12 @@ def step_build(ctx):
         mark(ctx, 'build', 'PASS', 'reused-unchanged',
              {'sha256': reused['sha256'][:12], 'from': reused['reusedFrom']})
         return
+    if cfg.get('external_build') and not cfg['build_root'].is_relative_to(cfg['root']):
+        # Reject layouts the deployment manager cannot attest before launching Gradle.
+        if (cfg['build_root'] != cycle_build_root(cfg['root'], DESKTOP_BUILD_BASE)
+                or cfg['state_dir'] != cfg['root'] / 'var/chat-vibe-refresh'
+                or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', cfg['cycle_id'])):
+            fail(ctx, 'build', 'unsupported-external-build-layout')
     started = datetime.now(timezone.utc).isoformat()
     res = ctx['run'](gradlew_argv(cfg), cfg['gradle_timeout'], cfg['root'])
     cfg['cycle_dir'].mkdir(parents=True, exist_ok=True)
@@ -929,6 +1027,8 @@ def step_build(ctx):
     if res['exit'] != 0:
         fail(ctx, 'build', 'build-failed', f"gradle exit {res['exit']}")
     out = cfg['build_root'] / cfg['cycle_id']
+    if cfg.get('external_build'):
+        out = out / 'root'  # awxProjectBuildDir gives each Gradle project its own directory.
     executed, failed_count, observed = parse_test_xml(out / 'test-results' / 'test')
     missing = [selector for selector in cfg['selectors'] if selector not in observed]
     if not executed or failed_count or missing:
@@ -1066,9 +1166,11 @@ def step_rollout(ctx):
     writer_check(ctx, 'rollout')
     intent = cfg.get('static_overlay')
     if intent:
-        from chat_static_release import StaticReleaseError, read_style
+        from chat_static_release import StaticReleaseError, read_style, read_intro
         try:
             read_style(cfg['root'], intent)
+            if 'introSha256' in intent:
+                read_intro(cfg['root'], intent)
         except StaticReleaseError as error:
             fail(ctx, 'rollout', str(error))
     elif ctx.get('audited_build'):
@@ -1080,6 +1182,12 @@ def step_rollout(ctx):
     elif checked_build_source(ctx, 'rollout') != (
             build['sourceSha256'], build['packagedDigestsSha256'], build['sourceProvenance']['headCommit']):
         fail(ctx, 'rollout', 'source-changed-during-build')
+    if cfg.get('tickets') and (intent or ctx.get('audited_build')):
+        from central_exec_coordinator import Store, reserve_rollout_tickets
+        store = Store(cfg.get('store') or cfg['root'] / 'var/central-coord')
+        if (set(matching_verify_tickets(ctx)) != set(cfg['tickets'])
+                or not reserve_rollout_tickets(store, ctx['worker_id'], ctx['verify_tickets'])):
+            fail(ctx, 'rollout', 'design-ticket-changed' if intent else 'audited-ticket-changed')
     preflight = ctx.get('main_preflight', {})
     if cfg['target'] == 'main' and (preflight.get('verdict') == 'free' or
                                   preflight.get('recoveryPending') or
@@ -1171,7 +1279,15 @@ def step_browser(ctx):
             '--screenshot']
     expected_bid = None
     if (ctx.get('build') or {}).get('jar'):
-        argv += ['--boot-jar', ctx['build']['jar']]
+        jar = Path(ctx['build']['jar'])
+        if jar.is_relative_to(cycle_build_root(cfg['root'], DESKTOP_BUILD_BASE)):
+            # Browser inputs stay workspace-local. The manager has already staged this exact jar.
+            from chat_static_release import plain
+            sha = ctx['build']['sha256']
+            jar = cfg['root'] / 'run/g2-runtime/releases' / ('boot-' + sha[:20]) / 'app.jar'
+            if sha256_file(plain(cfg['root'], jar)) != sha:
+                fail(ctx, 'browser', 'staged-archive-mismatch')
+        argv += ['--boot-jar', str(jar)]
         expected_bid = (
             ((ctx['build'].get('sourceProvenance') or {}).get('archiveBuildId'))
             or ctx['build'].get('buildId')
@@ -1366,6 +1482,8 @@ def run_cycle(cfg, runner=None, http=None, env=None):
         else:
             step_health(ctx)
             step_browser(ctx)
+        if ctx.get('audited_build') and cfg.get('tickets') and not ctx.get('rollout'):
+            fail(ctx, 'verify-queue', 'audited-ticket-rollout-missing')
         if ctx.get('verify_pending') and not any(s['status'] in ('FAIL', 'NOT_RUN') for s in ctx['steps']):
             tickets = [arg for ticket in ctx['verify_pending'] for arg in ('--ticket', ticket)]
             rdoc, rc = coord(ctx, 'resolve-verify', '--role', 'coordinator', '--worker',
@@ -1399,7 +1517,7 @@ def build_config(args):
     for key in ('target', 'verify_only', 'dry_run', 'skip_unchanged', 'role',
                 'store', 'project_cache_dir', 'gradle_timeout', 'with_chat_smoke', 'trace_live_model',
                 'browser_user_data_dir', 'browser_channel', 'require_operator_auth',
-                'prepare_only', 'promote_prepared', 'scoped_chat_js'):
+                'prepare_only', 'promote_prepared', 'scoped_chat_js', 'design_ticket'):
         cfg[key] = getattr(args, key)
     cfg['tests'] = tuple(args.test or ())
     cfg['expected_packaged_sha'] = args.expected_packaged_sha
@@ -1412,9 +1530,25 @@ def build_config(args):
     cfg['cycle_id'] = args.cycle_id or 'cycle-{}-{}'.format(
         datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S'),
         uuid.uuid4().hex[:6])
-    for key in ('state_dir', 'browser_dir', 'build_root'):
+    for key in ('state_dir', 'browser_dir'):
         if getattr(args, key):
             cfg[key] = Path(getattr(args, key))
+    external = args.build_root or os.environ.get('AWX_BUILD_ROOT_DIR', '').strip()
+    # Use the migrated desktop layout only for the installed checkout and cache.
+    if (not external and os.name == 'nt' and root == ROOT and root.drive.lower() == 'c:'
+            and Path(os.environ.get('GRADLE_USER_HOME', '')) == Path('D:/gradle-cache')):
+        external = DESKTOP_BUILD_BASE
+    if external:
+        base = (root / external).resolve()
+        if re.search(r'[&|<>^%!"\r\n]', str(base)):
+            raise ValueError('invalid-build-root')
+        cfg['build_root'] = cycle_build_root(root, base)
+        cfg['external_build'] = True
+        cache = cfg['project_cache_dir']
+        # Relocate the per-dispatch cache allocated by scoped_reload_router.
+        if not cache or Path(cache).parent == root / 'var/chat-vibe-refresh/project-caches':
+            name = Path(cache).name if cache else cfg['cycle_id']
+            cfg['project_cache_dir'] = cfg['build_root'] / 'project-caches' / name
     cfg['cycle_dir'] = cfg['state_dir'] / 'cycles' / cfg['cycle_id']
     return cfg
 
@@ -1433,7 +1567,10 @@ def plan(cfg, env=None):
                                        ports=list(range(target['web'], target['web'] + 3)))
     else:
         by_name['port-inspect'].update(tool='safe_service_port_ctl.py', port=target['web'])
-    if cfg.get('promote_prepared'):
+    if cfg.get('design_ticket'):
+        by_name['build'].update(tool='chat_static_release.py', designTicket=cfg['design_ticket'],
+                                expectedIncumbentSha256=cfg['expected_incumbent_sha256'])
+    elif cfg.get('promote_prepared'):
         by_name['build'].update(preparedCandidate=cfg['promote_prepared'], expectedJarSha256=cfg['expected_jar_sha256'])
     elif cfg.get('scoped_chat_js'):
         by_name['build'].update(tool='chat_scoped_js.py', intentSha256=cfg['scoped_chat_js'])
@@ -1463,7 +1600,7 @@ def plan(cfg, env=None):
     return {'schema': SCHEMA, 'dryRun': True, 'cycleId': cfg['cycle_id'],
             'target': cfg['target'], 'verifyOnly': cfg['verify_only'], 'role': role,
             'prepareOnly': cfg.get('prepare_only', False),
-            'selectors': list(cfg['selectors']),
+            'selectors': [] if cfg.get('design_ticket') else list(cfg['selectors']),
             'skipBuildIfUnchanged': cfg['skip_unchanged'],
             'helpersPresent': {n: (cfg['root'] / 'scripts' / n).is_file()
                                for n in HELPERS},
@@ -1502,6 +1639,7 @@ def build_parser():
     p.add_argument('--expected-manifest-sha256', help='pin the staged launch manifest')
     p.add_argument('--expected-packaged-sha', help=argparse.SUPPRESS)
     p.add_argument('--ticket', action='append', help=argparse.SUPPRESS)
+    p.add_argument('--design-ticket', help='one completed stylesheet ticket with optional RAG walkthrough copy')
     for name, extra in (('cycle-id', {}), ('store', {}), ('root', {}),
                         ('state-dir', {}), ('browser-dir', {}),
                         ('build-root', {}), ('project-cache-dir', {}),
@@ -1526,6 +1664,17 @@ def validated_args(parser, argv):
                   or not re.fullmatch(r'chatgpt-oauth:[A-Za-z0-9._-]{1,96}', model)):
         parser.error('--trace-live-model requires a main promotion and an OAuth model')
     prepared = cfg['promote_prepared']
+    if cfg['design_ticket'] is not None:
+        from central_exec_coordinator import ID_RE
+        if (not ID_RE.fullmatch(cfg['design_ticket']) or cfg['target'] != 'main' or cfg['role'] != 'coordinator'
+                or not re.fullmatch(r'[0-9a-f]{64}', cfg['expected_incumbent_sha256'] or '')
+                or any(cfg[k] is not None for k in ('test', 'ticket', 'root', 'store', 'state_dir', 'browser_dir',
+                       'build_root', 'project_cache_dir', 'expected_packaged_sha', 'audited_candidate', 'cycle_id',
+                       'expected_jar_sha256', 'expected_manifest_sha256', 'scoped_chat_js', 'promote_prepared',
+                       'browser_user_data_dir', 'browser_channel'))
+                or cfg['verify_only'] or cfg['skip_unchanged'] or cfg['prepare_only'] or cfg['require_operator_auth']):
+            parser.error('--design-ticket requires native main coordinator, pinned incumbent and exclusive scope')
+        return args
     if cfg['scoped_chat_js'] is not None and (
             not re.fullmatch(r'[0-9a-f]{64}', cfg['scoped_chat_js']) or not cfg['prepare_only']
             or cfg['test'] or cfg['skip_unchanged'] or cfg['expected_packaged_sha']
@@ -1541,11 +1690,16 @@ def validated_args(parser, argv):
         parser.error('--promote-prepared requires all three hashes and the managed public browser')
     candidate = cfg['audited_candidate'] or prepared
     expected = cfg['expected_jar_sha256']
+    if candidate and cfg['ticket']:
+        from central_exec_coordinator import ID_RE
+        if (prepared or cfg['role'] != 'coordinator' or not cfg['expected_incumbent_sha256']
+                or len(cfg['ticket']) != 1 or not ID_RE.fullmatch(cfg['ticket'][0])):
+            parser.error('one completed Java ticket requires a pinned audited coordinator promotion')
     if (bool(candidate) != bool(expected) or (candidate and (
-            cfg['target'] != 'main' or cfg['verify_only'] or cfg['ticket'] or cfg['expected_packaged_sha']
+            cfg['target'] != 'main' or cfg['verify_only'] or cfg['expected_packaged_sha']
             or cfg['test'] or cfg['skip_unchanged'] or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,95}', candidate)
             or not re.fullmatch(r'[0-9a-f]{64}', expected)))):
-        parser.error('candidate promotion requires a pinned main candidate without build or ticket options')
+        parser.error('candidate promotion requires a pinned main candidate without build options')
     for pin in ('expected_incumbent_sha256', 'expected_manifest_sha256'):
         if cfg[pin] and (not candidate or not re.fullmatch(r'[0-9a-f]{64}', cfg[pin])):
             parser.error('--' + pin.replace('_', '-') + ' requires a pinned candidate')

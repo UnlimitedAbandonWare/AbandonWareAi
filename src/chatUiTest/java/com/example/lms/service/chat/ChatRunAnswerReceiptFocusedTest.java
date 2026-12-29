@@ -52,11 +52,35 @@ class ChatRunAnswerReceiptFocusedTest {
     }
 
     @Test
+    void recoveryAckRejectsReplacedRunEvenIfItsPersistedAnswerIsRetained() {
+        var registry = new ChatRunRegistry();
+        registry.replayCapacity = 16;
+        try {
+            var context = registry.beginOrJoin(17L).context();
+            assertTrue(context.bindPersistedUserMessage(50L));
+            assertTrue(context.markGenerationSucceeded());
+            assertTrue(context.tryBeginTranscriptCommit());
+            assertTrue(context.markPersisted(51L, List.of()));
+            assertTrue(context.claimTerminalEvent("delivery_pending"));
+            assertTrue(context.recordFinalEmit("fail_non_serialized", false));
+            assertTrue(registry.markDone(context));
+            assertTrue(registry.beginOrJoin(17L).owner());
+            var old = registry.describeExact(17L, context.clientToken()).orElseThrow();
+            assertFalse(old.current());
+            assertNull(old.answerReceipt());
+            assertFalse(registry.acknowledgeRecoveredDeliveryExact(17L, context.clientToken()));
+        } finally {
+            registry.shutdown();
+        }
+    }
+
+    @Test
     void exactPersistedReceiptCannotBeReplacedOrReadThroughAnotherRun() {
         var registry = new ChatRunRegistry();
         registry.replayCapacity = 16;
         try {
             var context = registry.beginOrJoin(17L).context();
+            assertTrue(context.bindPersistedUserMessage(50L));
             var stage = new PlanStageSnapshot("analyze.selfAsk", "executed", 0, 23L, "marker");
             assertFalse(context.markPersisted(51L, List.of(stage)));
             assertNull(registry.describeExact(17L, context.clientToken()).orElseThrow().answerReceipt());
@@ -67,6 +91,7 @@ class ChatRunAnswerReceiptFocusedTest {
             var exact = registry.describeExact(17L, context.clientToken()).orElseThrow();
             assertTrue(exact.outcome().persisted());
             assertEquals(1, exact.outcome().persistenceCount());
+            assertEquals(50L, exact.answerReceipt().userMessageId());
             assertEquals(51L, exact.answerReceipt().messageId());
             assertEquals(List.of(stage), exact.answerReceipt().planStages());
             assertTrue(registry.describeExact(18L, context.clientToken()).isEmpty());

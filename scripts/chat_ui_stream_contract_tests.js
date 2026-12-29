@@ -53,7 +53,7 @@ function fakeElement(id) {
     dataset: {},
     __textContentAggregates: true,
     get childNodes() {
-      return ownText ? [{ nodeType: 3, nodeValue: ownText }, ...this.children] : this.children;
+      return ownText ? [{ nodeType: 3, nodeValue: ownText, textContent: ownText, parentElement: this }, ...this.children] : this.children;
     },
     get textContent() {
       return ownText + this.children.map((child) => String(child?.textContent ?? '')).join('');
@@ -1336,6 +1336,8 @@ context.window.fetch = async (url, options = {}) => {
     };
   }
   if (String(url).includes('/api/chat/cancel')) {
+    context.__mainCancellation = !context.__hangCancelResponse
+      && (!context.__cancelResponse || context.__cancelResponse.mainCancelled === true);
     context.__cancelOrder?.push('cancel-request');
     if (context.__hangCancelResponse) {
       return new Promise(() => {});
@@ -1380,7 +1382,8 @@ context.window.fetch = async (url, options = {}) => {
       ok: true,
       status: 200,
       headers: { get: () => 'application/json' },
-      json: async () => context.__runStateResponse || {
+      json: async () => context.__runStateResponse || (context.__mainCancellation
+        ? (context.__mainCancellation = false, { terminal: true, runStatus: 'cancelled' }) : null) || {
         running: false,
         runStatus: 'missing_or_replaced',
         attachable: false,
@@ -6183,14 +6186,16 @@ const eventNameFallbackSession = dispatchedEvents.filter((event) => event.type =
         { id: 21, role: 'assistant', content: 'synthetic committed answer' }
       ]
     };
-    context.__runStateResponse = { persisted: true, currentRun: true, lastAssistant: 'synthetic committed answer' };
+    context.__runStateResponse = { persisted: true, currentRun: true, userMessageId: 20,
+      assistantMessageId: 21, lastAssistant: 'synthetic committed answer' };
     vm.runInContext(`{
       state.currentSessionId = 321;
       rememberActiveRunIdentity(321, 'run-persisted-321');
       appendMessage('user', 'synthetic upload turn').dataset.turnId = '20';
       const visibleFinal = '${visibleFinal}';
       if (visibleFinal === 'hydrated') {
-        appendMessage('assistant', 'synthetic committed answer').dataset.turnId = '21';
+        Object.assign(appendMessage('assistant', 'synthetic committed answer').dataset,
+          { turnId: '21', sessionId: '321' });
       } else if (visibleFinal === 'live' || visibleFinal === 'old-run') {
         const node = appendMessage('assistant', '');
         if (visibleFinal === 'old-run') rememberActiveRunIdentity(321, 'older-run-321');

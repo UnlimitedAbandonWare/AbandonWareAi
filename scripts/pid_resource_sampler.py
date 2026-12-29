@@ -104,8 +104,8 @@ class WindowsProcessHandle:
     def __exit__(self, *_):
         self.close()
 
-    def alive(self) -> bool:
-        result = self.kernel32.WaitForSingleObject(self.handle, 0)
+    def alive(self, timeout_ms: int = 0) -> bool:
+        result = self.kernel32.WaitForSingleObject(self.handle, timeout_ms)
         if result == WAIT_TIMEOUT:
             return True
         if result == WAIT_OBJECT_0:
@@ -193,10 +193,14 @@ def collect_samples(pid: int, interval_ms: int, max_seconds: float, stop_file=No
                 break
             if stop_path is not None and stop_path.exists():
                 break
-            if not process.alive():
+            # A signalled process handle wakes immediately on exit. Only an
+            # optional stop file needs polling between scheduled samples.
+            delay = min(next_sample - now, remaining)
+            if stop_path is not None:
+                delay = min(delay, 0.05)
+            if not process.alive(max(0, min(0xFFFFFFFE, math.ceil(delay * 1000)))):
                 break
-            if now < next_sample:
-                time.sleep(max(0.0, min(0.01, next_sample - now, remaining)))
+            if delay > 0:
                 continue
             samples.append(process.read())
             next_sample += interval_seconds
@@ -225,6 +229,251 @@ def write_json_atomic(path: Path, payload: dict):
             temporary.unlink(missing_ok=True)
         finally:
             raise
+
+
+COMPARE = 'awx.next-login-sample.v1'
+
+
+def logon_marker():
+    """Only compare local session IDs. A new logon need not be a new kernel boot."""
+    import hashlib
+    import win32api
+    import win32security as security
+    handle = security.OpenProcessToken(win32api.GetCurrentProcess(), security.TOKEN_QUERY)
+    try:
+        luid = security.GetTokenInformation(handle, security.TokenStatistics)['AuthenticationId']
+        return hashlib.sha256(str(luid).encode('ascii')).hexdigest()[:24]
+    finally:
+        handle.Close()
+
+
+def desktop_sample():
+    """A fixed window on stable PID/creation-time pairs. No command lines or titles."""
+    import psutil
+    import win32ts
+    from datetime import datetime, timezone
+    names = {'codex.exe', 'powershell.exe', 'pwsh.exe', 'devin.exe', 'cmd.exe'}
+
+    def snapshot():
+        rows, missed = {}, 0
+        # One OS snapshot avoids opening hundreds of unrelated process handles.
+        for _, pid, executable, _ in win32ts.WTSEnumerateProcesses(win32ts.WTS_CURRENT_SERVER_HANDLE):
+            name = (executable or '').lower()
+            if name not in names:
+                continue
+            try:
+                proc = psutil.Process(pid)
+                if proc.name().lower() != name:
+                    continue
+                with proc.oneshot():
+                    mem, io, cpu = proc.memory_info(), proc.io_counters(), proc.cpu_times()
+                    rows[proc.pid, proc.create_time()] = (name, mem.rss, mem.private, proc.num_handles(),
+                                                         proc.num_threads(), cpu.user + cpu.system,
+                                                         io.read_bytes + io.write_bytes)
+            except psutil.Error:
+                missed += 1
+        return rows, missed
+
+    stamp = datetime.now(timezone.utc).isoformat()
+    start = time.monotonic()
+    a, missed_a = snapshot()
+    time.sleep(5)
+    b, missed_b = snapshot()
+    elapsed = time.monotonic() - start
+    groups = {}
+    for name in sorted(names):
+        ids = [k for k in a.keys() & b.keys() if a[k][0] == b[k][0] == name]
+        if not ids:
+            continue
+        groups[name] = dict(count=len(ids), rssBytes=sum(b[k][1] for k in ids),
+                            privateBytes=sum(b[k][2] for k in ids), handles=sum(b[k][3] for k in ids),
+                            threads=sum(b[k][4] for k in ids), oldestSec=int(time.time()-min(k[1] for k in ids)),
+                            cpuMs=round(1000*sum(b[k][5]-a[k][5] for k in ids)),
+                            ioBytes=sum(b[k][6]-a[k][6] for k in ids))
+        groups[name]['cpuMsPerSec'] = round(groups[name]['cpuMs'] / elapsed, 2)
+        groups[name]['ioBytesPerSec'] = round(groups[name]['ioBytes'] / elapsed)
+    report = dict(startedAtUtc=stamp, durationMs=round(elapsed*1000), groups=groups,
+                  missedReads=missed_a+missed_b, started=len(b.keys()-a.keys()), exited=len(a.keys()-b.keys()))
+    try:
+        sockets = psutil.net_connections(kind='tcp')
+        report['listenerOwners'] = {
+            str(port): sorted({c.pid for c in sockets if c.status == 'LISTEN' and c.laddr.port == port and c.pid})
+            for port in (443, 18180, 18190, 18790, 18310, 18290, 11435, 18789, 18791)}
+    except (psutil.Error, OSError) as exc:
+        report['listenerError'] = type(exc).__name__
+    try:
+        import win32com.client
+        service = win32com.client.Dispatch('Schedule.Service')
+        service.Connect()
+        folder = service.GetFolder('\\')
+        report['tasks'] = {}
+        for name in ('AWX-PostBootRecovery', 'AWX-HermesEnsure', 'AWX-HubsEnsure',
+                     'AWX-RuleBreakerEnsure', 'AWX-Chat-Source-Refresh',
+                     'Hermes_Gateway', 'MemHub', 'MemHubWaveRunner', 'MemHubWatchdog'):
+            task = folder.GetTask(name)
+            report['tasks'][name] = dict(lastRun=task.LastRunTime.isoformat(), result=task.LastTaskResult,
+                                         state=task.State, enabled=bool(task.Enabled))
+    except Exception as exc:
+        report['taskError'] = type(exc).__name__
+    # Pair the managed release record with its listener. This is not a fresh
+    # archive hash or a substitute for a public browser check.
+    runtime = Path(__file__).resolve().parents[1]/'run/g2-runtime'
+    report['selected'] = {}
+    for role, port in (('main', 18180), ('dev', 18190)):
+        path = runtime/(role+'.json')
+        try:
+            if path.resolve() != path or path.stat().st_size > 1048576:
+                continue
+            row = json.loads(path.read_bytes().decode('utf-8-sig'))
+            digest = row.get('jarSha256')
+            if (type(row.get('pid')) is int and row['pid'] > 0 and isinstance(digest, str)
+                    and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest)):
+                owners = report.get('listenerOwners', {}).get(str(port))
+                report['selected'][role] = dict(pid=row['pid'], jarSha256=digest,
+                                                soleListener=owners == [row['pid']] if owners is not None else None)
+        except (OSError, ValueError, AttributeError):
+            continue
+    return report
+
+
+def read_measurement(path):
+    if path.resolve() != path or path.stat().st_size > 65536:
+        raise ValueError('invalid-measurement-path')
+    doc = json.loads(path.read_bytes())
+    if doc['schema'] != COMPARE or type(doc['bootId']) is not int or not doc['logon']:
+        raise ValueError('invalid-measurement-schema')
+    return doc
+
+
+def visible_consoles():
+    """Visible console hosts on this desktop only. Never inspect titles or content."""
+    import win32gui
+    import win32process
+    import win32ts
+    if win32ts.ProcessIdToSessionId(os.getpid()) == 0 or not ctypes.windll.user32.GetShellWindow():
+        raise OSError('desktop-unavailable')
+    windows = set()
+
+    def visit(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd):
+            if win32gui.GetClassName(hwnd) in ('ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS'):
+                left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                cloaked = wintypes.DWORD()
+                if ctypes.windll.dwmapi.DwmGetWindowAttribute(
+                        wintypes.HWND(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)):
+                    raise OSError('cloak-check-unavailable')
+                if right > left and bottom > top and not cloaked.value:
+                    windows.add((hwnd, win32process.GetWindowThreadProcessId(hwnd)[1]))
+        return True
+
+    win32gui.EnumWindows(visit, None)
+    return windows
+
+
+def console_window_sample(stop, snapshot=visible_consoles):
+    from datetime import datetime, timezone
+    start = time.monotonic()
+    report = dict(startedAtUtc=datetime.now(timezone.utc).isoformat(), frames=0, missed=0)
+    seen = set()
+    while time.monotonic() - start < 90:
+        try:
+            visible = snapshot()
+        except Exception as exc:
+            report.update(missed=report['missed']+1, error=type(exc).__name__)
+            if report['missed'] >= 10:
+                break
+        else:
+            if not report['frames']:
+                report['initial'] = len(visible)
+                report['initialOwners'] = sorted({pid for _, pid in visible})
+            seen.update(visible)
+            report.update(frames=report['frames']+1, peak=max(report.get('peak', 0), len(visible)),
+                          new=len(seen)-report['initial'])
+        if stop.wait(0.1):
+            break
+    if report['frames']:
+        report['owners'] = sorted({pid for _, pid in seen})
+    report['durationMs'] = round((time.monotonic()-start)*1000)
+    return report
+
+
+def start_console_sample():
+    import threading
+    stop, result = threading.Event(), {}
+
+    def collect():
+        result.update(console_window_sample(stop))
+
+    thread = threading.Thread(target=collect, daemon=True)
+    thread.start()
+
+    def finish():
+        stop.set()
+        thread.join(timeout=0.2)
+        return result if not thread.is_alive() and result else {'error': 'unavailable'}
+
+    return finish
+
+
+def login_console_probe(root, boot, marker=logon_marker):
+    if (root.resolve() != root.absolute() or (root/'comparison-after.json').exists()
+            or not (root/'comparison-before.json').is_file()):
+        return
+    before = read_measurement(root/'comparison-before.json')
+    if before.get('observeConsoles') is not True:
+        return
+    login = marker()
+    if boot == before['bootId'] and login == before['logon']:
+        return
+    if (root/'comparison-first.json').exists():
+        first = read_measurement(root/'comparison-first.json')
+        if boot != first['bootId'] or login != first['logon']:
+            return
+    return start_console_sample()
+
+
+def record_next_login(root, receipt, marker=logon_marker, sample=desktop_sample):
+    """Two observations on existing ticks only. Never start a service or a sampler daemon."""
+    boot = receipt.get('bootId')
+    if (type(boot) is not int or boot <= 0 or receipt.get('dryRun') is not False
+            or receipt.get('watchdogTick') is not True or receipt.get('selectedServices') != []):
+        return
+    first, after = root/'comparison-first.json', root/'comparison-after.json'
+    if after.exists() or root.resolve() != root.absolute():
+        return
+
+    before = read_measurement(root/'comparison-before.json')
+    login = marker()
+    if boot == before['bootId'] and login == before['logon']:
+        return
+    dest = first
+    if first.exists():
+        previous = read_measurement(first)
+        if boot != previous['bootId'] or login != previous['logon']:
+            return
+        dest = after
+    # Reserve each sample at most once, even under concurrent logon/watchdog calls.
+    try:
+        (root/(dest.name+'.started')).touch(exist_ok=False)
+    except FileExistsError:
+        return
+    out = dict(schema=COMPARE, bootId=boot, logon=login, bootChanged=boot != before['bootId'],
+               logonChanged=login != before['logon'], recovery=receipt.get('status'),
+               recoveryStartedUtc=receipt.get('startedAtUtc'), recoveryFinishedUtc=receipt.get('finishedAtUtc'),
+               services={name: {k: row.get(k) for k in ('status', 'action')}
+                         for stage in ('services', 'bridges') for name, row in receipt.get(stage, {}).items()})
+    if 'visibleConsoles' in receipt:
+        out['visibleConsoles'] = receipt['visibleConsoles']
+    try:
+        out.update(sample())
+        out['sameSelectedJar'] = {
+            role: before['selected'][role]['jarSha256'] == row['jarSha256']
+            for role, row in out.get('selected', {}).items() if role in before.get('selected', {})}
+        out['delta'] = {name: {k: value-old[k] for k, value in row.items() if k in old}
+                        for name, row in out['groups'].items() if (old := before['groups'].get(name))}
+    except Exception as exc:
+        out['measurementError'] = type(exc).__name__
+    write_json_atomic(dest, out)
 
 
 def build_parser():

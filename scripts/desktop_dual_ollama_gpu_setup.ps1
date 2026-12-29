@@ -5,7 +5,7 @@ param(
     [ValidateSet('ValidateOnly', 'Start')]
     [string]$Mode = 'ValidateOnly',
 
-    [string]$FastModelsPath = $(if ([string]::IsNullOrWhiteSpace($env:OLLAMA_MODELS)) { Join-Path $env:USERPROFILE '.ollama\models' } else { $env:OLLAMA_MODELS }),
+    [string]$FastModelsPath,
     [string]$MainModelsPath = 'E:\models',
 
     [switch]$AcknowledgeColdRebootGate
@@ -31,9 +31,12 @@ if ($Mode -eq 'Start' -and -not $AcknowledgeColdRebootGate) {
     exit 2
 }
 
+# Use the module default unless an explicit store was supplied.
+$storeArgs = @{}
+if ($PSBoundParameters.ContainsKey('FastModelsPath')) { $storeArgs.FastModelsPath = $FastModelsPath }
 $result = Invoke-DesktopDualOllamaSetup `
     -Mode $Mode `
-    -FastModelsPath $FastModelsPath `
+    @storeArgs `
     -MainModelsPath $MainModelsPath
 
 $result | ConvertTo-Json -Depth 10

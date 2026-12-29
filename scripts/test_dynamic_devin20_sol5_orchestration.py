@@ -374,7 +374,7 @@ def test_sol62_audit_hardening_guards(env):
     spec = {"worker": "w-ovf", "access": "read-only", "allowed_paths": [], "acceptance": ["ok"]}
     fleet = SimpleNamespace(offload=SimpleNamespace(DEVIN_SUB="fake"), REPO_ROOT=env.repo,
                             run_devin_sub=lambda *a, **kw: {"runs": [{"run_id": rid, "state": "FAILED", "started": True, "terminal": True, "returned": True, "reason": "context_overflow", "httpStatus": 429}], "results": []})
-    st_fake = {"contextCatalog": {"models": []}, "solReview": None}
+    st_fake = {"store": str(env.store), "contextCatalog": {"models": []}, "solReview": None}
     progress.collect(env.tmp / "m.fleet-progress.json", {"w-ovf": job}, {"w-ovf": spec}, fleet, st_fake, float("inf"), None)
     assert job["stage"] == "ACCESS_HOLD" and job["blockerReason"] == "provider_http_429"
 

@@ -1,6 +1,9 @@
 package com.example.lms.api;
 
 import com.example.lms.dto.RagEvidenceMetadata;
+import com.example.lms.orchestration.control.RagControlPresentationBoundary.Projection;
+import com.example.lms.search.TraceStore;
+import com.example.lms.service.ChatResult;
 import com.example.lms.service.verbosity.VerbosityDetector;
 
 import java.util.HashMap;
@@ -11,6 +14,45 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class ChatHarmonyCitationSentenceTest {
+    @Test
+    void searchFailureDisclosureDoesNotConsumeTheRequestedSentence() {
+        var meta = new HashMap<String, Object>();
+        meta.put("finalAnswer.releaseAllowed", true);
+        meta.put("finalAnswer.releaseStatus", "UNVERIFIED");
+        meta.put("finalAnswer.releaseReason", "verification_insufficient_parametric_release");
+        String ko = "[웹 검색 미확인 · 일반 지식 참고]\n\n";
+        String en = "[Web search unavailable · Unverified general answer]\n\n";
+        String text = ko + "토요일에 보자. 수업 끝나고 전화할게. 나중에 봐.";
+        assertEquals(ko + "토요일에 보자.", ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "한 문장으로 줄여 줘.", text));
+        assertEquals(ko + "토요일에 보자. 수업 끝나고 전화할게.", ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "두 문장만 써 줘.", text));
+        assertEquals(en + "Meet me at noon.", ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
+                meta, "Write one sentence only.", en + "Meet me at noon. Bring a book."));
+        assertEquals(text, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "약속을 알려 줘.", text));
+        assertEquals("UNVERIFIED", meta.get("finalAnswer.releaseStatus"));
+    }
+
+    @Test
+    void stackedSearchAndKnowledgeNoticesLeaveTheSentenceForTheAnswer() {
+        var meta = new HashMap<String, Object>();
+        meta.put("finalAnswer.releaseAllowed", true);
+        meta.put("finalAnswer.releaseStatus", "UNVERIFIED");
+        meta.put("finalAnswer.releaseReason", "verification_insufficient_parametric_release");
+        String search = "[웹 검색 미확인 · 일반 지식 참고]\n\n";
+        String notice = com.example.lms.service.ChatWorkflow.GENERAL_KNOWLEDGE_NOTICE_KO + "\n\n";
+        String text = search + notice + "토요일 오후 세 시에 공원에서 만나자. 그때 보자.";
+        assertEquals(search + "[일반 지식 · 외부 근거 미확인 · 정보가 틀릴 수 있음] 토요일 오후 세 시에 공원에서 만나자.",
+                ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "한 문장으로 적어 줘.", text));
+        String en = "[Web search unavailable · Unverified general answer]\n\n";
+        String note = "> ⚠️ Note: This explanation is based on general model knowledge. Check current facts against primary sources.\n\n";
+        assertEquals(en + "[General knowledge · externally unverified] Meet at noon.",
+                ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "One sentence only.",
+                        en + note + "Meet at noon. Bring a book."));
+        assertEquals(text, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(meta, "내용을 알려 줘.", text));
+        assertEquals("UNVERIFIED", meta.get("finalAnswer.releaseStatus"));
+    }
+
     @Test
     void embeddedKoreanQuotationIsPartOfTheReportingSentence() {
         String question = "두 문장만 설명해 주세요.";
@@ -196,6 +238,47 @@ class ChatHarmonyCitationSentenceTest {
                 "(minutes-714.txt 추가 주장 [D1])", "\n(minutes-714.txt [D1])")) {
             assertEquals(first, ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(
                     approved(), QUESTION, first + " " + suffix + "\n" + second, evidence));
+        }
+    }
+
+    @Test
+    void approvedShorteningWithdrawsOnlyCitationsLostWithTheRemovedSentence() {
+        var first = source("W1", "https://example.org/report/1");
+        var second = source("W2", "https://example.org/report/2");
+        var reference = source("W3", "https://example.org/background");
+        var evidence = List.of(first, second, reference);
+        String cited = QUOTE + " [W1](" + first.source() + ")";
+        String full = cited + "\nSeparate sentence. [W2](" + second.source() + ")";
+        var result = ChatResult.of(full, "fixture", true, java.util.Set.of(), evidence);
+        var trace = approved();
+        trace.put("finalAnswer.releaseReason", "verification_accepted");
+        TraceStore.clear();
+        try {
+            trace.forEach(TraceStore::put);
+            String shaped = ChatHarmonyTracePostprocessor.shapeAnswerForUserInstruction(trace, QUESTION, full, evidence);
+            assertEquals(cited, shaped);
+            var snapshot = ChatApiController.freezePublicAnswer(result, shaped, false, Projection.passThrough(shaped), QUESTION);
+            assertEquals(List.of(first, reference), snapshot.evidence());
+            assertEquals(false, snapshot.evidenceWithdrawn());
+            assertEquals(List.of(first, reference), ChatApiController.freezePublicAnswer(
+                    result, shaped, false, Projection.passThrough(shaped), "Show the literal [W2]").evidence());
+            var literal = ChatResult.of(cited + "\nExample: literal [W2]", "fixture", true, java.util.Set.of(), evidence);
+            assertEquals(evidence, ChatApiController.freezePublicAnswer(
+                    literal, shaped, false, Projection.passThrough(shaped), "Show the literal [W2]").evidence());
+            var alias = source("W2", first.source() + "#detail");
+            var samePage = ChatResult.of(cited + "\nSecond. [W2](" + alias.source() + ")",
+                    "fixture", true, java.util.Set.of(), List.of(first, alias, reference));
+            assertEquals(List.of(first, reference), ChatApiController.freezePublicAnswer(
+                    samePage, shaped, false, Projection.passThrough(shaped), QUESTION).evidence());
+            var one = ChatResult.of(cited, "fixture", true, java.util.Set.of(), List.of(first));
+            var withdrawn = ChatApiController.freezePublicAnswer(
+                    one, QUOTE, false, Projection.passThrough(QUOTE), QUESTION);
+            assertEquals(List.of(), withdrawn.evidence());
+            assertEquals(true, withdrawn.evidenceWithdrawn());
+            assertEquals(evidence, ChatApiController.freezePublicAnswer(
+                    result, full, false, Projection.passThrough(full)).evidence());
+        } finally {
+            TraceStore.clear();
         }
     }
 

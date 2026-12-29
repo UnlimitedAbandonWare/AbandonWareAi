@@ -188,6 +188,8 @@ final class RequestedSourcePageReader {
         if (hop.unsupportedEncoding()) return failed(Outcome.UNSUPPORTED_CONTENT, attempts);
         if (repository != null) return decodeReadme(repository, hop, attempts);
         String media = hop.mediaType();
+        boolean exactDeclaration = member != null && member.indexOf('(') > 0;
+        if (exactDeclaration && !isHtml(media)) return failed(Outcome.NOT_FOUND, attempts);
         String passage = new String(hop.body(), StandardCharsets.UTF_8);
         String title = null;
         if (isHtml(media)) {
@@ -198,6 +200,7 @@ final class RequestedSourcePageReader {
                 if (metadataTitle != null) title = metadataTitle.attr("content");
             }
             passage = PageContentScraper.extractBodyText(doc, member);
+            if (exactDeclaration && passage.isBlank()) return failed(Outcome.NOT_FOUND, attempts);
         } else if (!media.startsWith("text/") && !media.equals("application/json")) {
             return failed(Outcome.UNSUPPORTED_CONTENT, attempts);
         }

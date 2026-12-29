@@ -10,6 +10,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -159,6 +160,59 @@ class ChatWorkflowPriorWebEvidenceTest {
                 request(recap.getMessage() + " 지금 다시 검색해 줘.").build()));
         assertFalse(ChatWorkflow.hasReusablePriorWebEvidence(verified,
                 request(recap.getMessage()).searchMode(SearchMode.OFF).build()));
+    }
+
+    @Test
+    void singleVerifiedMethodFollowsOnlyTheSameSourceAcrossScopedRequests() {
+        String url = "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html";
+        String original = "Java 17 Stream.toList()의 반환값은 수정 가능한지 공식 문서로 확인해 줘.";
+        String local = "검색 없이 방금 답변의 근거를 다시 설명해 줘. 같은 출처도 알려 줘.";
+        String detail = "이어서 공식 자료도 확인해 줘. null 원소 처리와 순서에 관해서만 알려 줘.";
+        String passage = "The returned List is unmodifiable. In encounter order if one exists.";
+        var citation = new com.example.lms.dto.RagEvidenceMetadata("W1", "WEB", null, url,
+                null, null, null, null, null, null);
+        var verified = ChatWorkflow.markVerifiedNormativeSources(List.of(webPassage(url, passage)),
+                List.of(citation), "수정할 수 없습니다. [W1](" + url + ")");
+        var passages = java.util.Map.of("W1", new com.example.lms.service.verification.ClaimVerifierService.WebPassage(url, passage));
+        var first = new ChatHistoryService.RecentHistoryTurn(4L, "user", original, 0);
+        var second = new ChatHistoryService.RecentHistoryTurn(6L, "user", local, 1);
+        var third = new ChatHistoryService.RecentHistoryTurn(8L, "user", detail, 2);
+        for (String query : List.of(local, detail, "그 문서에서 반환값의 타입만 더 설명해 줘.",
+                "그럼 null이나 순서에 대해서도 알려줘.", "그러면 반환값의 순서는 보장돼?",
+                "그 메서드 설명에서 요소의 순서와 반환 리스트의 구현 타입에 대해 보장하는 것만 같은 공식 출처로 알려 줘.",
+                "그 함수의 반환값에 관해 앞서 본 자료를 바탕으로 설명해 주세요.",
+                "같은 원문을 근거로 예외 조건만 정리해 줘.")) {
+            assertTrue(ChatWorkflow.hasReusablePriorWebEvidence(verified, request(query).build()), query);
+            var current = new ChatHistoryService.RecentHistoryTurn(8L, "user", query, 2);
+            assertEquals(query + "\n\nReferenced question: " + original, ChatWorkflow.retainedNormativeQuestion(
+                    query, 8L, 4L, List.of(first, second, current), verified, passages));
+        }
+        assertEquals(detail + "\n\nReferenced question: " + original, ChatWorkflow.retainedNormativeQuestion(
+                detail, 8L, 4L, List.of(first, second, third), verified, passages));
+        String unversioned = "Java 공식 문서에서 Stream.toList()의 결과에 원소를 추가해도 되는지 출처와 함께 설명해 줘.";
+        String properties = "그럼 null이나 순서에 대해서도 알려줘.";
+        var history = List.of(new ChatHistoryService.RecentHistoryTurn(4L, "user", unversioned, 0),
+                new ChatHistoryService.RecentHistoryTurn(6L, "user", properties, 1));
+        String bound = ChatWorkflow.retainedNormativeQuestion(properties, 6L, 4L, history, verified, passages);
+        assertNotNull(bound);
+        assertTrue(com.example.lms.service.rag.extract.RequestedSourceUrl.verificationSource(bound).matches(url));
+        String instruction = ChatWorkflow.retainedOfficialPromptQuestion(properties, bound != null);
+        assertTrue(instruction.startsWith(properties));
+        assertFalse(instruction.contains(unversioned));
+        assertFalse(instruction.contains("two sources"));
+        assertTrue(instruction.contains("each requested property") && instruction.contains("citation marker"));
+        assertEquals(properties, ChatWorkflow.retainedOfficialPromptQuestion(properties, false));
+        for (String query : List.of("다른 문서에서 가격을 찾아 줘.", "그 문서에서 Java 21 Map.put()만 설명해 줘.",
+                "그럼 null과 최신 가격도 알려 줘.", "그러면 null 대신 다른 메서드도 비교해 줘.",
+                "그 자료를 최신 버전으로 다시 검색해 줘.", "그 문서에서 https://example.org/만 설명해 줘.",
+                "그 메서드와 다른 서비스의 요금도 같은 공식 출처로 알려 줘.",
+                "그 함수 대신 새로운 라이브러리를 같은 출처로 알려 줘.",
+                "같은 공식 출처로 Java 21의 Map.put 동작만 알려 줘.",
+                "이 회사의 매출을 같은 출처로 알려 줘.",
+                "그 메서드의 최신 변경점만 같은 자료로 설명해 줘.",
+                "같은 원문을 근거로 다른 메서드와 비교해 줘.")) {
+            assertFalse(ChatWorkflow.hasReusablePriorWebEvidence(verified, request(query).build()), query);
+        }
     }
 
     @Test

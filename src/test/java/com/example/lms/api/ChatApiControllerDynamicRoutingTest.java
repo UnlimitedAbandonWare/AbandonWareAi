@@ -6,6 +6,7 @@ import com.example.lms.domain.ChatSession;
 import com.example.lms.domain.enums.ExecutionMode;
 import com.example.lms.dto.ChatRequestDto;
 import com.example.lms.dto.ChatResponseDto;
+import com.example.lms.gptsearch.decision.SearchDecisionService;
 import com.example.lms.gptsearch.dto.SearchMode;
 import com.example.lms.llm.ChatGptOAuthRegistration;
 import com.example.lms.search.TraceStore;
@@ -264,6 +265,49 @@ class ChatApiControllerDynamicRoutingTest {
     }
 
     @Test
+    void unattemptedExaAuthSkipDoesNotBlockMissingPricingPublisher() {
+        String pair = "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.";
+        String openAi = "OpenAI pricing\nURL: https://developers.openai.com/api/docs/pricing";
+        String claude = "Claude pricing\nURL: https://platform.claude.com/docs/web-search";
+        TraceStore.put("web.exa.runs", List.of(Map.of("provider", "exa", "httpStatus", 0,
+                "clientAttemptObserved", false, "providerReceiptObserved", false,
+                "outcome", "AUTH_OR_CONFIG", "failureClass", "AUTH_OR_CONFIG")));
+        assertEquals(List.of(openAi, claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                pair, List.of(openAi), query -> List.of(claude)));
+        assertEquals(1, TraceStore.get("chat.search.providerQuery.namedOfficialCoverageRescueAttemptCount"));
+    }
+
+    @Test
+    void pricingRescueKeepsTerminalSignalsAndRequiresExplicitExaSkipEvidence() {
+        String pair = "OpenAI Responses API와 Anthropic Claude API의 웹 검색 공식 가격을 비교해 줘.";
+        String claude = "Claude pricing\nURL: https://platform.claude.com/docs/web-search";
+        var skip = Map.<String, Object>of("httpStatus", 0, "clientAttemptObserved", false,
+                "providerReceiptObserved", false, "outcome", "AUTH_OR_CONFIG");
+        for (var change : List.of(Map.of("httpStatus", 401), Map.of("httpStatus", 403), Map.of("httpStatus", 429),
+                Map.of("httpStatus", "0"), Map.of("clientAttemptObserved", true),
+                Map.of("providerReceiptObserved", true), Map.of("failureReason", "RATE_LIMIT"))) {
+            var row = new java.util.HashMap<>(skip);
+            row.putAll(change);
+            TraceStore.put("web.exa.runs", List.of(row));
+            assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                    pair, List.of(claude), ignored -> { throw new AssertionError("terminal signal ignored"); }));
+        }
+        for (int status : List.of(401, 403, 429)) {
+            TraceStore.put("web.exa.runs", List.of(Map.of("httpStatus", status,
+                    "clientAttemptObserved", true, "providerReceiptObserved", true)));
+            assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                    pair, List.of(claude), ignored -> { throw new AssertionError("provider status replayed"); }));
+        }
+        TraceStore.put("web.exa.runs", List.of(Map.of("httpStatus", 0, "outcome", "AUTH_OR_CONFIG")));
+        assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                pair, List.of(claude), ignored -> { throw new AssertionError("unknown attempt treated as skip"); }));
+        TraceStore.put("web.exa.runs", List.of());
+        TraceStore.put("web.brave.attempt.runs", List.of(skip));
+        assertEquals(List.of(claude), ChatApiController.completeNamedOfficialCoverageSnippets(
+                pair, List.of(claude), ignored -> { throw new AssertionError("other provider ignored"); }));
+    }
+
+    @Test
     void capsMaterialResearchFromTheOriginalStreamClock() {
         assertEquals(120_000L, ChatApiController.publicResearchBudgetMillis(94_999L, false));
         assertEquals(0L, ChatApiController.publicResearchBudgetMillis(95_000L, false));
@@ -394,6 +438,36 @@ class ChatApiControllerDynamicRoutingTest {
 
             lookupFixture.send("Cite official source documentation for PostgreSQL 17", SearchMode.AUTO, false);
             verify(lookupFixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+        }
+    }
+
+    @Test
+    void forcedSearchRespectsExplicitInternalScopeWithoutDroppingGraphRetrieval() {
+        String query = "내부 자료만 참고해서 이 홈페이지의 GraphRAG 동작 원리를 설명해 줘.";
+        try (var fixture = new RoutingFixture()) {
+            fixture.send(query, SearchMode.FORCE_DEEP, true);
+            verifyNoInteractions(fixture.search);
+        }
+
+        var decision = new com.example.lms.gptsearch.decision.SearchDecisionService()
+                .decideForPublicChatSurface(query, SearchMode.FORCE_DEEP, 6);
+        assertFalse(decision.shouldSearch());
+        assertEquals("GRAPH_RAG", decision.route().name());
+        assertEquals("internal_only_rag_scope", decision.reason());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "내부 자료만 참고하지 말고 외부 웹에서 최신 자료도 검색해 줘.",
+            "내부 자료만 참고하지는 말고 외부 웹에서 최신 자료도 검색해 줘.",
+            "내부 자료만 참고할 게 아니라 외부 웹에서 최신 자료도 검색해 줘."
+    })
+    void negatedInternalOnlyScopeAllowsRequestedExternalResearch(String query) {
+        for (var mode : List.of(SearchMode.AUTO, SearchMode.FORCE_LIGHT, SearchMode.FORCE_DEEP)) {
+            try (var fixture = new RoutingFixture()) {
+                fixture.send(query, mode, true);
+                verify(fixture.search, atLeastOnce()).searchWithTrace(anyString(), anyInt());
+            }
         }
     }
 
@@ -607,6 +681,73 @@ class ChatApiControllerDynamicRoutingTest {
             assertEquals(debug ? List.of("status 웹 검색을 시작합니다",
                     "status 답변 요청에 사용할 설정을 정리합니다", "thought 답변 요청에 사용할 설정을 정리합니다",
                     "status 답변 요청을 준비했습니다", "thought 답변 요청을 준비했습니다") : List.of(), milestones);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,3", "true,3", "false,40", "true,40"})
+    void publicAutoPrefetchEvaluatesPolicyOnce(boolean stream, int requestedTopK) {
+        try (var fixture = new RoutingFixture()) {
+            var policy = spy(new SearchDecisionService());
+            ReflectionTestUtils.setField(fixture.controller, "searchDecisionService", policy);
+            String query = "What are the latest Atlas telescope specifications?";
+            var dto = ChatRequestDto.builder().sessionId(42L).message(query).executionMode(ExecutionMode.AUTO)
+                    .searchMode(SearchMode.AUTO).webTopK(requestedTopK).build();
+            var request = new MockHttpServletRequest("POST", stream ? "/api/chat/stream" : "/api/chat/sync");
+            request.addHeader("X-Awx-Chat-Surface", "chat");
+            if (stream) {
+                var events = fixture.controller.chatStream(dto, false, false, null, request)
+                        .collectList().block(java.time.Duration.ofSeconds(15));
+                assertNotNull(events);
+                assertEquals(1, events.stream().filter(event -> "final".equals(event.event())).count());
+                assertFalse(events.stream().anyMatch(event -> "error".equals(event.event())));
+            } else {
+                assertEquals(HttpStatus.OK, fixture.controller.chatSync(dto, null, request).getStatusCode());
+            }
+            var expected = new SearchDecisionService().decideForPublicChatSurface(
+                    query, SearchMode.AUTO, requestedTopK, ExecutionMode.AUTO);
+            verify(fixture.search).searchWithTrace(eq(query), eq(expected.topK()));
+            verify(fixture.chat).continueChat(any(ChatRequestDto.class), any());
+            verifyNoInteractions(fixture.auxiliary);
+            verify(policy).decideForPublicChatSurface(query, SearchMode.AUTO, requestedTopK, ExecutionMode.AUTO);
+            verifyNoMoreInteractions(policy);
+        }
+    }
+
+    @Test
+    void preheaderStopWithoutBoundQuestionDoesNotAppendAnOrphanMarker() {
+        try (var fixture = new RoutingFixture()) {
+            var run = fixture.registry.beginOrJoin(42L).context();
+            var result = fixture.controller.cancel(42L, null, run.clientToken(), null);
+            assertEquals(true, result.getBody().get("mainCancelled"));
+            assertEquals(ChatRunRegistry.Status.CANCELLED,
+                    fixture.registry.describeExact(42L, run.clientToken()).orElseThrow().status());
+            verify(fixture.history, never()).appendMessage(eq(42L), eq("assistant"), anyString());
+        }
+    }
+
+    @Test
+    void stopAtSessionFrameOrdersQuestionBeforeMarkerWithoutReadyAck() {
+        try (var fixture = new RoutingFixture()) {
+            String query = "Write a short greeting";
+            var dto = ChatRequestDto.builder().sessionId(42L).message(query).executionMode(ExecutionMode.AUTO)
+                    .searchMode(SearchMode.AUTO).build();
+            var request = new MockHttpServletRequest("POST", "/api/chat/stream");
+            request.addHeader("X-Awx-Chat-Surface", "chat");
+            request.addHeader("X-Chat-Run-Ack-Required", "1");
+            when(fixture.history.appendMessageReturningId(42L, "user", query)).thenReturn(41L);
+            var session = fixture.controller.chatStream(dto, false, false, null, request)
+                    .filter(event -> "session".equals(event.event())).next().block(java.time.Duration.ofSeconds(10));
+            assertNotNull(session);
+            String token = session.data().data();
+            var result = fixture.controller.cancel(42L, null, token, null);
+            assertEquals(true, result.getBody().get("mainCancelled"));
+            assertEquals(ChatRunRegistry.Status.CANCELLED,
+                    fixture.registry.describeExact(42L, token).orElseThrow().status());
+            var order = inOrder(fixture.history);
+            order.verify(fixture.history).appendMessageReturningId(42L, "user", query);
+            order.verify(fixture.history).appendMessage(42L, "assistant", "Response stopped");
+            verify(fixture.chat, never()).continueChat(any(ChatRequestDto.class), any());
         }
     }
 

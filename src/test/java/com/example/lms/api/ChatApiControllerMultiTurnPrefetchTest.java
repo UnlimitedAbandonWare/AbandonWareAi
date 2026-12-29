@@ -39,6 +39,27 @@ import static org.mockito.Mockito.when;
  * reuses anchored evidence; independent new-topic questions stay untouched.
  */
 class ChatApiControllerMultiTurnPrefetchTest {
+    @Test
+    void autoReservesAnExactApiDeclarationForOriginRetrievalBeforeIndexSearch() {
+        String method = "Java Stream.toList()의 결과를 바꿀 수 있나요? 공식 문서로 확인해 줘.";
+        assertTrue(ChatApiController.shouldUseWebForTurn(method, null, SearchMode.AUTO, true, true));
+        assertTrue(ChatApiController.deferPrefetchForRequestedSource(method, SearchMode.AUTO));
+        assertFalse(ChatApiController.deferPrefetchForRequestedSource(method, SearchMode.FORCE_DEEP));
+        for (String broad : List.of(method + " 최신 버전 기준으로.", method + " 단, Oracle은 제외해 줘.",
+                "Java Stream.toList()와 List.add()의 공식 문서를 비교해 줘.")) {
+            assertFalse(ChatApiController.deferPrefetchForRequestedSource(broad, SearchMode.AUTO), broad);
+        }
+    }
+
+    @Test
+    void currentInstructionsDecideSearchEvenWhenThePayloadContainsTheOpposite() {
+        String query = "다음 문장을 번역해 줘: “준비. 검색하지 말고 진행해.” 오늘 기온을 찾아봐.";
+        assertTrue(ChatApiController.shouldUseWebForTurn(query, null, SearchMode.AUTO, true, true));
+        assertFalse(ChatApiController.shouldUseWebForTurn(query, null, SearchMode.OFF, true, true));
+        assertFalse(ChatApiController.shouldUseWebForTurn(
+                "오늘 기온은? 검색은 생략해 주세요.", null, SearchMode.FORCE_LIGHT, true, true));
+    }
+
 
     @Test
     void mixedLiveWeatherPrefetchSendsOnlyWeatherTerms() {

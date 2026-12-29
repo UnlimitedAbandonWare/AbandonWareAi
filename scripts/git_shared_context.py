@@ -177,13 +177,14 @@ def identifier(name):
             and not CREDENTIAL_SHAPE.search(name))
 
 
-def symbols(extension, source):
+def symbols(extension, source, *, path="unknown"):
     text = source.decode("utf-8-sig", errors="replace")
     found, imports, api_lines, types = [], [], [], []
     fingerprints = {}
     if extension == ".py":
         try:
-            nodes = list(ast.walk(ast.parse(text)))
+            # A virtual filename identifies the blob without looking up a checkout line.
+            nodes = list(ast.walk(ast.parse(text, filename=f"<{path}>")))
         except (SyntaxError, ValueError, RecursionError):
             return {"coverage": "parse-failed"}
         found = [(node.lineno, node.name) for node in nodes
@@ -261,7 +262,7 @@ def parse_blobs(root, changed, *, env=None):
             if output[start:start + len(header)] != header:
                 raise ContextError("source-blob-header-mismatch")
             start += len(header)
-            parsed[path] = symbols(PurePosixPath(path).suffix, output[start:start + size])
+            parsed[path] = symbols(PurePosixPath(path).suffix, output[start:start + size], path=path)
             start += size + 1
     return parsed
 

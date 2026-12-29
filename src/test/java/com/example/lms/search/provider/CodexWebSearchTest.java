@@ -28,6 +28,14 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class CodexWebSearchTest {
+    @org.junit.jupiter.api.Test
+    void textualOptOutAppliesBeforeNativeBudgetAdmission() {
+        String query = "Latest release date? No need to search the web.";
+        Boolean allowed = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                CodexWebSearchService.class, "canStartLookup", null, query);
+        org.junit.jupiter.api.Assertions.assertEquals(Boolean.FALSE, allowed);
+    }
+
     private static final String START = "{\"type\":\"turn.started\"}\n";
     private static final String END = "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":9,"
             + "\"output_tokens\":3,\"cached_input_tokens\":2}}\n";

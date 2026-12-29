@@ -18,6 +18,7 @@ from collections import Counter
 from unicodedata import normalize
 
 import uaw_web_evidence as refinement
+import grokbot_tools_paths as tools_paths
 from devin_free_model_policy import managed_model_id
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -720,12 +721,18 @@ def devin_handle(path, base):
     candidate = Path(path)
     if not candidate.is_absolute():
         return None
+    candidate = tools_paths.checked(candidate)
+    base = tools_paths.checked(base)
+    if candidate is None or base is None:
+        return None
     try:
         return stable_handle(candidate, base)
     except FileNotFoundError:
         if candidate.parent != base or not candidate.name:
             return None
         archived = base / "_archive" / "codexsub" / candidate.name
+        if tools_paths.checked(archived) is None:
+            return None
         try:
             local = stable_handle(archived, base)
         except FileNotFoundError:

@@ -1,4 +1,4 @@
-"""세 예약 작업 전용 GUI 진입점. 예약 등록, 종료, 서비스 제어는 하지 않는다."""
+"""허용된 예약 작업 전용 GUI 진입점. 예약 등록이나 프로세스 종료는 하지 않는다."""
 
 from __future__ import annotations
 
@@ -19,6 +19,20 @@ JOBS = {
     "AWX-Preview-Refresh": ("preview_runtime.py", "tick"),
     "AWX-PostBootRecovery": ("post_boot_recover.py", "--watchdog-tick"),
 }
+
+
+LOGON_JOBS = {
+    "AWX-HermesEnsure": ("post_boot_hermes_launch.ps1", ("-Headless",)),
+    "AWX-HubsEnsure": ("post_boot_hubs_ctl.ps1", ("-Ensure",)),
+    "AWX-RuleBreakerEnsure": ("post_boot_rule_breaker.ps1", ("-Headless",)),
+}
+
+
+def logon_command(name: str) -> list[str]:
+    script, flags = LOGON_JOBS[name]
+    shell = plain(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+    return [str(shell), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+            "-ExecutionPolicy", "Bypass", "-File", str(plain(ROOT / "scripts" / script)), *flags]
 
 
 def plain(path: Path) -> Path:
@@ -118,13 +132,20 @@ def launch(argv: list[str], report) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if os.name != "nt" or Path.cwd() != ROOT or len(argv) != 4:
+    if os.name != "nt" or Path.cwd() != ROOT:
         return 126
-    name = next((n for n in JOBS if command(n, Path(argv[0])) == argv), None)
-    if name is None:
+    logon = len(argv) == 1 and argv[0] in LOGON_JOBS
+    if logon:
+        name = argv[0]
+    elif len(argv) == 4:
+        name = next((n for n in JOBS if command(n, Path(argv[0])) == argv), None)
+        if name is None:
+            return 126
+    else:
         return 126
     # 기존 작업 로그는 작업자가 쓴다. 추가 오류 기록에는 원문·명령행·환경값을 남기지 않는다.
-    log = ROOT / "var" / (JOBS[name][0] + ".launcher-errors.jsonl")
+    script, _ = (LOGON_JOBS if logon else JOBS)[name]
+    log = ROOT / "var" / (script + ".launcher-errors.jsonl")
     try:
         plain(log.parent)
         if log.exists() or log.is_symlink():
@@ -146,11 +167,13 @@ def main(argv: list[str]) -> int:
         try:
             gui, child = interpreters()
             ctypes.windll.kernel32.GetConsoleWindow.restype = ctypes.c_void_p
-            if (Path(sys.executable) != gui or argv != command(name, child)
+            if (Path(sys.executable) != gui or (not logon and argv != command(name, child))
                     or not (sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode)
                     or ctypes.windll.kernel32.GetConsoleWindow()):
                 report("identity", 126)
                 return 126
+            if logon:
+                return launch(logon_command(name), report)
             plain(Path(argv[2]))
             return launch(argv, report)
         except (OSError, ValueError, KeyError, ImportError, RuntimeError, struct.error) as exc:

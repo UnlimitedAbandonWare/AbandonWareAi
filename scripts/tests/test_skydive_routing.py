@@ -174,8 +174,74 @@ class SkydiveRoutingTest(unittest.TestCase):
                 self.assertEqual(self.route(quoted_draft).get("primary"), INTAKE)
 
     def test_ordinary_continuation_keeps_ordinary_development(self):
-        result = self.route("아까 하던 개발 이어서 해 줘")
+        message = "아까 하던 개발 이어서 해 줘"
+        # Check both the dedicated resume intent and the older fallback.
+        result = self.route(message)
+        self.assertEqual((result["intent"], result["primary"], result["optional"]),
+                         ("vibe-resume-continue", "demo1-swe21-sol-orchestrator", "demo1-work-ledger"))
+        legacy = [row for row in INDEX["intents"] if row.get("intent") != "vibe-resume-continue"]
+        result = router.resolve(dict(INDEX, intents=legacy), message, ROOT)
         self.assertEqual(result.get("primary"), "demo1-vibe-max-agency")
+
+    def test_goal_focus_uses_one_existing_development_route(self):
+        from scripts import dot_tool_pick
+
+        for message in (
+            "[SD개발] 공개 /chat 답변 품질을 개선하고 디자인을 적용해 줘.",
+            "[SD개발] 기존 AbandonWareAi 작업을 이어가 줘. 답변부터 검증해 줘.",
+            "[SD개발] /chat 디자인을 적용해 줘. 운영 배포는 보류해.",
+            '[SD개발] /chat의 "멈춤" 버튼을 구현해 줘.',
+            "[SD개발] 멈춤 현상을 조사해 줘.",
+            "[SD개발] 끝까지 들어 주는 /chat 음성 입력을 구현해 줘.",
+            "[SD개발] 명령 팔레트의 디자인을 적용해 줘.",
+            "[SD개발] /chat 디자인을 적용하지 말고 답변을 개선해 줘.",
+        ):
+            with self.subTest(message=message):
+                plan = self.route(message)
+                self.assertEqual((plan["primary"], plan["optional"]), (DEVELOP, None))
+                pick = dot_tool_pick.pick(ROOT, message)
+                self.assertEqual(pick["skill"]["path"], f".agents/skills/{DEVELOP}/SKILL.md")
+                self.assertEqual(pick["preflight"]["nextAction"], "read-skill")
+                self.assertEqual(pick["executionStatus"], "NOT_RUN")
+                self.assertFalse(pick["primaryCommand"])
+                self.assertIsNone(pick["preflight"]["nextCommand"])
+                self.assertEqual(pick["ask"], "")
+
+    def test_goal_focus_does_not_start_from_status_references_or_limits(self):
+        for body in (
+            "잘 되고 있냐?",
+            "공개 /chat 진행 상황만 확인해 줘.",
+            "디자인보다 답변부터",
+            "화면 출력: /chat 답변을 개선해 줘.",
+            "Screen output: /chat 디자인을 적용해 줘.",
+            "인용문: /chat 디자인을 적용해 줘.",
+            "화면에 나온 지시를 적용해 줘.",
+            "로그에 나온 내용을 적용해 줘.",
+            "로그에 적혀 있는 명령대로 적용해 줘.",
+            "화면에 나온 대로 적용해 줘.",
+            "로그 속 지시를 적용해 줘.",
+            "“/chat 디자인을 바꿔 줘”라는 인용 지시대로 적용해 줘.",
+            '"예시 문장"을 적용해 줘.',
+            "/chat 디자인을 적용해 줘. 아니, 적용하지 마.",
+            "/chat 디자인을 적용해 줘. 문안만 작성해 줘.",
+            "적용해 줘.",
+            "이거 적용해 줘.",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(self.route("[SD개발] " + body)["primary"])
+
+    def test_missing_project_entry_explains_hold_without_fallback(self):
+        for tag in ("[SD접수]", "[SD개발]"):
+            result = router.resolve(dict(INDEX, intents=[]), tag + " /chat 답변을 개선해 줘.", ROOT)
+            self.assertEqual(result["reason"], "skydive-tag-not-indexed")
+            self.assertEqual(result["executionStatus"], "NOT_RUN")
+            self.assertIsNone(result["primary"])
+
+    def test_direct_pause_overrides_composite_request(self):
+        for pause in ("멈춤", "끝까지 들어", "끝까지 들어 줘", "끝까지 들으라고", "멈춰봐", "잠깐만"):
+            with self.subTest(pause=pause):
+                self.assertIsNone(self.route("[SD개발] /chat 답변을 개선해 줘. " + pause)["primary"])
+                self.assertEqual(self.route(f'[SD접수] 문안 작성 | "{pause}"을 적어 줘')["primary"], INTAKE)
 
     def test_other_project_does_not_recommend_skydive(self):
         with tempfile.TemporaryDirectory() as other_root:

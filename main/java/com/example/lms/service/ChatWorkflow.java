@@ -1672,6 +1672,7 @@ public class ChatWorkflow {
 
         // Domain classification for this query
         QueryDomain queryDomain = queryDomainClassifier.classify(userQuery);
+        final String riskLevel = detectRisk(userQuery);
         final boolean lowRiskOrAcademicStudy = queryDomain.isLowRisk()
                 || (queryDomain == QueryDomain.STUDY
                         && !com.example.lms.nlp.QueryDomainClassifier.isEmploymentOrPolicyStudyQuery(userQuery));
@@ -1680,7 +1681,7 @@ public class ChatWorkflow {
         final boolean dynamicAutoText = req.getExecutionMode() == com.example.lms.domain.enums.ExecutionMode.AUTO
                 && req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO
                 && !evidenceReleaseRequired && !evidenceScopeBound && lowRiskOrAcademicStudy
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && !"BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"))
                 && (req.getAttachmentIds() == null || req.getAttachmentIds().isEmpty())
                 && !StringUtils.hasText(req.getImageBase64());
@@ -1752,7 +1753,7 @@ public class ChatWorkflow {
         final boolean conceptExplanationDirectMode = interactionShortCircuitAllowed
                 && !evidenceReleaseRequired && !evidenceScopeBound
                 && !userQuery.stripLeading().toLowerCase(java.util.Locale.ROOT).startsWith("evidence_needed:")
-                && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
+                && lowRiskOrAcademicStudy && !"HIGH".equals(riskLevel)
                 && !"BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"))
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_DEEP
@@ -1764,11 +1765,11 @@ public class ChatWorkflow {
         final boolean sessionMaterialRecall = recallSessionId != null && recallSessionId.equals(req.getSessionId())
                 && StringUtils.hasText(req.getVerifiedRequestOwnerHash())
                 && !evidenceScopeBound && !evidenceReleaseRequired && !interactionPolicyDecision.defensive()
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && !"BLOCK".equals(TraceStore.get("blackbox.risk.routingDecision"))
                 && isSessionMaterialRecall(req);
         final boolean sessionMemoryDirectMode = !evidenceReleaseRequired
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_LIGHT
                 && req.getSearchMode() != com.example.lms.gptsearch.dto.SearchMode.FORCE_DEEP
                 && !"evidence_only".equalsIgnoreCase(req.getRagAnswerPolicy())
@@ -1980,7 +1981,6 @@ public class ChatWorkflow {
         final String effectiveRequestedModelFinal = effectiveRequestedModel;
 
         // [Dual-Vision] 응답 방식을 판정한 뒤 상호작용 정책의 제한을 적용한다.
-        String riskLevel = detectRisk(userQuery);
         VisionMode requestedVisionMode = resolveVisionMode(queryDomain, riskLevel, req,
                 gctx != null ? gctx.getPlanId() : null, autoDefaultPlan);
         VisionMode visionMode = interactionPolicyDecision.enforceVision(requestedVisionMode);
@@ -2416,7 +2416,7 @@ public class ChatWorkflow {
         // 웹 검색 진입을 건너뛰지 못하게 한다. 단순 인사·민감 주제·보안 차단 제외는 그대로 유지한다.
         boolean alwaysSearchBypassHeuristic = alwaysSearchAutoHeuristicOverride(
                 alwaysSearchNaverBraveActive && !dynamicDirectAnswer, userQuery, gctx, interactionPolicyDecision,
-                TraceStore.get("blackbox.risk.routingDecision"), detectRisk(userQuery));
+                TraceStore.get("blackbox.risk.routingDecision"), riskLevel);
         if (dynamicDirectAnswer || sessionMaterialRecall
                 || (casualGreetingNoEvidenceIntent && !alwaysSearchBypassHeuristic)) {
             useWeb = false;
@@ -2427,7 +2427,8 @@ public class ChatWorkflow {
             TraceStore.put("retrieval.alwaysSearchNaverBrave.autoHeuristicBypass", true);
         }
         // A source-scope follow-up may forbid fresh retrieval without granting direct release.
-        final var resolvedAutoConstraint = req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO
+        final var resolvedAutoConstraint = (explicitNoAdditionalSearch
+                || req.getSearchMode() == com.example.lms.gptsearch.dto.SearchMode.AUTO)
                 ? ((dynamicDecision != null && dynamicDecision.constraintDecision() != null)
                         ? dynamicDecision.constraintDecision()
                         : new com.example.lms.gptsearch.decision.ConstraintRoutingResolver()
@@ -3539,7 +3540,7 @@ public class ChatWorkflow {
                 && !reusePriorWebEvidence && !directPublisherChapter && !evidenceScopeBound
                 && !retrievalReleaseContract.explicitDirectOff() && !interactionPolicyDecision.defensive()
                 && !evidenceAwareGuard.requiresRetrievedEvidenceQuarantine(interactionPolicyDecision)
-                && (queryDomain.isLowRisk() || (queryDomain == QueryDomain.STUDY && !"HIGH".equals(detectRisk(userQuery))))
+                && (queryDomain.isLowRisk() || (queryDomain == QueryDomain.STUDY && !"HIGH".equals(riskLevel)))
                 && ChatRunExecutionContext.current() != null
                 && !ChatRunExecutionContext.isProviderOriginalTextRequired() && ChatRelationReasoning.mayAnalyze(userQuery)
                 && !com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(userQuery)) {
@@ -3719,7 +3720,7 @@ public class ChatWorkflow {
             throwIfCancelled(sessionIdLong);
         }
         // Freeze the main route before projecting context and output budgets.
-        ChatModel model = modelRouter.routeMain(intent, detectRisk(userQuery), vp.hint(),
+        ChatModel model = modelRouter.routeMain(intent, riskLevel, vp.hint(),
                 vp.targetTokenBudgetOut(), effectiveRequestedModel, userQuery, false);
         var mainDecision = com.example.lms.llm.RequestedModelSelection.mainDecision();
         if (mainDecision != null) req.bindMainRouteDecision(mainDecision);
@@ -3883,7 +3884,7 @@ public class ChatWorkflow {
                 explicitNoAdditionalSearch, evidenceScopeBound, attachmentScopeCount,
                 searchBlockedBeforeEvidence || interactionPolicyDecision.defensive()
                         || evidenceAwareGuard.requiresRetrievedEvidenceQuarantine(interactionPolicyDecision),
-                detectRisk(userQuery),
+                riskLevel,
                 req, metaHints);
         if (citableAliasSearch != null) {
             promptWebDocs = citableAliasSearch.documents();
@@ -3908,7 +3909,7 @@ public class ChatWorkflow {
             }
         }
         boolean compactAttachmentAnswer = attachmentScopeCount == 1 && evidenceScopeBound
-                && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+                && queryDomain.isLowRisk() && !"HIGH".equals(riskLevel)
                 && !com.example.lms.service.chat.ChatRunExecutionContext.isProviderOriginalTextRequired()
                 && !citableEvidence.isEmpty() && citableEvidence.stream().allMatch(item -> item.attachment() != null)
                 && !userQuery.matches("(?isu).*(?:자세히|상세히|상세하게|심층|in detail|comprehensive|step by step).*");
@@ -4352,12 +4353,17 @@ public class ChatWorkflow {
         Map<String, ClaimVerifierService.WebPassage> retainedOfficialPair = attributedVerificationAllowed
                 && reusePriorWebEvidence && evidenceRun != null && StringUtils.hasText(req.getVerifiedRequestOwnerHash())
                 && !interactionPolicyDecision.defensive() && !interactionPolicyDecision.strictEvidence()
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && (isLocalSourceRecap(req) || PRIOR_WEB_COMPARISON.matcher(userQuery.strip()).matches())
                 ? retainedOfficialPassages(priorWebEvidence, verifierWebSources) : Map.of();
         String retainedOfficialQuestion = retainedOfficialPair.isEmpty() ? null
                 : retainedOfficialQuestion(userQuery, evidenceRun.persistedUserMessageId(),
                         priorWebSnapshot.originUserMessageId(), promptHistoryTurns, retainedOfficialPair);
+        String retainedNormativeQuestion = attributedVerificationAllowed && reusePriorWebEvidence
+                && evidenceRun != null && StringUtils.hasText(req.getVerifiedRequestOwnerHash())
+                ? retainedNormativeQuestion(userQuery, evidenceRun.persistedUserMessageId(),
+                        priorWebSnapshot.originUserMessageId(), promptHistoryTurns, priorWebEvidence, verifierWebSources)
+                : null;
         boolean bareDocumentOverview = userQuery.strip().matches("(?i)https?://\\S+");
         String documentQuestion = !reusePriorWebEvidence && retainedOfficialQuestion == null && useWeb
                 && !interactionPolicyDecision.defensive() && !interactionPolicyDecision.strictEvidence()
@@ -4374,7 +4380,8 @@ public class ChatWorkflow {
             TraceStore.put("prompt.requestedDocumentQuestionApplied", true);
         }
         String promptQuestion = documentQuestion != null ? documentQuestion
-                : retainedOfficialPromptQuestion(userQuery, retainedOfficialQuestion != null);
+                : retainedOfficialPromptQuestion(userQuery, retainedOfficialQuestion != null
+                        || (retainedNormativeQuestion != null && METHOD_PROPERTY_FOLLOW_UP.matcher(userQuery.strip()).matches()));
         ChatRequestDto promptRequest = llmReq;
         var attachmentVisuals = List.<AttachmentMediaFrames.Frame>of();
         if (attachmentScopeCount > 0 && sessionIdLong != null && attachmentService != null
@@ -4512,12 +4519,8 @@ public class ChatWorkflow {
                 "ChatWorkflow.promptToModel");
         recordPreparationSubstage("prompt_build", promptBuildStartedNs);
 
-        String retainedNormativeQuestion = attributedVerificationAllowed && reusePriorWebEvidence
-                && evidenceRun != null && StringUtils.hasText(req.getVerifiedRequestOwnerHash())
-                ? retainedNormativeQuestion(userQuery, evidenceRun.persistedUserMessageId(),
-                        priorWebSnapshot.originUserMessageId(), promptHistoryTurns, priorWebEvidence, verifierWebSources)
-                : null;
-        var verificationNormativeSource = retainedNormativeQuestion == null ? requestedJavaSource
+        var verificationNormativeSource = retainedNormativeQuestion == null
+                ? com.example.lms.service.rag.extract.RequestedSourceUrl.verificationSource(userQuery)
                 : com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(retainedNormativeQuestion);
         String requestedStandard = FactVerifierService.requestedStandard(userQuery);
         boolean officialCitationIntent = attributedVerificationAllowed
@@ -4991,7 +4994,7 @@ public class ChatWorkflow {
                 && !evidenceScopeBound && !interactionPolicyDecision.defensive()
                 && !ChatRunExecutionContext.isProviderOriginalTextRequired()
                 && !com.example.lms.service.answer.ExactOutputContractGuard.suppressesExpansion(userQuery)
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && !requestsAttributedVerificationRepair(userQuery)
                 && verifierWebSources.values().stream()
                         .map(com.example.lms.service.verification.ClaimVerifierService.WebPassage::url)
@@ -5404,7 +5407,7 @@ public class ChatWorkflow {
         traceS8Integrity("preExpansion", finalQuery, out);
         boolean retainedExplanation = reusePriorWebEvidence && ordinaryTopicSearch && webExcerptPolicyAllows
                 && queryDomain.isLowRisk() && verifierFollowUp && FollowUpTopicCarryoverHelper.isPureElaboration(userQuery)
-                && StringUtils.hasText(carriedSessionSubject) && !"HIGH".equals(detectRisk(userQuery));
+                && StringUtils.hasText(carriedSessionSubject) && !"HIGH".equals(riskLevel);
         var retainedEvidenceBeforeExpansion = citableEvidence;
         Map<String, com.example.lms.service.verification.ClaimVerifierService.WebPassage> retainedBeforeExpansion =
                 retainedExplanation && verifyAnswer
@@ -5583,7 +5586,7 @@ public class ChatWorkflow {
         // Select a narrower public-source draft before the sole final verification.
         // The original no-information verdict never grants release permission.
         boolean supportedSubsetSelected = false;
-        if (verifyAnswer && !explicitTwoOfficialSources && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+        if (verifyAnswer && !explicitTwoOfficialSources && queryDomain.isLowRisk() && !"HIGH".equals(riskLevel)
                 && !evidenceReleaseRequired && !evidenceScopeBound
                 && (draft == null || draft.isBlank() || draft.toLowerCase(Locale.ROOT).contains("정보 없음"))
                 && promotionResult != null
@@ -5604,7 +5607,7 @@ public class ChatWorkflow {
             }
         }
         String requestedQuotation = evidenceScopeBound && verifyAnswer && !finalAnswerFallbackApplied
-                && !ChatRunExecutionContext.isProviderOriginalTextRequired() && !"HIGH".equals(detectRisk(userQuery))
+                && !ChatRunExecutionContext.isProviderOriginalTextRequired() && !"HIGH".equals(riskLevel)
                 && promotionResult != null
                 && promotionResult.status() == RagEvidenceAttributionService.PromotionStatus.PROMOTED
                 ? requestedAttachmentQuotation(userQuery, req, promptLocalDocs, citableEvidence,
@@ -5677,7 +5680,7 @@ public class ChatWorkflow {
                 && EvidenceAnswerComposer.supportedDescriptionExcerpt(userQuery, promptWebDocs, citableEvidence).isEmpty();
         var runForExcerpt = ChatRunExecutionContext.current();
         var publisherExcerpt = candidateOnlyBackground && webSearchRetriever != null && dynamicAutoText
-                && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
+                && lowRiskOrAcademicStudy && !"HIGH".equals(riskLevel)
                 && !evidenceScopeBound && !evidenceReleaseRequired && !externalFactIntent
                 && !interactionPolicyDecision.defensive() && !interactionPolicyDecision.strictEvidence()
                 && !Boolean.TRUE.equals(req.getOfficialSourcesOnly()) && !StringUtils.hasText(req.getDomainProfile())
@@ -5775,7 +5778,7 @@ public class ChatWorkflow {
                 || officialCitationVerificationRequired || recoverWeakDraft;
         boolean ordinaryWebExcerptAllowed = dynamicAutoText && webExcerptPolicyAllows;
         boolean verifiedSubsetReleaseAllowed = ordinaryTopicSearch && webExcerptPolicyAllows && lowRiskOrAcademicStudy
-                && !"HIGH".equals(detectRisk(userQuery)) && !requireVerifiedEvidence && !evidenceScopeBound
+                && !"HIGH".equals(riskLevel) && !requireVerifiedEvidence && !evidenceScopeBound
                 && !priorFallbackApplied && !supportedSubsetSelected;
         boolean mixedVisualWebSubset = !visualInputs.isEmpty() && useWeb && !explicitNoAdditionalSearch
                 && DocumentScopeQuestionPolicy.allowsPublicCorroboration(userQuery)
@@ -6327,7 +6330,7 @@ public class ChatWorkflow {
         if (recoverWeakDraft && finalVerificationReleaseBlocked) {
             citableEvidence = List.of();
         }
-        if (ordinaryTopicSearch && webExcerptPolicyAllows && queryDomain.isLowRisk() && !"HIGH".equals(detectRisk(userQuery))
+        if (ordinaryTopicSearch && webExcerptPolicyAllows && queryDomain.isLowRisk() && !"HIGH".equals(riskLevel)
                 && !requireVerifiedEvidence && !evidenceScopeBound && !recoverWeakDraft
                 && promotionResult != null
                 && promotionResult.status() == RagEvidenceAttributionService.PromotionStatus.PROMOTED) {
@@ -6357,7 +6360,7 @@ public class ChatWorkflow {
                 && !"STRICT".equalsIgnoreCase(GuardContextHolder.getOrDefault().getGuardLevel())
                 && !NoEvidenceChatFallback.hasExplicitUseVerification(llmReq);
         if (!recoverWeakDraft && (queryDomain.isLowRisk() || queryDomain == QueryDomain.STUDY)
-                && !"HIGH".equals(detectRisk(userQuery))
+                && !"HIGH".equals(riskLevel)
                 && (!"final_answer_blank".equals(releaseDecision.reasonCode()) || tryBlankExcerpt)) {
             releaseDecision = applyInsufficientVerificationRelease(releaseDecision,
                     tryBlankExcerpt || userQuery == null || userQuery.isBlank() ? finalQuery : userQuery,
@@ -6499,7 +6502,7 @@ public class ChatWorkflow {
                             finalVerificationStatus, finalVerificationAcceptedForMemory, noRetrievedEvidence)
                     : releaseDecision;
             if (provisional == releaseDecision && (citableEvidence.isEmpty() || recoveredVerificationUnavailable)
-                    && lowRiskOrAcademicStudy && !"HIGH".equals(detectRisk(userQuery))
+                    && lowRiskOrAcademicStudy && !"HIGH".equals(riskLevel)
                     && !privateSearchQuery(userQuery)) {
                 provisional = provisionalFeatureRelease(releaseDecision, userQuery,
                         finalVerificationStatus, finalVerificationAcceptedForMemory, noRetrievedEvidence,
@@ -7183,7 +7186,7 @@ public class ChatWorkflow {
         boolean retainIndependentTopicSources = !recommendationGapAccepted
                 && ordinaryTopicSearch && webExcerptPolicyAllows && queryDomain.isLowRisk()
                 && canReadPreviousTurn(req)
-                && !"HIGH".equals(detectRisk(userQuery)) && !requireVerifiedEvidence && !evidenceScopeBound
+                && !"HIGH".equals(riskLevel) && !requireVerifiedEvidence && !evidenceScopeBound
                 && (verifiedSubsetReleased || ordinaryCitedSubsetBody != null
                         || "claim_source_binding_unresolved".equals(releaseDecision.reasonCode())
                         || "verification_partial_withheld".equals(releaseDecision.reasonCode()))
@@ -12497,7 +12500,8 @@ public class ChatWorkflow {
         if (query == null || query.isBlank() || query.length() > 280 || isHighRiskQueryText(query)
                 || privateSearchQuery(query)) return null;
         var noWeb = COMPOSITE_NO_WEB.matcher(query.strip());
-        boolean prohibited = noWeb.find() || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(query);
+        boolean prohibited = noWeb.find()
+                || com.example.lms.gptsearch.decision.ConstraintRoutingResolver.hasExplicitWebSearchProhibition(query);
         String request = noWeb.replaceFirst("");
         // A source qualifier belongs only to its own lookup. Dependencies across clauses still veto the split.
         if (COMPOSITE_DEPENDENCY.matcher(request.replaceAll("공식\\s*자료\\s*기준으로", "")).find()) return null;
@@ -13300,10 +13304,16 @@ public class ChatWorkflow {
     private static String contributingLanes(List<RagEvidenceMetadata> evidence, List<Content> webDocs, boolean freshWeb,
             SubsystemState codex, SubsystemState legacy, List<Content> beforeCompression) {
         var lanes = new LinkedHashSet<String>();
-        var webSources = new HashSet<String>();
+        // A URL can have several provider versions. Wn identifies the cited prompt passage.
+        var citedWebSources = new java.util.HashMap<Integer, String>();
         for (var item : evidence) {
             switch (item.kind()) {
-                case "WEB" -> webSources.add(item.source());
+                case "WEB" -> {
+                    if (item.attachment() == null && item.source() != null && item.rank() != null
+                            && ("W" + item.rank()).equals(item.marker())) {
+                        citedWebSources.put(item.rank(), item.source());
+                    }
+                }
                 case "VECTOR" -> lanes.add("VECTOR_RAG");
                 case "KG" -> lanes.add("GRAPH_RAG");
                 case "LOCAL_DOC" -> lanes.add("LOCAL_DOCS");
@@ -13332,10 +13342,7 @@ public class ChatWorkflow {
             if (doc == null) continue;
             int rank = ++webRank;
             String rawUrl = RagEvidenceAttributionService.publicContentSourceUrl(doc);
-            if (!webSources.contains(rawUrl)) continue;
-            if (!openAiAdoptedKeys.isEmpty() && evidence.stream().noneMatch(item -> "WEB".equals(item.kind())
-                    && item.attachment() == null && Objects.equals(rawUrl, item.source())
-                    && Integer.valueOf(rank).equals(item.rank()) && ("W" + rank).equals(item.marker()))) continue;
+            if (rawUrl == null || !rawUrl.equals(citedWebSources.get(rank))) continue;
             if (isGraphPassage(doc)) {
                 lanes.add("GRAPH_RAG");
                 continue;
@@ -13377,7 +13384,7 @@ public class ChatWorkflow {
                 lanes.add("LEGACY_WEB");
             }
         }
-        if (!webSources.isEmpty() && (openAiAdoptedKeys.isEmpty() || matchedOtherWeb) && !lanes.contains("OPENAI_WEB")
+        if (matchedOtherWeb && !lanes.contains("OPENAI_WEB")
                 && !lanes.contains("CODEX_WEB") && !lanes.contains("LEGACY_WEB")) {
             if (legacy == SubsystemState.VERIFIED_OK) lanes.add("LEGACY_WEB");
             if (codex == SubsystemState.VERIFIED_OK
@@ -14303,9 +14310,61 @@ public class ChatWorkflow {
             + "(?:과\\s*(?:사실|내용|근거))?(?:을|를)?\\s*(?:다시\\s*)?"
             + "(?:정리해|비교해|요약해|설명해|알려|말해)\\s*(?:줘(?:요)?|주세요|봐)[.!?。？！]*$");
 
+    // A scoped question about the preceding document may reuse its verified passage.
+    // Never carry a new URL, API name, edition, or request for fresh results into that scope.
+    private static final Pattern PRIOR_DOCUMENT_DETAIL = Pattern.compile(
+            "^(?:(?:이어서|그럼|그러면|계속)\\h+(?:공식\\h*)?(?:문서|자료|출처|원문)(?:도|를|을)?"
+            + "\\h*(?:확인해|참고해)\\h*(?:줘|주세요)[.?!,]?\\h*"
+            + "|(?:그|같은|앞서\\h*본|방금\\h*본)\\h*(?:공식\\h*)?(?:문서|자료|원문|출처)에서\\h*)"
+            + "[가-힣A-Za-z ,]{1,64}(?:만|에\\h*대해|에\\h*관해|도)\\h*(?:더\\h*)?"
+            + "(?:설명해|정리해|알려)\\h*(?:줘|주세요)[.!?]*$");
+
+    // Resolve the source reference separately from the requested detail. Korean permits
+    // the evidence constraint either before the detail or immediately before the verb.
+    private static final Pattern SAME_DOCUMENT = Pattern.compile(
+            "(?:같은|앞서\\h*본|방금\\h*본|앞서\\h*인용한)\\h*(?:공식\\h*)?(?:출처|문서|원문|자료)"
+            + "(?:(?:을|를)\\h*(?:근거|바탕|기준))?(?:으)?로\\h+");
+    private static final Pattern DOCUMENT_DETAIL_REQUEST = Pattern.compile(
+            "^(?:그|이|해당)\\h*(?:메서드|함수|항목|조항|규정|문서|자료|설명|예시|절|표)"
+            + "[가-힣 ,]{1,78}(?:만|도|를|을|관해|대해|에서)\\h*$");
+    private static final Pattern DETAIL_VERB = Pattern.compile(
+            "(?:더\\h*)?(?:알려|설명해|정리해|요약해)\\h*(?:줘|주세요)[.!?]*$");
+
+    private static boolean requestsSameDocumentDetail(String scope) {
+        var reference = SAME_DOCUMENT.matcher(scope);
+        var verb = DETAIL_VERB.matcher(scope);
+        if (!reference.find() || !verb.find() || reference.end() > verb.start()) return false;
+        if (reference.start() == 0) {
+            String detail = scope.substring(reference.end(), verb.start()).strip();
+            return detail.matches("[가-힣 ,]{1,64}만");
+        }
+        return reference.end() == verb.start()
+                && DOCUMENT_DETAIL_REQUEST.matcher(scope.substring(0, reference.start())).matches();
+    }
+
+    // Elliptical method questions still require a verified source and matching history.
+    private static final String METHOD_PROPERTY = "(?:null(?:\\h*(?:값|원소|요소|처리|허용))?|"
+            + "(?:반환값의\\h*|요소의\\h*|원소의\\h*)?(?:순서|수정\\h*가능성|타입|변경\\h*가능성))";
+    private static final Pattern METHOD_PROPERTY_FOLLOW_UP = Pattern.compile(
+            "^(?:그럼|그러면|이어서)\\h+" + METHOD_PROPERTY
+            + "(?:\\h*(?:이나|나|와|과|,|및)\\h*" + METHOD_PROPERTY + ")?"
+            + "(?:(?:에\\h*대해(?:서)?|에\\h*관해(?:서)?)?(?:도|는|만)?\\h*(?:알려|설명해)\\h*(?:줘|주세요)"
+            + "|(?:는|도|가)?\\h*보장(?:돼|되나요|되니))[.?!]*$");
+
+    private static boolean isNormativeFollowUp(String question) {
+        if (question == null || question.length() > 300) return false;
+        String scope = RECAP_SEARCH_OPT_OUT_PREFIX.matcher(question.strip()).replaceFirst("");
+        if (PRIOR_ANSWER_SOURCE_RECAP.matcher(scope).matches()) return true;
+        if (scope.matches("(?s).*(?:다른|새로운|새로|최신|다시\\h*검색|비교|[A-Z]).*")) return false;
+        return METHOD_PROPERTY_FOLLOW_UP.matcher(scope).matches()
+                || PRIOR_DOCUMENT_DETAIL.matcher(scope).matches()
+                || (requestsSameDocumentDetail(scope)
+                    && !scope.matches("(?s).*(?:검색|조회|대신|찾아|별도|변경점|재확인).*"));
+    }
+
     private static boolean isPriorWebElaboration(String question) {
         return question != null && (FollowUpTopicCarryoverHelper.isPureElaboration(question)
-                || PRIOR_ANSWER_SOURCE_RECAP.matcher(question.strip()).matches());
+                || isNormativeFollowUp(question));
     }
 
     /** Whole-request follow-ups eligible for the previous turn's citable WEB passages. */
@@ -14342,7 +14401,7 @@ public class ChatWorkflow {
         var mode = request.getSearchMode();
         if ((mode != null && mode != com.example.lms.gptsearch.dto.SearchMode.AUTO
                 && mode != com.example.lms.gptsearch.dto.SearchMode.OFF)
-                || !NoEvidenceChatFallback.isExplicitNoAdditionalSearch(request.getMessage())
+                || !com.example.lms.gptsearch.decision.ConstraintRoutingResolver.hasExplicitWebSearchProhibition(request.getMessage())
                 || (request.getSearchScopes() != null && !request.getSearchScopes().isEmpty()
                         && !request.getSearchScopes().contains("web"))) return false;
         return isNoSearchRecapWording(request.getMessage());
@@ -14478,12 +14537,12 @@ public class ChatWorkflow {
     static String retainedNormativeQuestion(String recap, Long currentUserMessageId, Long originUserMessageId,
             List<ChatHistoryService.RecentHistoryTurn> history, List<Content> retained,
             Map<String, ClaimVerifierService.WebPassage> citablePassages) {
-        if (recap == null || !PRIOR_ANSWER_SOURCE_RECAP.matcher(recap.strip()).matches()
+        if (!isNormativeFollowUp(recap)
                 || !hasSingleVerifiedNormativeSource(retained) || citablePassages.size() != 1) return null;
         String source = RagEvidenceAttributionService.publicContentSourceUrl(retained.get(0));
         if (source == null || !source.equals(citablePassages.values().iterator().next().url())) return null;
         String original = retainedOriginQuestion(currentUserMessageId, originUserMessageId, history,
-                content -> PRIOR_ANSWER_SOURCE_RECAP.matcher(content).matches());
+                ChatWorkflow::isNormativeFollowUp);
         if (original == null) return null;
         var normative = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(original);
         return normative != null && normative.matches(source)
@@ -14502,8 +14561,15 @@ public class ChatWorkflow {
     }
 
     static String retainedOfficialPromptQuestion(String question, boolean verifiedOrigin) {
-        return verifiedOrigin ? question + "\n\nCover the factual requirements of the original question about these two sources"
-                + " in the conversation history. Follow this turn's procedure and format." : question;
+        if (!verifiedOrigin) return question;
+        if (METHOD_PROPERTY_FOLLOW_UP.matcher(question.strip()).matches()) {
+            return question + "\n\nUse only the supplied excerpt for the same method in the conversation history."
+                    + " Address each requested property separately. Preserve any conditions and end each supported"
+                    + " statement with its citation marker. For anything unspecified, say so separately without"
+                    + " implying a guarantee. Do not infer guarantees from examples or implementation details.";
+        }
+        return question + "\n\nCover the factual requirements of the original question about these two sources"
+                + " in the conversation history. Follow this turn's procedure and format.";
     }
 
     static boolean deferOfficialRecapExpansion(ChatRequestDto request, boolean verifyAnswer, String verifiedQuestion) {
@@ -14807,6 +14873,10 @@ public class ChatWorkflow {
                     + "|\\b(?:no|without)\\s+(?:citing|citations?|references?)\\b");
     private static final String REQUEST_END = "(?=[.!?。！？]|$)";
     private static final String KOREAN_DIRECTIVE_END = "\\s*(?:줘|주세요|주십시오)";
+    private static final Pattern KOREAN_WITH_CITATION = Pattern.compile(
+            "(?:출처|근거\\s*링크|원문\\s*링크|링크)(?:와|과)\\s*(?:함께|같이)\\s*"
+                    + "(?:(?:짧게|간단히|자세히|한국어로)\\s*)?(?:답해|답변해|알려|설명해|정리해)"
+                    + KOREAN_DIRECTIVE_END + REQUEST_END);
     private static final Pattern KOREAN_CITATION_REQUEST = Pattern.compile(
             "인용해(?:" + KOREAN_DIRECTIVE_END + "|\\s*" + REQUEST_END + ")"
                     + "|인용(?:해\\s*서|하고|한\\s*뒤)\\s*"
@@ -14833,7 +14903,8 @@ public class ChatWorkflow {
     static boolean requestsAttributedVerificationRepair(String query) {
         String text = QUOTED_CITATION_SPAN.matcher(sourceEvidenceSearchText(query)).replaceAll(match -> {
             String content = match.group().substring(1, match.group().length() - 1).strip();
-            return KOREAN_CITATION_REQUEST.matcher(content).find() || ENGLISH_CITATION_REQUEST.matcher(content).find()
+            return KOREAN_CITATION_REQUEST.matcher(content).find() || KOREAN_WITH_CITATION.matcher(content).find()
+                    || ENGLISH_CITATION_REQUEST.matcher(content).find()
                     ? " " : java.util.regex.Matcher.quoteReplacement(content);
         }).strip();
         if (CITATION_NEGATED.matcher(text).find()) return false;
@@ -14846,6 +14917,8 @@ public class ChatWorkflow {
             boolean authority = CITATION_AUTHORITY.matcher(normalized).find();
             if ((authority && ENGLISH_CITATION_REQUEST.matcher(normalized).find())
                     || (priorAuthority && REFERENTIAL_CITATION.matcher(normalized).matches())
+                    || ((authority || priorAuthority) && !NON_OFFICIAL_KOREAN_TARGET.matcher(normalized).find()
+                            && KOREAN_WITH_CITATION.matcher(normalized).find())
                     || (authority && !NON_OFFICIAL_KOREAN_TARGET.matcher(normalized).find()
                             && KOREAN_CITATION_REQUEST.matcher(normalized).find())) {
                 return true;
@@ -17556,7 +17629,7 @@ public class ChatWorkflow {
 
     static String composeRecentHistoryFallback(String query, String recentHistory, Long sessionId,
             java.util.List<ChatHistoryService.RecentHistoryTurn> historyWindow) {
-        if (query != null && PRIOR_ANSWER_SOURCE_RECAP.matcher(query.strip()).matches()) {
+        if (isNormativeFollowUp(query)) {
             return null;
         }
         // Corrections, calculations, and summaries use history as input to the model.

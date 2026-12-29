@@ -127,7 +127,7 @@ public class SearchDecisionService {
     private static final Pattern FOLLOW_UP_ARITHMETIC_KO = Pattern.compile(
             "(?iu)^(?:(?:그럼|그러면|그리고|자|이제|그럼요)\\h+)?"
                     + "(?:거기에?|거기다(?:가)?|거기서|거기에서|여기에?|그\\h*(?:결과|값|답|숫자|수)(?:에|에서|로)?"
-                    + "|(?:방금|직전)\\h+(?:나온|구한|계산한)\\h*(?:결과|값|답|숫자|수)(?:에|에서|로))"
+                    + "|(?:방금|직전)\\h+(?:(?:나온|구한|계산한)\\h*)?(?:결과|값|답|숫자|수)(?:에서|에|로))"
                     + "\\h*[^\\r\\n]{0,24}?" + ARITHMETIC_OPERAND + "[^\\r\\n]{0,20}?"
                     + "(?:더해(?:\\h*(?:줘|주세요|봐))?|더하(?:면|기)|빼(?:(?:\\h*(?:줘|주세요|봐))|면|기)|"
                     + "곱해(?:\\h*(?:줘|주세요|봐))?|곱하(?:면|기)|나눠(?:\\h*(?:줘|주세요|봐))?|나누(?:면|기))"
@@ -183,18 +183,12 @@ public class SearchDecisionService {
     private static final Pattern KOREAN_SEARCH_COMMAND = Pattern.compile(
             "(?:^|\\s)검색(?:해서(?=\\s)|해\\s*(?:줘|주세요)(?=\\s|[.!?]|$)|하라(?=\\s|[.!?]|$)|하여(?=\\s))");
 
-    private static final Pattern KOREAN_SEARCH_PROHIBITION = Pattern.compile(
-            "(?:^|\\s)검색(?:해서|하여)[^.!?\\n]*하지\\s*(?:마|말)");
 
     private static final Pattern SESSION_WEB_COMMAND = Pattern.compile(
             "(?:^|[;.!?。！？]\\s*|,\\s*and\\s+)(?:(?:then|now|please|(?:can|could|would) you)\\s+)*"
                     + "(?:search the web|browse the web|look up online|find online)\\b"
                     + "|(?:^|[;.!?。！？]\\s*)(?:(?:그럼|그러면|그리고)\\s+)?(?:웹(?:에서|으로)?\\s*)?"
                     + "검색(?:해서|해\\s*(?:줘|주세요)|하여)(?=\\s|[.!?。！？]|$)");
-    private static final Pattern SESSION_WEB_PROHIBITION = Pattern.compile(
-            "\\b(?:do not|don['’]t|without|never)\\s+(?:\\p{L}+\\s+){0,2}"
-                    + "(?:search(?:ing)?|brows(?:e|ing)|look(?:ing)? up|us(?:e|ing) (?:the )?(?:web|internet))\\b"
-                    + "|(?:검색|찾기|(?:웹|외부|인터넷)\\s*조회)(?:은|는|을|를)?\\s*(?:하지\\s*(?:마|말)|없이)");
 
     private static final Pattern ENGLISH_UPDATE_RELEASE_NEWS_INTENT = Pattern.compile(
             "(?<![\\p{L}\\p{N}\\p{M}\\p{Pc}])"
@@ -270,6 +264,11 @@ public class SearchDecisionService {
         return decide(query, mode, providerIds, topK, true);
     }
 
+    // In an elementary math definition, 공식 denotes a formula, not a request for an official source.
+    private static final Pattern MATH_FORMULA_DEFINITION = Pattern.compile(
+            "^(?:(?:이차|삼차|사차|일차)\\h*방정식(?:의)?\\h*(?:근의)?|피타고라스(?:의)?(?:\\h*정리)?"
+                    + "|(?:등비|등차)\\h*수열(?:의)?\\h*(?:합|일반항)?|(?:원|삼각형|사각형)(?:의)?\\h*(?:넓이|둘레))"
+                    + "\\h*공식(?:이|은)?\\h*(?:뭐야|뭐예요|무엇인가요|알려\\h*(?:줘|주세요))[\\h?!.？]*$");
     private static final Pattern SELF_CONTAINED_CHAT_TASK = Pattern.compile(
             "(?iu)^\\s*((?:translate|rewrite|proofread|summari[sz]e)\\b[^:\\r\\n]{0,100}"
                     + "|(?:이|다음|아래)\\s*(?:문장|문단|텍스트|글)(?:을|를|만)?\\s*"
@@ -313,8 +312,12 @@ public class SearchDecisionService {
     }
 
     private static boolean isSelfContainedPublicTask(String query, String normalizedQuery) {
+        return isSelfContainedPublicTask(query, normalizedQuery, ConstraintRoutingResolver.transformScope(query));
+    }
+
+    private static boolean isSelfContainedPublicTask(String query, String normalizedQuery,
+                                                     ConstraintRoutingResolver.TransformScope scope) {
         if (query == null) return false;
-        var scope = ConstraintRoutingResolver.transformScope(query);
         if (scope != null) return scope.standalone();
         String trimmed = query.strip();
         String lower = trimmed.toLowerCase(Locale.ROOT);
@@ -323,13 +326,16 @@ public class SearchDecisionService {
         }
         return SELF_CONTAINED_ARITHMETIC.matcher(trimmed).matches()
                 || SELF_CONTAINED_KOREAN_ARITHMETIC.matcher(trimmed).matches()
+                || MATH_FORMULA_DEFINITION.matcher(trimmed).matches()
                 || NUMERIC_RESULT_REQUEST.matcher(trimmed).matches()
                 || isSelfContainedWonTask(trimmed, normalizedQuery)
                 || SELF_CONTAINED_GREETING.matcher(trimmed).matches()
                 || SearchVolatilityClassifier.isSocialGreetingOrWellWish(trimmed)
                 || SearchVolatilityClassifier.isSelfContainedInlineTask(trimmed)
                 || isSelfContainedTextTransform(query)
-                || ConstraintRoutingResolver.isSelfContainedVisitorTurn(trimmed);
+                || ConstraintRoutingResolver.isSelfContainedVisitorTurn(trimmed)
+                || (trimmed.startsWith("비공식 ") && (trimmed.contains("이름") || trimmed.contains("별명"))
+                    && ConstraintRoutingResolver.isSelfContainedVisitorTurn(trimmed.substring("비공식 ".length()).strip()));
     }
 
     private static boolean isSelfContainedWonTask(String query, String normalizedQuery) {
@@ -474,10 +480,12 @@ public class SearchDecisionService {
                                   boolean recordTrace) {
         if (mode == null) mode = SearchMode.AUTO;
         String effectiveQuery = ConstraintRoutingResolver.normalizePhoneticAsr(query);
-        var intent = QueryIntentSignals.analyze(ConstraintRoutingResolver.routingInstruction(effectiveQuery));
+        var scope = ConstraintRoutingResolver.transformScope(effectiveQuery);
+        String instruction = scope == null ? effectiveQuery : scope.instruction();
+        var intent = QueryIntentSignals.analyze(instruction);
         String q = intent.normalizedQuery().toLowerCase(Locale.ROOT);
         boolean personalExperiential = ConstraintRoutingResolver.isPersonalExperientialTurn(effectiveQuery);
-        boolean selfContained = isSelfContainedPublicTask(effectiveQuery, intent.normalizedQuery());
+        boolean selfContained = isSelfContainedPublicTask(effectiveQuery, intent.normalizedQuery(), scope);
         boolean stableConcept = STABLE_ATTRIBUTE_DEFINITION.matcher(q).matches()
                 || isExplicitGeneralConceptOnly(effectiveQuery);
         boolean volatileFact = !personalExperiential && !selfContained && !stableConcept
@@ -510,6 +518,13 @@ public class SearchDecisionService {
                 providers.add(ProviderId.NAVER);
                 providers.add(ProviderId.TAVILY);
             }
+        }
+        if (mode != SearchMode.OFF && ConstraintRoutingResolver.instructionProhibitsWeb(instruction)) {
+            if (recordTrace) {
+                recordSkippedWebSearchTrace();
+            }
+            return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
+                    "explicit_no_search_opt_out", DynamicRagRoute.DIRECT_ANSWER);
         }
         if (mode != SearchMode.OFF && providers.isEmpty()) {
             return new SearchDecision(false, SearchDecision.Depth.LIGHT, providers, k,
@@ -622,7 +637,6 @@ public class SearchDecisionService {
                 || ConstraintRoutingResolver.isCrossAccountPrivateChatRequest(query));
         boolean explicitTextOptOut = isExplicitAutoSearchOptOut(query);
         boolean internalOnlyRagRequired = !privacyBlocked
-                && (mode == null || mode == SearchMode.AUTO || mode == SearchMode.OFF)
                 && constraint != null
                 && constraint.webSearchConstraint() == RoutingConstraintDecision.TriConstraint.FORBIDDEN
                 && constraint.ragConstraint() == RoutingConstraintDecision.TriConstraint.REQUIRED;
@@ -777,14 +791,7 @@ public class SearchDecisionService {
     }
 
     public static boolean isExplicitAutoSearchOptOut(String query) {
-        if (query == null || query.isBlank()) {
-            return false;
-        }
-        String instruction = ConstraintRoutingResolver.routingInstruction(query);
-        String q = QueryIntentSignals.analyze(instruction).normalizedQuery().toLowerCase(Locale.ROOT);
-        return com.example.lms.service.NoEvidenceChatFallback.isExplicitNoAdditionalSearch(instruction)
-                || KOREAN_SEARCH_PROHIBITION.matcher(q).find()
-                || SESSION_WEB_PROHIBITION.matcher(q).find()
+        return ConstraintRoutingResolver.hasExplicitWebSearchProhibition(query)
                 || ConstraintRoutingResolver.isAttachmentOnlyEvidenceRequest(query);
     }
 
@@ -1005,9 +1012,7 @@ public class SearchDecisionService {
 
     static boolean hasExplicitWebLookupIntent(String query) {
         String q = query == null ? "" : query;
-        if (SESSION_WEB_PROHIBITION.matcher(q).find()
-                || KOREAN_SEARCH_PROHIBITION.matcher(q).find()
-                || com.example.lms.service.NoEvidenceChatFallback.isExplicitNoAdditionalSearch(query)) {
+        if (ConstraintRoutingResolver.instructionProhibitsWeb(query)) {
             return false;
         }
         boolean koreanWebLookup = q.contains("웹") && containsAny(q,
@@ -1023,19 +1028,19 @@ public class SearchDecisionService {
         boolean korean = query != null && KOREAN_OFFICIAL_PAGE_CITATION.matcher(query.toLowerCase(Locale.ROOT)).find();
         if (!korean && !OFFICIAL_PAGE_CITATION.matcher(lowerCase).find()) return false;
         String command = unquotedSearchCommand(query, korean);
-        return !SESSION_WEB_PROHIBITION.matcher(command).find()
-                && !KOREAN_SEARCH_PROHIBITION.matcher(command).find()
+        return !ConstraintRoutingResolver.instructionProhibitsWeb(query)
                 && (OFFICIAL_PAGE_CITATION.matcher(command).find() || KOREAN_OFFICIAL_PAGE_CITATION.matcher(command).find());
     }
 
     private static boolean hasExplicitDocumentLookupIntent(String query) {
         return (RequestedSourceUrl.fromQuery(query) != null || WebSearchRetriever.requestsOfficialDocument(query))
-                && !SESSION_WEB_PROHIBITION.matcher(unquotedSearchCommand(query, false)).find();
+                && !ConstraintRoutingResolver.instructionProhibitsWeb(query);
     }
 
     private static boolean hasSessionWebCommand(String query) {
         String command = unquotedSearchCommand(query, false);
-        return SESSION_WEB_COMMAND.matcher(command).find() && !SESSION_WEB_PROHIBITION.matcher(command).find();
+        return SESSION_WEB_COMMAND.matcher(command).find()
+                && !ConstraintRoutingResolver.hasExplicitWebSearchProhibition(query);
     }
 
     private static String unquotedSearchCommand(String query, boolean preservePunctuation) {
@@ -1047,7 +1052,7 @@ public class SearchDecisionService {
         return command.strip().toLowerCase(Locale.ROOT);
     }
 
-    private static boolean hasFactVerificationIntent(String query) {
+    static boolean hasFactVerificationIntent(String query) {
         String q = query == null ? "" : query;
         return containsAny(q,
                 "사실관계", "팩트체크", "팩트 체크", "교차 검증", "교차검증",
@@ -1128,7 +1133,7 @@ public class SearchDecisionService {
 
     private static boolean hasExternalTechnicalDocIntent(String query, String normalizedLower) {
         if (query == null || query.isBlank() || normalizedLower == null
-                || KOREAN_SEARCH_PROHIBITION.matcher(normalizedLower).find()
+                || ConstraintRoutingResolver.hasExplicitWebSearchProhibition(query)
                 || LOCAL_DEFINITION_PREFIX.matcher(query.strip()).find()
                 || normalizedLower.contains("로컬에서")
                 || LOCAL_UPDATE_COMMAND.matcher(normalizedLower).find()

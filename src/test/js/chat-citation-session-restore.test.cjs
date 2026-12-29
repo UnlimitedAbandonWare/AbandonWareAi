@@ -21,7 +21,8 @@ function load(names, sandbox) {
 class Element {
   constructor(tag='div') { this.tagName=tag.toUpperCase(); this.dataset={}; this.children=[]; this.ownText=''; this.className=''; this.attributes={}; }
   get textContent() { return this.ownText + this.children.map(c=>c.textContent).join(''); }
-  set textContent(v) { this.ownText=String(v??''); this.children=[]; }
+  set textContent(v) { this.ownText=''; this.children=[]; if (v) this.appendChild(new TextNode(v)); }
+  get childNodes() { return this.children; }
   get childElementCount() { return this.children.length; }
   get lastElementChild() { return this.children.at(-1); }
   append(...nodes) { for (const n of nodes.flat()) this.appendChild(n); }
@@ -94,7 +95,8 @@ function loadEvidenceRail() {
   return load(['normalizedAnswerMode','finalAnswerMode','projectExecutionTraceForEvidence','evidenceTraceFacts','boundedEvidenceCount','hasPositiveEvidenceCount','successfulRetrievalCount','evidenceRetrievalRows','sameTurnEvidenceRailInput','allExecutedRetrievalsZero','webRetrievalReturnedHits','finalVerificationIncompleteWithZeroPublicCitations','emptyEvidenceState','prioritizedEvidenceItems','evidenceCitationState','presentEvidenceQuality','hasExplicitExternalUnavailable','appendEvidenceQualityBadge','evidenceRailSignature','latestEvidenceRail','mountEvidenceRail','renderEvidenceRail','appendRestoredTranscriptMessage',
     'strictBackendSessionId', 'normalizeMessageTurnId', 'TURN_TRACE_SNAPSHOT_ID', 'TURN_TRACE_FIELD_KEY',
     'TURN_TRACE_FIELD_VALUE', 'TURN_TRACE_MAX_ENTRIES', 'TURN_TRACE_MAX_FIELDS', 'validateTurnTraces',
-    'turnTracesByTurnId', 'validateSessionDetail', 'restorePersistedRunAnswer'], context);
+    'turnTracesByTurnId', 'validateSessionDetail', 'rememberAnswerBody','visibleAnswerElement','hasVisibleAnswer',
+    'restorePersistedRunAnswer'], context);
 }
 
 const terminalTrace = {
@@ -176,7 +178,8 @@ for (const { name, fields, turnFields, live, context, badge } of restoreProvenan
     const message = { role: 'assistant', content: answer, turnId, evidence: [], ...fields };
     const turnTraces = [{ turnId: 99, snapshotId: 'other', fields: { modelUsed: 'history:fallback:recent' } }];
     if (turnFields) turnTraces.push({ turnId, snapshotId: 'exact', fields: turnFields });
-    const detail = { id: sid, messages: [message], turnTraces, modelUsed: 'history:fallback:recent' };
+    const receipt = {currentRun:true,persisted:true,userMessageId:6,assistantMessageId:turnId,lastAssistant:answer};
+    const detail = { id: sid, messages: [message,{role:'user',turnId:6,content:'question'}], turnTraces, modelUsed: 'history:fallback:recent' };
     const validated = c.validateSessionDetail(sid, detail);
     c.state.currentSessionId = sid;
     c.apiCall = async () => ({ json: async () => detail });
@@ -189,14 +192,22 @@ for (const { name, fields, turnFields, live, context, badge } of restoreProvenan
     const transcript = c.appendRestoredTranscriptMessage(validated.messages[0], sid, c.turnTracesByTurnId(validated.turnTraces));
     const target = new Element();
     target.isConnected = true;
-    target.dataset = { turnId: String(turnId), sessionId: String(sid) };
+    target.dataset = { turnId: String(turnId), sessionId: String(sid), speaker:'assistant', state:'ready' };
+    c.dom.chatMessages = { children:[target] };
+    Object.assign(c,{renderedAnswerBodies:new WeakMap(),streamCancelRequested:false,isAssistantStreamStopped:()=>false});
+    target.textContent=answer;
+    c.rememberAnswerBody(target,answer);
     target.__awxEvidenceRailItems = [{ marker: 'W1', title: 'Stale', source: 'https://docs.example/stale' }];
-    assert.equal(await c.restorePersistedRunAnswer(run, answer, turnId, target), true);
+    assert.equal(await c.restorePersistedRunAnswer(run, receipt, target), true);
 
     const liveFinal = new Element();
     c.dom.chatMessages = { children: [liveFinal] };
+    liveFinal.isConnected=true;
+    Object.assign(liveFinal.dataset,{speaker:'assistant',state:'ready'});
+    liveFinal.textContent=answer;
+    c.rememberAnswerBody(liveFinal,answer);
     c.visibleFinalRuns.set(liveFinal, run);
-    assert.equal(await c.restorePersistedRunAnswer(run, answer, turnId), true);
+    assert.equal(await c.restorePersistedRunAnswer(run, receipt), true);
 
     for (const [path, node] of Object.entries({ transcript, target, liveFinal })) {
       const rail = node.querySelector('.evidence-rail');

@@ -1,12 +1,34 @@
 import hashlib
 import json
+import sys
 import tempfile
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest.mock import patch
 
 import git_shared_context as context
+
+
+class BlobWarningTests(unittest.TestCase):
+    def test_python_warning_identifies_each_path_for_the_same_blob(self):
+        paths = ("scripts/one.py", "tools/two.py")
+        source = b"def pattern():\n    return '\\d'\n"
+        oid = "a" * 40
+        header = f"{oid} blob {len(source)}\n".encode("ascii")
+        batch = (header + source + b"\n") * len(paths)
+        with patch.object(context, "git", side_effect=[header * len(paths), batch]), \
+                warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            parsed = context.parse_blobs(Path("."), [(path, oid) for path in paths])
+
+        category = SyntaxWarning if sys.version_info >= (3, 12) else DeprecationWarning
+        self.assertEqual([(w.filename, w.lineno, w.category) for w in seen],
+                         [(f"<{path}>", 2, category) for path in paths])
+        expected = context.symbols(".py", b"def pattern():\n    return '\\\\d'\n")
+        self.assertEqual(expected["coverage"], "ast")
+        self.assertEqual(parsed, dict.fromkeys(paths, expected))
 
 
 class GitStageTests(unittest.TestCase):

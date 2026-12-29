@@ -77,6 +77,46 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ChatWorkflowFinalVerificationReleaseGateTest {
+    @Test
+    void koreanCitationAdverbBindsToTheRequestedOfficialDocument() {
+        assertTrue(ChatWorkflow.requestsAttributedVerificationRepair(
+                "Java 21 TreeSet의 순서 규칙을 공식 API에서 찾아 근거 링크와 함께 간단히 설명해 줘."));
+        assertTrue(ChatWorkflow.requestsAttributedVerificationRepair(
+                "이 공식 문서에서 필드를 확인해 줘. 기본값을 출처와 함께 알려 줘."));
+        assertFalse(ChatWorkflow.requestsAttributedVerificationRepair(
+                "공식 페이지를 읽어 줘. 개인 블로그 출처와 함께 알려 줘."));
+        assertFalse(ChatWorkflow.requestsAttributedVerificationRepair(
+                "공식 API 문서에서 인용하지 마. 기본값을 링크와 함께 알려 줘."));
+        assertFalse(ChatWorkflow.requestsAttributedVerificationRepair(
+                "이 문장을 번역해 줘. ‘공식 자료를 출처와 함께 알려 줘.’"));
+    }
+
+    @Test
+    void extractingOneLookupDoesNotDiscardAnOptOutFromAnotherClause() {
+        String general = "토트백에 챙겨 갈 것 두 가지만 콕 집어 줘.";
+        String current = "오늘 원주 해 지는 정확한 시각이랑 ";
+        assertNotNull(ChatWorkflow.independentLookupClause(current + general));
+        assertNull(ChatWorkflow.independentLookupClause("웹 없이 " + current + general));
+        assertNull(ChatWorkflow.independentLookupClause(current + "웹 없이 " + general));
+    }
+
+    @Test
+    void attachmentInstructionsDistinguishDerivedValuesFromMissingInputs() {
+        String source = "attachment:00000000-0000-0000-0000-000000000019";
+        var item = new RagEvidenceMetadata("D1", "LOCAL_DOC", "fees.txt", source, null, null, null, 1, 1.0,
+                "test", new RagEvidenceMetadata.AttachmentProvenance(source, 1L, "fees.txt", "reference", "line 1"));
+        var plain = com.example.lms.prompt.PromptContext.builder()
+                .userQuery("첨부 요금표 기준으로 8회 이용 금액을 정수로 표시해 줘.").build();
+        var builder = new StandardPromptBuilder();
+        String rule = "derive a result only when";
+        assertFalse(builder.buildInstructions(plain).contains(rule));
+        var attached = plain.toBuilder().evidence(List.of(item)).build();
+        assertTrue(builder.buildInstructions(attached).contains(rule));
+        String brief = builder.buildInstructions(attached.toBuilder().verbosityHint("brief").minWordCount(0).build());
+        assertTrue(brief.contains(rule));
+        assertTrue(brief.contains("not specified"));
+    }
+
 
     @ParameterizedTest
     @ValueSource(strings = {"fence", "inline", "math", "escaped", "appendix", "code-only", "both", "unknown"})
@@ -2492,6 +2532,47 @@ class ChatWorkflowFinalVerificationReleaseGateTest {
                 assertEquals("outage".equals(variant), result.content().contains("일부 장애"));
                 assertEquals("UNVERIFIED", TraceStore.get("finalAnswer.releaseStatus"));
                 assertEquals(false, TraceStore.get("finalAnswer.memorySaveAllowed"));
+            }
+        } finally {
+            clearWorkflowState();
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void explicitSearchVetoFencesPublicAdaptiveAndPlainExecution(boolean publicAdaptive, boolean veto) {
+        var fixture = publicWebFixture();
+        when(fixture.model().chat(anyList())).thenReturn(recordedReply("The fixture has no live temperature reading."));
+        var web = mock(com.example.lms.service.rag.WebSearchRetriever.class);
+        ReflectionTestUtils.setField(fixture.workflow(), "webSearchRetriever", web);
+        var suppliedCalls = new java.util.concurrent.atomic.AtomicInteger();
+        clearWorkflowState();
+        try {
+            TraceStore.putInternal("web.publicAdaptive", publicAdaptive);
+            String query = "What is the current temperature in Seoul?";
+            if (veto) query += " No need to look it up.";
+            var request = ChatRequestDto.builder().message(query).model("release-gate-recording-fake")
+                    .mode("BALANCED").polish(false)
+                    .searchMode(publicAdaptive ? SearchMode.AUTO : SearchMode.FORCE_LIGHT)
+                    .executionMode(com.example.lms.domain.enums.ExecutionMode.AUTO)
+                    .useWebSearch(true).useRag(false)
+                    .retrievalRequestIntent(new ChatRequestDto.RetrievalRequestIntent(true, false)).build();
+
+            fixture.workflow().continueChat(request, (ChatWorkflow.WebEvidenceSupplier) ignored -> {
+                suppliedCalls.incrementAndGet();
+                return List.of();
+            });
+            long retrievedCalls = org.mockito.Mockito.mockingDetails(web).getInvocations().stream()
+                    .filter(invocation -> invocation.getMethod().getName().equals("retrieve")).count();
+            if (veto) {
+                assertEquals(0, suppliedCalls.get() + retrievedCalls);
+                assertEquals(Boolean.TRUE, TraceStore.get("retrieval.explicitNoAdditionalSearch"));
+            } else {
+                assertTrue(suppliedCalls.get() + retrievedCalls > 0, "positive control must reach web retrieval");
+            }
+            if (publicAdaptive) {
+                assertEquals(veto ? "explicit_no_search_opt_out" : "current_or_verified_fact",
+                        TraceStore.get("rag.dynamic.routeReason"));
             }
         } finally {
             clearWorkflowState();

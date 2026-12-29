@@ -153,6 +153,19 @@ class ChatStreamTerminalLifecycleTest {
     }
 
     @Test
+    void upstreamSocketResetStillTerminatesBothLiveAndReplay() {
+        assertTerminalContract(new IllegalStateException(PRIVATE_FIXTURE,
+                new java.net.SocketException("Connection reset by peer")));
+    }
+
+    @Test
+    void upstreamSocketResetAfterDetachmentStillTerminatesReplay() {
+        assertTerminalContract(new IllegalStateException(PRIVATE_FIXTURE,
+                new java.net.SocketException("Connection reset by peer")), false, null,
+                null, false, false, false, null, true);
+    }
+
+    @Test
     void strictIncompleteDoesNotPublishUnverifiedDraft() {
         assertIncomplete("STRICT", false, false);
     }
@@ -228,6 +241,14 @@ class ChatStreamTerminalLifecycleTest {
     private void assertTerminalContract(Throwable failure, boolean cancelBeforeFailure, String mode,
                                         Boolean verification, boolean visible, boolean sync, boolean recap,
                                         Runnable searchStages) {
+        assertTerminalContract(failure, cancelBeforeFailure, mode, verification, visible, sync, recap, searchStages, false);
+    }
+
+    private void assertTerminalContract(Throwable failure, boolean cancelBeforeFailure, String mode,
+                                        Boolean verification, boolean visible, boolean sync, boolean recap,
+                                        Runnable searchStages, boolean detach) {
+        var entered = new CompletableFuture<Void>();
+        var detached = new CompletableFuture<Void>();
         var history = mock(ChatHistoryService.class);
         var chat = mock(ChatService.class);
         var settings = mock(SettingsService.class);
@@ -247,6 +268,10 @@ class ChatStreamTerminalLifecycleTest {
         when(history.startNewSession(any(), any(), any(), any(), any())).thenReturn(Optional.of(session));
         var retained = new java.util.concurrent.atomic.AtomicReference<com.example.lms.service.ChatWorkflow.WebEvidenceSupplier>();
         when(chat.continueChat(any(ChatRequestDto.class), any())).thenAnswer(call -> {
+            if (detach) {
+                entered.complete(null);
+                detached.get(10, TimeUnit.SECONDS);
+            }
             if (searchStages != null) searchStages.run();
             if (recap) {
                 if (com.example.lms.service.ChatWorkflow.isPriorWebEvidenceRequest(call.getArgument(0))
@@ -304,8 +329,23 @@ class ChatStreamTerminalLifecycleTest {
                 verify(history, never()).appendMessageReturningId(anyLong(), eq("assistant"), any());
                 return;
             }
-            var live = controller.chatStream(dto, false, false, null, http)
-                    .collectList().block(Duration.ofSeconds(10));
+            var stream = controller.chatStream(dto, false, false, null, http);
+            if (detach) {
+                var subscription = stream.subscribe();
+                try {
+                    entered.orTimeout(10, TimeUnit.SECONDS).join();
+                } finally {
+                    subscription.dispose();
+                    detached.complete(null);
+                }
+                var sameRun = runs.currentRunToken(SESSION).orElseThrow();
+                assertContract(runs.attachExact(SESSION, sameRun).orElseThrow()
+                        .collectList().block(Duration.ofSeconds(10)));
+                verify(chat).continueChat(any(ChatRequestDto.class), any());
+                verify(history, never()).appendMessageReturningId(anyLong(), eq("assistant"), any());
+                return;
+            }
+            var live = stream.collectList().block(Duration.ofSeconds(10));
             verify(chat).continueChat(any(ChatRequestDto.class), any());
             if (recap) assertRecapOnly(retained.get());
             var token = runs.currentRunToken(SESSION).orElseThrow();

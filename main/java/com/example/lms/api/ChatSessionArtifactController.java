@@ -108,13 +108,16 @@ public class ChatSessionArtifactController {
             @PathVariable("artifactId") String artifactId,
             @RequestParam(value = "download", defaultValue = "false") boolean download,
             Authentication authentication) {
-        if (id == null || id <= 0 || artifactId == null || !artifactId.matches("[0-9a-fA-F]{12}")) {
+        boolean trace = "answer-trace".equals(family);
+        if (id == null || id <= 0 || artifactId == null || (trace
+                ? !ChatTraceMetaMessageRestorer.isSafeTraceSnapshotId(artifactId)
+                : !artifactId.matches("[0-9a-fA-F]{12}"))) {
             return ResponseEntity.notFound().build();
         }
         if (family == null || !family.matches("[a-zA-Z0-9_-]{1,48}")) {
             return ResponseEntity.badRequest().build();
         }
-        ChatSession session = historyService.getSessionForRequest(id);
+        ChatSession session = trace ? null : historyService.getSessionForRequest(id);
         if (session == null) {
             session = historyService.getSessionWithMessages(id);
         }
@@ -126,6 +129,21 @@ public class ChatSessionArtifactController {
             return forbiddenResponse(id, auth.reasonCode());
         }
 
+        if (trace) {
+            for (var entry : ownedTracePointers(session).entrySet()) {
+                var ptr = entry.getValue();
+                if (!artifactId.equals(ptr.snapshotId())) continue;
+                // Only the validated durable fields are available here. Never include admin ring or event data.
+                if (download) {
+                    return ChatTraceBundleResponseBuilder.build(ptr, entry.getKey().getCreatedAt(), null,
+                            objectMapper, null, AwxBuildTag::tag, ignored -> {});
+                }
+                return buildArtifactEntityResponse(id, family, artifactId, Map.of(
+                        "artifactId", artifactId, "turnId", ptr.assistantMessageId(),
+                        "summary", ptr.projection(), "diagnostics", ptr.diagnostics()), false);
+            }
+            return ResponseEntity.notFound().build();
+        }
         AgentToolArtifactWriter writer = artifactWriterProvider == null ? null : artifactWriterProvider.getIfAvailable();
         if (writer == null) {
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).build();
@@ -177,28 +195,54 @@ public class ChatSessionArtifactController {
         }
     }
 
+    private static Map<ChatMessage, ChatTraceMetaMessageRestorer.SnapshotPointer> ownedTracePointers(
+            ChatSession session) {
+        var rows = session.getMessages();
+        if (rows == null || rows.isEmpty()) return Map.of();
+        Map<Long, Integer> ids = new LinkedHashMap<>();
+        Map<Long, Integer> targets = new LinkedHashMap<>();
+        Map<String, Integer> snapshots = new LinkedHashMap<>();
+        Set<Long> assistants = new LinkedHashSet<>();
+        Map<ChatMessage, ChatTraceMetaMessageRestorer.SnapshotPointer> pointers = new java.util.IdentityHashMap<>();
+        for (ChatMessage row : rows) {
+            if (row == null) continue;
+            ids.merge(row.getId(), 1, Integer::sum);
+            boolean local = row.getSession() != null && session.getId().equals(row.getSession().getId());
+            if (local && "assistant".equals(row.getRole())) assistants.add(row.getId());
+            if (!"system".equals(row.getRole())) continue;
+            ChatTraceMetaMessageRestorer.parseSnapshotPointer(row.getContent(), row.getId()).ifPresent(ptr -> {
+                snapshots.merge(ptr.snapshotId(), 1, Integer::sum);
+                targets.merge(ptr.assistantMessageId(), 1, Integer::sum);
+                if (local) pointers.put(row, ptr);
+            });
+        }
+        pointers.entrySet().removeIf(entry -> {
+            Long id = entry.getKey().getId();
+            Long target = entry.getValue().assistantMessageId();
+            return id == null || id <= 0 || target == null || target <= 0 || !assistants.contains(target)
+                    || ids.get(id) != 1 || ids.get(target) != 1 || targets.get(target) != 1
+                    || snapshots.get(entry.getValue().snapshotId()) != 1;
+        });
+        return pointers;
+    }
+
     private void collectTraceBundleArtifacts(
             ChatSession session, int limit, List<Map<String, Object>> sink) {
         List<ChatMessage> messages = session.getMessages();
         if (messages == null || messages.isEmpty() || limit <= 0) {
             return;
         }
+        var pointers = ownedTracePointers(session);
         TraceSnapshotStore ringStore = traceSnapshotStoreProvider == null ? null : traceSnapshotStoreProvider.getIfAvailable();
         Set<String> validSessionHashes = Set.of(
                 SafeRedactor.hashValue(Long.toString(session.getId())),
                 SafeRedactor.hashValue("chat-" + session.getId()));
 
-        for (int i = messages.size() - 1; i >= 0 && sink.size() < limit; i--) {
+        int priorCount = sink.size();
+        for (int i = messages.size() - 1; i >= 0 && sink.size() - priorCount < limit; i--) {
             ChatMessage msg = messages.get(i);
-            if (msg == null || !"system".equals(msg.getRole())) {
-                continue;
-            }
-            Optional<ChatTraceMetaMessageRestorer.SnapshotPointer> parsed =
-                    ChatTraceMetaMessageRestorer.parseSnapshotPointer(msg.getContent(), msg.getId());
-            if (parsed.isEmpty()) {
-                continue;
-            }
-            ChatTraceMetaMessageRestorer.SnapshotPointer ptr = parsed.get();
+            var ptr = pointers.get(msg);
+            if (ptr == null) continue;
             String snapId = ptr.snapshotId();
             TraceSnapshotStore.TraceSnapshot ringSnap = ringStore == null ? null : ringStore.get(snapId).orElse(null);
             boolean ringSessionVerified = ringSnap != null
@@ -217,7 +261,7 @@ public class ChatSessionArtifactController {
             long createdMs = msg.getCreatedAt() == null
                     ? 0L
                     : msg.getCreatedAt().toInstant(ZoneOffset.UTC).toEpochMilli();
-            String baseTraceUrl = "/api/chat/sessions/" + session.getId() + "/traces/" + snapId + "/html";
+            String baseTraceUrl = "/api/chat/sessions/" + session.getId() + "/artifacts/answer-trace/" + snapId;
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("artifactId", snapId);
             item.put("kind", "trace-bundle");
@@ -228,7 +272,7 @@ public class ChatSessionArtifactController {
             item.put("sourceVersion", AwxBuildTag.tag());
             item.put("createdAtMillis", createdMs);
             item.put("viewUrl", baseTraceUrl);
-            item.put("exportUrl", baseTraceUrl + "?format=bundle");
+            item.put("exportUrl", baseTraceUrl + "?download=true");
             item.put("reuseSummary", buildTraceReuseSummary(ptr));
             sink.add(item);
         }
@@ -280,15 +324,12 @@ public class ChatSessionArtifactController {
     private static List<String> sessionScopeCandidates(Long sessionId, String ownerIdentity) {
         String sid = Long.toString(sessionId);
         String ownerHash = SafeRedactor.hashValue(ownerIdentity);
+        // Internal tools can supply a session label without a chat owner. Those records stay private.
         return List.of(
                 sid + "|" + sid + "|" + ownerHash,
-                sid + "|" + sid + "|",
                 "chat-" + sid + "|chat-" + sid + "|" + ownerHash,
-                "chat-" + sid + "|chat-" + sid + "|",
                 sid + "||" + ownerHash,
-                sid + "||",
-                "chat-" + sid + "||" + ownerHash,
-                "chat-" + sid + "||");
+                "chat-" + sid + "||" + ownerHash);
     }
 
     private OwnerResolution authorizeExactOwner(ChatSession session, Authentication authentication) {

@@ -252,7 +252,7 @@ public class NamedEntityValidator {
         return new ArrayList<>(missing);
     }
 
-    private static String claimText(String answer) {
+    public static String claimText(String answer) {
         // Citation binding checks the original answer. Citation markers are not names.
         return answer == null ? null : ANSWER_CITATION_SYNTAX.matcher(answer).replaceAll(" ");
     }

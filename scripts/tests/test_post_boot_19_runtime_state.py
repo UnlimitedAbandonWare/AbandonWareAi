@@ -77,8 +77,9 @@ class TestPostBoot19RuntimeState(unittest.TestCase):
         set_mtime(lock, ts)
         return lock
 
-    def test_dead_preboot_g2_state_archived_and_lock_repaired_only_in_apply(self):
+    def test_dead_preboot_g2_state_archived_only_in_apply_and_byte_lock_preserved(self):
         lock = self.write_operation_lock()
+        before_lock_stat = lock.stat()
         candidate = self.paths.g2_runtime / 'candidate.json'
         transaction = self.paths.g2_runtime / 'transaction.json'
         manage = self.paths.g2_runtime / 'manage.py'
@@ -98,19 +99,23 @@ class TestPostBoot19RuntimeState(unittest.TestCase):
         dry_map = self.target_map(dry)
         self.assertEqual('would-archive', dry_map['g2-candidate']['action'])
         self.assertEqual('would-archive', dry_map['g2-transaction']['action'])
-        self.assertEqual('would-repair', dry_map['g2-operation-lock']['action'])
+        self.assertEqual('keep', dry_map['g2-operation-lock']['action'])
+        self.assertEqual('coordination-lock-preserved', dry_map['g2-operation-lock']['reason'])
 
         before_lock_bytes = lock.read_bytes()
         result = self.mod.run_audit(self.paths, apply=True, boot_time=BOOT, probe_pid=fake_probe)
         result_map = self.target_map(result)
         self.assertFalse(candidate.exists(), 'proven dead preboot candidate state should be archived away')
         self.assertFalse(transaction.exists(), 'terminal dead preboot transaction state should be archived away')
-        self.assertTrue(lock.exists(), 'operation.lock is repaired in place, never deleted')
+        self.assertTrue(lock.exists(), 'operation.lock must remain intact')
         self.assertEqual(b'0', before_lock_bytes)
         self.assertEqual(b'0', lock.read_bytes())
         self.assertEqual('archived', result_map['g2-candidate']['action'])
         self.assertEqual('archived', result_map['g2-transaction']['action'])
-        self.assertEqual('repaired', result_map['g2-operation-lock']['action'])
+        self.assertEqual('keep', result_map['g2-operation-lock']['action'])
+        self.assertFalse(result_map['g2-operation-lock']['mutated'])
+        self.assertEqual(before_lock_stat.st_ino, lock.stat().st_ino)
+        self.assertEqual(before_lock_stat.st_mtime_ns, lock.stat().st_mtime_ns)
         self.assertTrue(list(self.paths.archive_root.rglob('*candidate.json*')))
         self.assertTrue(list(self.paths.archive_root.rglob('*transaction.json*')))
         self.assertEqual('sentinel-manage-py-never-touch', manage.read_text(encoding='utf-8'))
@@ -244,11 +249,15 @@ class TestPostBoot19RuntimeState(unittest.TestCase):
     def test_autostart_sweep_bom_json_canonicalized_and_unparseable_json_quarantined(self):
         sweep = self.paths.sweep_dir
         sweep.mkdir(parents=True, exist_ok=True)
-        good = sweep / 'last-sweep.json'
+        # The latest preboot report must be archived. Historical files still get BOM repair.
+        latest = sweep / 'last-sweep.json'
+        good = sweep / 'history.json'
         good.write_bytes(b'\xef\xbb\xbf' + json.dumps([{'Component': 'x', 'Status': 'OK'}]).encode('utf-8'))
         broken = sweep / 'broken.json'
         broken.write_bytes(b'{not-json')
-        for path in (good, broken):
+        original = good.read_bytes()
+        latest.write_bytes(original)
+        for path in (good, broken, latest):
             set_mtime(path, PREBOOT)
 
         result = self.mod.run_audit(self.paths, apply=True, boot_time=BOOT, probe_pid=lambda pid: proc(pid))
@@ -257,7 +266,11 @@ class TestPostBoot19RuntimeState(unittest.TestCase):
         self.assertEqual([{'Component': 'x', 'Status': 'OK'}], json.loads(good.read_text(encoding='utf-8')))
         self.assertFalse(broken.exists())
         rows = self.target_map(result)
-        self.assertEqual('repaired', rows['autostart-sweep:last-sweep.json']['action'])
+        self.assertEqual('repaired', rows['autostart-sweep:history.json']['action'])
+        archived = rows['autostart-sweep:last-sweep.json']
+        self.assertEqual('archived', archived['action'])
+        self.assertFalse(latest.exists())
+        self.assertEqual(original, Path(archived['archivePath']).read_bytes())
         self.assertEqual('quarantined', rows['autostart-sweep:broken.json']['action'])
 
     def test_receipt_uses_schema_and_never_contains_process_command_lines(self):

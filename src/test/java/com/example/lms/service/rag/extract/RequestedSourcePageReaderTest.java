@@ -22,6 +22,29 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class RequestedSourcePageReaderTest {
     @Test
+    void versionedMethodSelectsPublisherDetailBeforeTheSummaryIsClipped() throws IOException {
+        String query = "Java 17 Stream.toList()가 돌려준 객체의 변경 제약을 공식 문서에서 확인해 줘.";
+        var url = URI.create("https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html");
+        var source = RequestedSourceUrl.verificationSource(query);
+        assertNotNull(source);
+        assertTrue(source.matches(url.toString()));
+        String detail = RequestedSourceUrl.requestedDetail(url, query);
+        assertEquals("toList()", detail);
+        var page = "<main>" + "x".repeat(13000) + "<section class='detail' id='toList()'>"
+                + "<div class='member-signature'><span class='element-name'>toList</span></div>"
+                + "<div class='block'>Synthetic declaration.</div></section></main>";
+        var reader = htmlFixture(page, true);
+        assertTrue(reader.read(url, 2000, detail).passage().contains("Synthetic declaration."));
+        assertEquals("count()", RequestedSourceUrl.requestedDetail(url, query.replace("toList", "count")));
+        assertNull(RequestedSourceUrl.verificationSource(query + " Java 21과 비교해."));
+        assertNull(RequestedSourceUrl.verificationSource(query + " IntStream.sum()도 확인해."));
+        assertNull(RequestedSourceUrl.verificationSource(query.replace("Stream", "ThirdPartyStream")));
+        assertNull(RequestedSourceUrl.verificationSource(query.replace("공식 문서", "메모")));
+        assertNull(RequestedSourceUrl.verificationSource(query + " https://example.org/"));
+        assertNotNull(RequestedSourceUrl.verificationSource(query.replace("Stream.toList", "IntStream.sum")));
+    }
+
+    @Test
     void directReadSelectsOnlyTheRequestedClassAndAffirmativeSingleLocator() {
         URI source = URI.create("https://docs.example.org/api/List.html");
         String question = source + " 이 문서의 List.copyOf 설명을 직접 읽어 줘.";
@@ -31,6 +54,30 @@ class RequestedSourcePageReaderTest {
         assertNull(RequestedSourceUrl.fromQuery(question.replace("읽어 줘", "읽지 마세요")));
         assertNull(RequestedSourceUrl.fromQuery(source + " 이 문서의 List.copyOf 설명을 언급했어요."));
         assertNull(RequestedSourceUrl.fromQuery(question + " https://docs.example.org/api/Set.html"));
+    }
+
+    @Test
+    void explicitSignatureMustIdentifyOneVisibleDeclarationBeforeClipping() throws IOException {
+        URI source = URI.create("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/Deque.html");
+        String detail = "<section class='detail' id='offerLast(E)'><div class='member-signature'>"
+                + "<span class='element-name'>offerLast</span></div><div class='block'>Appends once.</div></section>";
+        String data = "<main>Summary for offerLast() " + "x".repeat(13000) + detail + "</main>";
+        String question = " 이 공식 문서에서 Deque.offerLast의 반환값을 확인해 줘.";
+        String missing = RequestedSourceUrl.requestedDetail(source, source + "#offerLast()" + question);
+        assertEquals("offerLast()", missing);
+        assertNull(htmlFixture(data, false).read(source, 1000, missing).passage());
+        String exact = RequestedSourceUrl.requestedDetail(source, source + "#offerLast%28E%29" + question);
+        assertEquals("offerLast(E)", exact);
+        assertEquals("offerLast", RequestedSourceUrl.requestedDetail(source, source + question));
+        assertNull(htmlFixture(data.replace("<main>", "<main hidden>"), false)
+                .read(source, 1000, "offerLast(E)").passage());
+        assertNull(htmlFixture(data.replace(detail, detail + detail), false)
+                .read(source, 1000, "offerLast(E)").passage());
+        var overloaded = data.replace(detail, detail + detail.replace("Last(E)", "Last()").replace("once", "twice"));
+        assertEquals("offerLast Appends once.",
+                htmlFixture(overloaded, true).read(source, 1000, exact).passage());
+        assertNull(fixture(200, "text/plain", "offerLast(E) returns true", new AtomicReference<>())
+                .read(source, 1000, "offerLast(E)").passage());
     }
 
     @Test

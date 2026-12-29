@@ -40,6 +40,147 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class AttributionNaturalQueryTest {
+    @Test
+    void compactAttachmentQuestionKeepsOperationAndDiscardsOnlyLayout() {
+        var local = List.of(Document.from("반복 요청을 받은 대기열에 같은 원소가 이미 포함된 경우 다시 추가하면 대기열은 그대로 유지되며 offer의 결과는 false이다.",
+                Metadata.from(Map.of("source", "attachment",
+                        "sourceId", "attachment:00000000-0000-0000-0000-000000000004",
+                        "sourceRevision", 1L, "displayName", "queue.txt",
+                        "documentRole", "reference", "locator", "line 1"))));
+        String q = "검색 없이 첨부 파일만 보고, 처음 원소 수가 0인 대기열에 같은 값을 두 번 넣은 뒤 두 번째 offer의 반환값과 최종 원소 개수를 알려 줘. "
+                + "result=값, total=숫자 형식(단위 없이 정수로 표기) 한 줄과 출처 표시를 남겨 줘.";
+        assertEquals(1, serviceWithThreshold(0.20).promoteForPromptDetailed(q, List.of(), List.of(), local,
+                QueryDomain.GENERAL, false, true).evidence().size());
+    }
+
+    @Test
+    void unversionedJavaMethodCanSelectTheBaselineButNotOverrideTheRequestedScope() {
+        String query = "Java 공식 문서에서 Stream.toList()의 결과에 원소를 추가해도 되는지 출처와 함께 설명해 줘.";
+        var source = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(query);
+        org.junit.jupiter.api.Assertions.assertNotNull(source);
+        assertTrue(source.matches("https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html"));
+        for (String other : List.of("Stream.toList() official API", "Java 최신 버전 Stream.toList() 공식 문서",
+                "Java Stream.toList() and List.add() official API", "Java Stream.toList() official API for version 21",
+                "Java Stream.toList() 공식 문서 두 개를 비교해 줘.",
+                "공식 Java Stream.toList() 문서, 오라클 제외하고 알려 줘.",
+                "Official Java Stream.toList() documentation except Oracle.")) {
+            assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(other), other);
+        }
+    }
+
+    @Test
+    void fetchedApiDeclarationSurvivesOnlyWithTheSelectedPublisherAndEdition() {
+        String question = "Java 17 Stream.toList()가 돌려준 객체의 변경 제약을 공식 문서에서 확인해 줘.";
+        String page = "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html";
+        String body = "toList default List<T> toList() The returned List is unmodifiable.";
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        TraceStore.put("web.origin.fetchOutcome", "FETCHED");
+        TraceStore.putInternal("web.origin.boundLocator", com.example.lms.util.HashUtil.sha256(page));
+        var admitted = service.promoteForPromptDetailed(question, List.of(webDoc(page, body)),
+                List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertEquals(1, admitted.webCandidateCount());
+        assertEquals(1, admitted.webCitableLocatorCount());
+        assertEquals(List.of(page), admitted.evidence().stream().map(RagEvidenceMetadata::source).toList());
+        var missing = service.promoteForPromptDetailed(question,
+                List.of(Content.from(TextSegment.from(body))), List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertEquals(0, missing.webCitableLocatorCount());
+        assertEquals(RagEvidenceAttributionService.PromotionReason.NO_CITABLE_LOCATOR, missing.reason());
+        assertTrue(missing.evidence().isEmpty());
+        for (String other : List.of(page.replace("/17/", "/21/"), page.replace("Stream.html", "IntStream.html"),
+                "https://docs.oracle.com/javase/specs/jls/se17/html/jls-4.html")) {
+            var rejected = service.promoteForPromptDetailed(question, List.of(webDoc(other, body)),
+                    List.of(), List.of(), QueryDomain.GENERAL, false);
+            assertTrue(rejected.evidence().isEmpty());
+        }
+    }
+
+    @Test
+    void qualifiedMethodStillIdentifiesItsOwnerWhenTheReturnTypeIsNamed() {
+        String q = "Java 17 Stream.toList()가 반환하는 List는 수정 가능한지 공식 문서에서 확인해 줘.";
+        var source = com.example.lms.service.rag.extract.RequestedSourceUrl.verificationSource(q);
+        org.junit.jupiter.api.Assertions.assertNotNull(source);
+        assertEquals("/en/java/javase/17/docs/api/java.base/java/util/stream/Stream.html", source.path());
+        assertEquals("toList()", com.example.lms.service.rag.extract.RequestedSourceUrl.requestedDetail(
+                java.net.URI.create("https://" + source.host() + source.path()), q));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + " List.add()와 비교"));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(
+                "Java 17 Stream.toList()와 List의 공식 API를 비교해 줘."));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(
+                "Java 17 Stream.toList()가 반환하는 List.add()의 공식 API"));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + " Java 21과 비교"));
+    }
+
+    @Test
+    void aSecondEditionOrComparisonKeepsTheMultiDocumentRoute() {
+        String q = "Java 17 Stream.toList() returns a List. ";
+        var single = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + "Check the official API for JDK 17.");
+        org.junit.jupiter.api.Assertions.assertNotNull(single);
+        for (String suffix : List.of("Check the official API for JDK 21.", "Compare their official API contracts.",
+                "Check the official API for JDK 17.0.2.")) {
+            assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + suffix));
+        }
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(
+                "Java 17.0.2 Stream.toList() official API"));
+    }
+
+    @Test
+    void fetchedMethodNeedsTheSelectedEditionAndAnActualMethodExcerpt() {
+        String q = "Java 21 TreeSet에서 중복 값을 허용하는지 공식 API 근거로 알려 줘.";
+        String url = "https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/TreeSet.html";
+        var one = List.of(webDoc(url, "add public boolean add(E e) Adds the specified element if not already present."));
+        TraceStore.put("rag.dynamic.route", "LITE_RAG");
+        TraceStore.put("web.origin.fetchOutcome", "FETCHED");
+        TraceStore.putInternal("web.origin.boundLocator", com.example.lms.util.HashUtil.sha256(url));
+        assertEquals(1, service.promoteForPromptDetailed(q, one, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().size());
+        assertTrue(service.promoteForPromptDetailed(q, List.of(webDoc(url, "remove public boolean remove(Object o)")),
+                List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+        TraceStore.putInternal("web.origin.boundLocator", com.example.lms.util.HashUtil.sha256(url + "/wrong"));
+        assertTrue(service.promoteForPromptDetailed(q, one, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().isEmpty());
+    }
+
+    @Test
+    void attachmentOutputLabelsAreSeparateFromTheFactsBeingRequested() {
+        var local = List.of(Document.from("장치에서 같은 신호를 다시 보내면 push의 결과는 false이고 대기열은 그대로이다.",
+                Metadata.from(Map.of("source", "attachment",
+                        "sourceId", "attachment:00000000-0000-0000-0000-000000000003",
+                        "sourceRevision", 1L, "displayName", "queue.txt",
+                        "documentRole", "reference", "locator", "line 1"))));
+        String q = "검색 없이 첨부 파일만 보고, 같은 신호를 두 번 보내면 push의 결과와 대기열 길이를 알려 줘. "
+                + "flag=값, length=숫자 형식(단위 없이 정수로 표기) 한 줄과 출처 표시를 남겨 줘.";
+        var gate = serviceWithThreshold(0.30);
+        assertEquals(1, gate.promoteForPromptDetailed(q, List.of(), List.of(), local,
+                QueryDomain.GENERAL, false, true).evidence().size());
+        assertTrue(gate.promoteForPromptDetailed(q.replace("같은 신호를 두 번 보내면 push의 결과와 대기열 길이",
+                "냉각 장치 출하 날짜별 공장별 일련번호"), List.of(), List.of(), local,
+                QueryDomain.GENERAL, false, true).evidence().isEmpty());
+    }
+
+    @Test
+    void singleNormativePageRespectsExplicitRequirementsAndAutomaticPlanDefaults() {
+        String q = "Java 21 ArrayDeque 공식 API 문서에서 null 허용 여부를 확인해 줘.";
+        var one = List.of(webDoc("https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/ArrayDeque.html",
+                "Java 21 ArrayDeque 공식 API 문서. Null elements are prohibited."));
+        var guard = GuardContext.defaultContext();
+        var plans = new PlanHintApplier(new DefaultResourceLoader());
+        plans.applyToGuardContext(plans.load("safe"), guard);
+        GuardContextHolder.set(guard);
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+        assertEquals(2, guard.getMinCitations());
+        assertEquals(1, service.promoteForPromptDetailed(q, one, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().size());
+        assertTrue(service.promoteForPromptDetailed(q + " 독립 출처 두 곳으로 교차 검증해 줘.",
+                one, List.of(), List.of(), QueryDomain.GENERAL, false).evidence().isEmpty());
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", false);
+        assertTrue(service.promoteForPromptDetailed(q, one, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().isEmpty());
+        TraceStore.putInternal("chat.plan.autoSelectedDefault", true);
+        guard.setMinCitations(2);
+        assertTrue(service.promoteForPromptDetailed(q, one, List.of(), List.of(),
+                QueryDomain.GENERAL, false).evidence().isEmpty());
+    }
+
     private RagEvidenceAttributionService service;
 
     @BeforeEach
@@ -483,6 +624,31 @@ class AttributionNaturalQueryTest {
                 List.of(), List.of(), QueryDomain.GENERAL, false);
 
         assertEquals(List.of(), result.evidence());
+    }
+
+    @Test
+    void officialApiClassRequiresSingleEditionAndExactOracleLocation() {
+        String q = "Java 17 HashSet은 중복을 허용하나요? Oracle Java 17 공식 API 문서를 찾아 주세요.";
+        String url = "https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/HashSet.html";
+        var source = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q);
+        org.junit.jupiter.api.Assertions.assertNotNull(source);
+        assertTrue(source.matches(url + "#add(E)"));
+        assertFalse(source.matches(url.replace("/17/", "/21/")));
+        assertFalse(source.matches(url.replace("HashSet", "TreeSet")));
+        assertFalse(source.matches(url.replace("oracle.com", "oracle.com.example.org")));
+        assertFalse(source.matches(url.replace("https:", "http:")));
+        assertFalse(source.matches(url.replace("docs.oracle.com", "user@docs.oracle.com")));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + " Java 21과 비교"));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(q + " ArrayList도 비교"));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource("Java 17 HashSet 예시"));
+        assertEquals(null, com.example.lms.util.QueryTypeHeuristics.javaOfficialSource("Java 17 HashSet API 사용 예시"));
+        var list = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource("Oracle JDK 21 java.util.ArrayList API documentation");
+        org.junit.jupiter.api.Assertions.assertNotNull(list);
+        assertTrue(list.matches(url.replace("HashSet", "ArrayList").replace("/17/", "/21/")));
+        requireTwoSources();
+        var one = List.of(webDoc(url, "Java 17 HashSet API 문서의 중복 원소와 추가 규칙"));
+        var held = service.promoteForPromptDetailed(q, one, List.of(), List.of(), QueryDomain.GENERAL, false);
+        assertTrue(held.evidence().isEmpty());
     }
 
     @Test

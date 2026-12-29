@@ -11,19 +11,22 @@ description: "Use when starting or coordinating a Meta Ray-Ban Display RAG webap
 
 | 현재 작업 | 사용할 역할 |
 |---|---|
-| E0 접수, 중단된 작업, 다음 단계, 누락·오래된 기록 | [demo1-meta-display-resume](../demo1-meta-display-resume/SKILL.md) |
-| E1 요청/응답 처리, E2 카드·입력·focus 구현이나 client 결함 | [demo1-meta-display-sync-client](../demo1-meta-display-sync-client/SKILL.md) |
+| E0 접수, 중단된 작업, 누락·오래된 기록 | [작업별 체크포인트](../demo1-session-state-checkpoint/SKILL.md)에서 기존 실행과 다음 단계 대조 |
+| E1 요청/응답 처리, E2 카드·입력·focus 구현이나 client 결함 | 아래 공통 경계와 운영 계약에 따라 실제 요청과 UI 상태를 대응 |
 | Display 서버 켜기, Ollama 자동 시작, 시작 전 필수 서비스 진단 | [demo1-meta-display-verification](../demo1-meta-display-verification/SKILL.md)의 서버 시작 절차 |
 | E3 실제 Spring sync/세션, E4 공식 Simulator, 완료 증거 판단 | [demo1-meta-display-verification](../demo1-meta-display-verification/SKILL.md) |
-| 브라우저에서 핵심 동선·실패 경로를 반복 재현하고 최소 수정·회귀 확인 | [실제 검증 역할](../demo1-meta-display-verification/SKILL.md)의 [browser-repair 절차](../demo1-meta-display-browser-repair/SKILL.md) |
-| Fold 안경 표시 설정: 전사/힌트 유지, 페이지 간격, **힌트 생성 주기**(20s hold · 2.5s quiet · 10s cooldown · 180s force는 기본값) | [demo1-meta-display-simple-caption](../demo1-meta-display-simple-caption/SKILL.md) — 기존 `#lens-display`에 연결·저장·복원. resume이 아님. YAML 초 단위는 고정 계약이 아니다 |
+| 브라우저에서 핵심 동선·실패 경로를 반복 재현하고 최소 수정·회귀 확인 | [실제 검증 역할](../demo1-meta-display-verification/SKILL.md)에서 같은 빌드의 실패 증거 재사용 |
+| Fold 안경 표시 설정, 전사·힌트 유지, 페이지 간격, 힌트 생성 주기 | [렌즈 설정](#demo1-meta-display-simple-caption) |
 
 이미 단계가 명확한 요청은 해당 역할로 바로 들어간다. 처음 여러 단계가 섞인 요청은 resume로 현재 상태를 확인한 뒤 다음 역할로 이어간다. 같은 selector 결과와 근거를 재사용하고 세 역할이 동일한 심사를 반복하지 않는다. E1/E2의 집중 검증은 구현 역할에 포함된다.
+
+### demo1-meta-display-simple-caption
+기존 `#lens-display`와 `LensDisplayPrefs`에서 저장한 전사·힌트 유지 시간, 페이지 전환 간격과 생성 주기를 다시 읽고 실제 표시와 비교한다. 20s hold, 2.5s quiet, 10s cooldown, 180s force는 기본값이다. 렌즈에는 대화와 짧은 힌트만 남긴다. 마이크·제어는 Fold에 둔다. 변경 전후 600×600 렌더와 시각 검사를 보존한다.
 
 ## 공통 경계
 
 - 현재 사용자 요청과 기존 source-owner gate가 소스 변경을 소유한다. 이미 승인된 구현은 최소 패치·집중 검증·rollback까지 이어가며 같은 지시나 승인을 다시 요구하지 않는다. 분석/상태/스킬 준비 요청은 그 범위를 지킨다.
-- 현재 계약은 [source-contract.md](references/source-contract.md), 단계 기록은 [continuation-contract.md](references/continuation-contract.md), 실행 대상은 [작업서](../../../agent-prompts/meta_rayban_display_sync_v1_20260912.md)를 공유한다. 실제로 필요한 항목만 읽는다.
+- 기존 작업의 체크포인트와 [작업서](../../../agent-prompts/meta_rayban_display_sync_v1_20260912.md)에서 현재 단계에 해당하는 계약과 증거만 대조한다.
 - 기존 `/api/chat/sync`, DTO, cookie 소유권, PromptBuilder, SSE와 source guard를 재사용한다. 새 BFF/API/provider/debugger/watcher 또는 중복 승인 절차를 만들지 않는다. 내부 모순은 같은 증거에서 반증하고 해당 경계만 고친다.
 - 대상은 Meta Ray-Ban Display다. 화면 없는 Gen1/Gen2, DAT raw mic/camera, 공개 HTTPS·기기 구매는 이 첫 client 작업의 자동 후속 범위가 아니다.
 - 자동 선택은 Desktop 실행 증명이 아니다. Notebook은 supporting-only이며 E0 접수는 실제 Desktop의 기존 canonical intake를 따른다. selector가 권한을 만들거나 새 patch를 실행하지 않는다.
@@ -41,4 +44,4 @@ description: "Use when starting or coordinating a Meta Ray-Ban Display RAG webap
 
 반증 사례: 단순 다음 단계 조회에서 client를 수정하거나, client 구현마다 세 역할에 같은 fixture를 반복시키거나, 600×600 preview만으로 E4 완료를 주장하면 역할 선택을 수정한다.
 
-- 브라우저로 /chat을 시험할 때 모델 선택은 `demo1-codex-browser-agent` / `demo1-test-model-policy`를 따른다.
+- 브라우저에서 /chat을 시험할 때 [모델 선택 정책](../demo1-test-model-policy/SKILL.md)을 따른다.

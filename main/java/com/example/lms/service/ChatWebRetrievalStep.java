@@ -14,6 +14,7 @@ import com.example.lms.service.guard.PIISanitizer;
 import com.example.lms.service.rag.SelfAskSearchBudget;
 import com.example.lms.search.TraceStore;
 import com.example.lms.search.provider.HybridWebSearchProvider;
+import com.example.lms.gptsearch.decision.ConstraintRoutingResolver;
 import com.example.lms.gptsearch.decision.DynamicRagRoutePolicy.DynamicRagRoute;
 import com.example.lms.nlp.QueryIntentSignals;
 import com.example.lms.util.HashUtil;
@@ -57,6 +58,9 @@ final class ChatWebRetrievalStep {
             var guard = GuardContextHolder.get();
             String original = guard == null || guard.getUserQuery() == null || guard.getUserQuery().isBlank()
                     ? request.query() : guard.getUserQuery();
+            if (ConstraintRoutingResolver.hasExplicitWebSearchProhibition(original)
+                    || (request.metadata() != null && "OFF".equalsIgnoreCase(
+                            Objects.toString(request.metadata().get("searchMode"), "")))) return List.of();
             var source = RequestedSourceUrl.fromQuery(original);
             if (request.approvedEvidence() == null && request.hints() != null && request.hints().isAllowWeb()
                     && !request.lowBudget() && !request.hints().isStrikeMode() && !request.hints().isBypassMode()
@@ -67,7 +71,22 @@ final class ChatWebRetrievalStep {
                     Object outcome = TraceStore.get("web.origin.fetchOutcome");
                     if (List.of("NOT_FOUND", "AUTH_OR_ACCESS", "RATE_LIMIT", "POLICY_BLOCKED").contains(
                             Objects.toString(outcome, ""))) return List.of();
-                } else if (!request.hints().isWebRateLimited() && WebSearchRetriever.requestsOfficialDocument(original)) {
+                } else if (!request.hints().isWebRateLimited() && !WebSearchRetriever.hasTerminalProviderReceipt()
+                        && !original.contains("://") && QueryRiskClassifier.classify(original, null) != RiskBand.HIGH) {
+                    // A single versioned API type resolves to a publisher URL without a search-engine guess.
+                    var api = com.example.lms.util.QueryTypeHeuristics.javaOfficialSource(original);
+                    if (api != null && !api.sections() && api.path().contains("/docs/api/")) {
+                        var uri = java.net.URI.create("https://" + api.host() + api.path());
+                        var document = standard.fetchUserSelectedDocument(uri, documentBudget(request), request.metadata(), original);
+                        if (document != null) return List.of(document);
+                        if (WebSearchRetriever.hasTerminalProviderReceipt() || List.of("AUTH_OR_ACCESS", "RATE_LIMIT",
+                                "POLICY_BLOCKED").contains(Objects.toString(TraceStore.get("web.origin.fetchOutcome"), ""))) {
+                            return List.of();
+                        }
+                    }
+                }
+                if (source == null && !request.hints().isWebRateLimited() && !WebSearchRetriever.hasTerminalProviderReceipt()
+                        && WebSearchRetriever.requestsOfficialDocument(original)) {
                     var document = standard.fetchRequestedOfficialDocument(original, documentBudget(request), request.metadata());
                     if (document != null) return List.of(document);
                 }
@@ -304,7 +323,7 @@ final class ChatWebRetrievalStep {
                 || logicalQuery(alternate).equals(logicalQuery(prefetchQuery))
                 || !SearchQueryConstraints.preserves(request.query(), alternate)
                 || !SearchQueryConstraints.preserves(primaryQuery, alternate)
-                || NoEvidenceChatFallback.isExplicitNoAdditionalSearch(request.query())
+                || ConstraintRoutingResolver.hasExplicitWebSearchProhibition(request.query())
                 || PIISanitizer.containsPrivateData(request.query()) || PIISanitizer.containsPrivateData(alternate)) {
             TraceStore.put("rag.dynamic.comparisonGapSearch", "query_constraints");
             return prefetched;

@@ -987,6 +987,29 @@ for (const change of ["owner", "session", "user"]) {
   });
 }
 
+for (const catalogFirst of [false, true]) {
+  test(`AUTO reload uses the current catalog default for an unlisted display value, catalog first=${catalogFirst}`, async () => {
+    const ui = firstSessionHarness({ source: "user", model: "id-2" });
+    walk(ui.select).find(node => node.tag === "option").value = "model-8";
+    ui.select.value = "model-8";
+    ui.session.setItem("chat.currentSessionId", "7");
+    Object.defineProperty(ui.select, "options", { get: () => walk(ui.select).filter(node => node.tag === "option") });
+    Object.assign(ui.context, { state: { currentSessionId: 7 }, normalizeSessionIdValue: String, restoredSessionHydrationGeneration: 1 });
+    bindStoredModelRestore(ui);
+    const picker = createPicker(ui.doc, {
+      fetch: async () => jsonResponse([row(2), row(8, { defaultChoice: true })]),
+      storage: ui.storage, sessionStorage: ui.session, autostart: false
+    });
+    if (catalogFirst) await picker.refresh(false);
+    ui.context.applyRestoredSessionSettings({ id: 7, settings: { model: "llmrouter.auto", modelSelectionMode: "auto" } });
+    if (!catalogFirst) await picker.refresh(false);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui.select.value, "id-8");
+    assert.equal(ui.mode.value, "auto");
+    assert.equal(ui.context.chatModelCatalogReady, true);
+  });
+}
+
 for (const [mode, catalogFirst, placeholder] of [
   ["strict", true, false], ["strict", false, false], ["strict", false, true],
   ["preferred", true, false], ["preferred", true, true]

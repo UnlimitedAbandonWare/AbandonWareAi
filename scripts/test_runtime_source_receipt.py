@@ -138,6 +138,42 @@ class RuntimeSourceReceiptTest(unittest.TestCase):
         self.assertEqual(row["stages"]["running"]["classpathClass"]["equal"], False)
         self.assertEqual(row["verdict"], "CLASSPATH_MISMATCH")
 
+    def test_executable_jar_requires_matching_outer_and_nested_classes(self):
+        from zipfile import ZipFile
+        java_rel = "main/java/com/example/Foo.java"
+        src = self.root / java_rel
+        src.parent.mkdir(parents=True)
+        src.write_bytes(b"class Foo { class Inner {} }")
+        os.utime(src, (SRC_S, SRC_S))
+        base = self.root / "build/classes/java/main/com/example"
+        base.mkdir(parents=True)
+        for name, data in (("Foo", b"outer"), ("Foo$Inner", b"inner")):
+            cls = base / (name + ".class")
+            cls.write_bytes(data)
+            os.utime(cls, (BUILT_S, BUILT_S))
+        jar = self.root / "app.jar"
+        for outer, inner, expected in ((b"outer", b"inner", "MATCH"),
+                                       (b"outer", b"old", "CLASSPATH_MISMATCH"),
+                                       (b"outer", None, "CLASSPATH_MISMATCH"),
+                                       (b"old", b"inner", "CLASSPATH_MISMATCH"),
+                                       (None, None, "UNKNOWN")):
+            with self.subTest(outer=outer, inner=inner):
+                prefix = "BOOT-INF/classes/com/example/Foo"
+                with ZipFile(jar, "w") as z:
+                    if outer:
+                        z.writestr(prefix + ".class", outer)
+                    if inner:
+                        z.writestr(prefix + "$Inner.class", inner)
+                    z.writestr(prefix + "Other.class", b"ignore")
+                row = self.build(sources=[java_rel], listener_probe=lambda port:
+                                 self.listener('java -jar "%s"' % jar))["files"][0]
+                self.assertEqual(row["verdict"], expected)
+                if expected == "MATCH":
+                    proof = row["stages"]["built"]["runtimeJarEntry"]
+                    self.assertEqual(proof["entry"], prefix + ".class")
+                    self.assertEqual(proof["nested"]["Foo$Inner.class"],
+                                     hashlib.sha256(b"inner").hexdigest())
+
     def test_i_classpath_absent_is_unknown(self):
         cmd = ('java -cp "%s\\fakecp\\resources\\main;%s\\build\\classes\\java\\main" '
                'com.example.lms.LmsApplication' % (self.root, self.root))
@@ -157,6 +193,12 @@ class RuntimeSourceReceiptTest(unittest.TestCase):
         self.assertEqual(row["stages"]["running"]["status"], "unknown")
         self.assertEqual(row["stages"]["running"]["reason"], "multiple_listeners")
         self.assertEqual(row["verdict"], "UNKNOWN")
+
+    def test_path_shaped_secret_is_dropped_before_property_split(self):
+        tokens = rsr.extract_path_tokens(
+            'java -Dapi.key=private/discard.jar --token other/hidden.jar '
+            '@.env @conf/auth.json https://invalid.example/path -cp build/classes/java/main')
+        self.assertEqual(tokens, ['build/classes/java/main'])
 
     def test_f_receipt_never_stores_raw_commandline(self):
         secret = "SECRETNINE99"

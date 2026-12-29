@@ -49,7 +49,7 @@
       "C:/Users/nninn/AppData/Local/Ollama/Start-OllamaUnifiedEndpoints.ps1",
       "-Ports"
     ],
-    "ollamaExecutable": "C:/Users/nninn/AppData/Local/Programs/Ollama/ollama.exe",
+    "ollamaExecutable": "E:/Ollama/program/ollama.exe",
     "modelsRoot": "E:/models",
     "workingDirectory": "C:/Users/nninn/AppData/Local/Ollama"
   },

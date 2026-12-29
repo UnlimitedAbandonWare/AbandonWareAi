@@ -893,7 +893,7 @@ public class WebSearchRetriever implements ContentRetriever {
         if (Thread.currentThread().isInterrupted()
                 || TraceStore.putIfAbsent("web.origin.started", true) != null) return null;
         int timeout = (int) Math.min(remainingMs, 2_500L);
-        String member = com.example.lms.service.rag.extract.RequestedSourceUrl.requestedMember(source, question);
+        String member = com.example.lms.service.rag.extract.RequestedSourceUrl.requestedDetail(source, question);
         var page = member == null ? pageScraper.fetchRequestedPage(source, timeout)
                 : pageScraper.fetchRequestedPage(source, timeout, member);
         com.example.lms.service.chat.ChatRunExecutionContext.throwIfCancelled();

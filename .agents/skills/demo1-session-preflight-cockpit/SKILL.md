@@ -1,11 +1,13 @@
 ---
 name: demo1-session-preflight-cockpit
-description: "Use at Codex/Desktop session or task start — ONE fast read-only call merging vibe_preflight + agent_scope_lease who + dot_tool_pick + vibe_cockpit + memsync status · 세션 시작 통합 프리플라이트"
+description: "여러 단계의 개발을 시작할 때 도구·리스·동기화 상태를 함께 확인한다. 단순 질문, 단일 문서 수정, 기존 실행 상태만 조회할 때는 생략한다."
 ---
 
 # 세션 시작 통합 프리플라이트 (turn-start cockpit)
 
-세션/태스크 시작의 5종 점검(vibe_preflight, vibe_cockpit, `agent_scope_lease.py who`, dot_tool_pick, memsync/checkpoint 확인)을 **한 번의 읽기 전용 호출**로 합친다. 통상 1초 내외. 기본 출력은 `--compact`(≤25행)이며, Codex/Sol/Code-Mode 표준 시작 호출에는 `--for-codemode`(≤900B 다이제스트)를 명시한다.
+현재 턴의 훅 또는 필수 진입 검사에서 같은 요청·루트·담당·대상·입력 지문의 결과를 받았다면 해당 항목은 재사용한다. 경로 없는 훅의 리스 건수로 파일 충돌을 판정할 수 없다. 새 요청, 재개, 대상·소유자·후보 변경 시 영향받은 항목을 다시 확인한다.
+
+여러 항목이 비면 아래 호출에 필요한 `--target`을 포함한다. `--ask`가 이미 도구를 선택하므로 같은 조건으로 picker를 다시 호출하지 않는다. 단일 누락은 해당 조회만 한다. 훅 추천은 본문 로드나 실행 증거가 아니다. 쓰기·빌드 직전 소유권과 원본 지문 검사는 유지한다.
 
 ## 사용법 (토큰 다이어트 표준 호출)
 
@@ -24,7 +26,7 @@ python -B scripts\codex_turn_start_cli.py --ask "<작업 한 줄>" --for-codemod
 - 각 체크는 `ok|warn|skip` + `reason`으로만 보고. 종료 코드 0=리포트 생성, 2=인자 오류뿐.
 - `dvm=`/`devin-model`은 관리 모델과 공급자 대기 상태를 표시한다. 표준 `swe-2-1-max`는 실행 계정의 Free 자격을 별도로 확인한다. 쿨다운은 현재 공급자 상태에 따라 대기하고 타 모델이나 유료 모델로 자동 전환하지 않는다.
 - `ctxPack.check`: `FRESH`(재사용) · `STALE`/`MISSING`(`--refresh-if-stale` 또는 `--write`) · `UNKNOWN`(`python -B scripts/build_codex_context_pack.py --digest`로 상태 먼저 판정).
-- `diet=` 토큰 다이어트 힌트가 다음 행동(쿨다운 라우팅, `devin_sub_wait`, `--write`, `--digest`, batch read)을 이미 제시 — 그대로 따른다.
+- `diet=`는 다음 행동의 후보만 제시한다. 읽기 전용 요청에서 갱신·배정으로 넘어가지 않는다.
 - `spring=` 행이 출력되면 Spring/Gradle/포트 사이클 작업으로 감지된 것이므로 `--help` 재탐색 없이 `python -B scripts\codex_triage_cli.py spring <plan|freshness|port-owner|diagnose|cycle-dry-run>` 통합 명령을 바로 사용한다.
 - `stamina:` / `modelStamina` 행은 활성 모델(`gpt-6.3-astra` 지휘·위임/동적 스태미나 vs `gpt-6.2-sol` 풀로드 vs 미식별 추정 금지)을 자동 반영한다. `SessionStart` 및 `UserPromptSubmit` 훅이 매 턴 1197B 예산 내에서 이를 갱신한다(`scripts/codex_model_stamina_policy.py`).
 - `targetDecision.allowed=false`면 `agent_scope_lease.py check --path <t>`로 autoflow 계획 확인 후 claim 명시 실행.

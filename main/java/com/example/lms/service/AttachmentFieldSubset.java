@@ -10,7 +10,8 @@ import java.util.regex.Pattern;
 /** Finds exact attachment excerpts for narrowly structured attachment-only requests. */
 final class AttachmentFieldSubset {
     private static final String NO_SEARCH_ATTACHMENT =
-            "(?:외부|웹|인터넷)\\h*검색\\h*없이\\h+첨부(?:\\h*(?:파일|문서|자료))?에서(?:만)?";
+            "(?:(?:외부|웹|인터넷)\\h*)?검색\\h*없이\\h+첨부(?:\\h*(?:파일|문서|자료|메모))?"
+                    + "(?:에서(?:만)?|만\\h+(?:보고|참고해서))";
     private static final String MISSING_FIELD_INSTRUCTION =
             "(?:\\h*(?:적혀\\h*있지\\h*않은|기재되지\\h*않은|없는)\\h*항목은\\h*"
                     + "(?:없다고|미기재라고)\\h*(?:말해|적어|알려)\\h*(?:줘|주세요)[.?!]?)?";

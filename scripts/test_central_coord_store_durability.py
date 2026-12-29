@@ -171,6 +171,7 @@ def test_kill_mid_write_preserves_previous_main(tmp_path):
 def test_zero_filled_correct_length_main_is_rejected_without_backup(tmp_path):
     store = coord.Store(tmp_path / "coord")
     good_bytes = _seed_baseline(store)
+    (store.dir / "state.json.bak").unlink(missing_ok=True)
     store.state_path.write_bytes(b"\x00" * len(good_bytes))
     assert len(store.state_path.read_bytes()) == len(good_bytes)
     with pytest.raises(coord.CoordError, match="state-corrupt"):
@@ -194,10 +195,6 @@ def test_save_after_corrupt_main_never_overwrites_good_backup(tmp_path):
     assert backup_path.read_bytes() == backup_bytes
 
 
-@pytest.mark.xfail(
-    reason="current Store.load raises state-corrupt and has no good-backup recovery path",
-    strict=False,
-)
 def test_zero_filled_main_recovers_good_backup_without_clobbering_it(tmp_path):
     store = coord.Store(tmp_path / "coord")
     backup_path, backup_bytes = _seed_zero_filled_main(store)
@@ -206,10 +203,6 @@ def test_zero_filled_main_recovers_good_backup_without_clobbering_it(tmp_path):
     assert backup_path.read_bytes() == backup_bytes
 
 
-@pytest.mark.xfail(
-    reason="current Store.save performs write_text then os.replace without flush/fsync",
-    strict=False,
-)
 def test_save_fsyncs_new_state_before_atomic_replace(tmp_path, monkeypatch):
     store = coord.Store(tmp_path / "coord")
     store.dir.mkdir(parents=True)
@@ -238,3 +231,62 @@ def test_save_fsyncs_new_state_before_atomic_replace(tmp_path, monkeypatch):
 @pytest.mark.skip(reason="true power loss cannot be reproduced in-process; zero-fill model is tested instead")
 def test_true_power_loss_not_reproducible_in_process():
     pass
+
+def test_current_backup_restores_under_writer_lock_only(tmp_path):
+    store = coord.Store(tmp_path / "coord")
+    _seed_baseline(store)
+    store.save(_doc("latest"))
+    good = store.state_path.read_bytes()
+    assert (store.dir / "state.json.bak").read_bytes() == good
+    store.state_path.write_bytes(b"{")
+    with store.mutex(read_only=True):
+        assert store.load()["claims"][0]["worker"] == "latest"
+    assert store.state_path.read_bytes() == b"{"
+    with store.mutex():
+        assert store.load()["claims"][0]["worker"] == "latest"
+    assert store.state_path.read_bytes() == good
+    assert (store.dir / "state.json.bak").read_bytes() == good
+
+
+@pytest.mark.parametrize("body", [b"{}", b"[]", b"not json", b'{"claims":[null]}'])
+def test_unproven_or_malformed_backup_never_authorizes_a_recovery(tmp_path, body):
+    store = coord.Store(tmp_path / "coord")
+    backup, _ = _seed_zero_filled_main(store)
+    backup.write_bytes(body)
+    with store.mutex(), pytest.raises(coord.CoordError, match="state-corrupt"):
+        store.load()
+    assert backup.read_bytes() == body
+
+
+def test_previous_generation_cannot_resurrect_an_old_writer(tmp_path):
+    store = coord.Store(tmp_path / "coord")
+    first = _seed_baseline(store)
+    store.save(_doc("successor"))
+    (store.dir / "state.json.bak").write_bytes(first)
+    store.state_path.write_bytes(b"\x00")
+    with store.mutex(), pytest.raises(coord.CoordError, match="state-corrupt"):
+        store.load()
+    assert store.state_path.read_bytes() == b"\x00"
+
+
+def test_no_fallback_to_empty_state_after_loss_of_committed_files(tmp_path):
+    store = coord.Store(tmp_path / "coord")
+    _seed_baseline(store)
+    store.state_path.unlink()
+    with store.mutex():
+        assert store.load()["claims"][0]["worker"] == "baseline-good"
+    assert store.state_path.exists()
+
+
+def test_seed_then_incompatible_schema_never_overwrites_primary(tmp_path):
+    store = coord.Store(tmp_path / "coord")
+    original = _seed_baseline(store)
+    store.backup_path.unlink(missing_ok=True)
+    store.digest_path.unlink(missing_ok=True)
+    store.seed_backup()
+    assert original == store._read(store.state_path) == store._read(store.backup_path)
+    future = b'{"schemaVersion":"future","claims":[]}'
+    store.state_path.write_bytes(future)
+    with store.mutex(), pytest.raises(coord.CoordError, match="state-corrupt"):
+        store.load()
+    assert store.state_path.read_bytes() == future

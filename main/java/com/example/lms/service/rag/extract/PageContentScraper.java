@@ -451,8 +451,10 @@ public class PageContentScraper {
     }
 
     static String extractBodyText(Document doc, String member) {
+        int parameters = member == null ? -1 : member.indexOf('(');
+        boolean exactDeclaration = parameters > 0;
         if (doc.body() == null) {
-            return doc.text();
+            return exactDeclaration ? "" : doc.text();
         }
         // Remove inherited complementary/hidden status before selecting a semantic root.
         var page = doc.clone();
@@ -463,18 +465,20 @@ public class PageContentScraper {
         var selected = articles.size() == 1 ? articles.first() : main;
         // No unambiguous semantic body: retain the existing unstructured-page fallback.
         if (selected == null || selected.text().isBlank()) {
-            return doc.text();
+            return exactDeclaration ? "" : doc.text();
         }
         // Match detail markup after visibility filtering, before the reader's code-point limit.
         // A summary link or an ambiguous overload cannot identify a single declaration.
         if (member != null) {
+            String name = exactDeclaration ? member.substring(0, parameters) : member;
             var details = selected.select("section.detail[id]").stream()
-                    .filter(section -> section.id().startsWith(member + "("))
-                    .filter(section -> member.equals(section.select(".member-signature .element-name").text()))
+                    .filter(section -> exactDeclaration ? member.equals(section.id()) : section.id().startsWith(name + "("))
+                    .filter(section -> name.equals(section.select(".member-signature .element-name").text()))
                     .limit(2).toList();
             if (details.size() == 1 && details.get(0).selectFirst(".block") != null) {
                 return details.get(0).text();
             }
+            if (exactDeclaration) return "";
         }
         // Article headers retain title/date/qualifiers; the fetched document stays untouched.
         if (selected.select("table").isEmpty()) {

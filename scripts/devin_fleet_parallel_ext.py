@@ -23,6 +23,7 @@ from devin_fleet_legacy_finalize import (  # noqa: E402,F401 - preserve client i
 import devin_offload_cli as offload  # noqa: E402
 import devin_fleet_orchestrate as fleet  # noqa: E402
 import devin_fleet_progress as progress  # noqa: E402
+from devin_orch_router import read_only_reference, reuse_bound_result_dirs  # noqa: E402
 import devin_fleet_rebalancer as rebalancer  # noqa: E402
 import devin_fleet_supervisor_helper as sup_helper  # noqa: E402
 import devin_sol_evidence_packet as sep  # noqa: E402
@@ -170,24 +171,30 @@ def status_delta(workers, by_id):
     return {"allTerminal": 0 < counts["total"] == counts["terminal"],
             "counts": counts, "changed": rows}
 
-def _result_row(rid, devin_sub):
+def _result_row(rid, devin_sub, batch=None):
     """One `devin_sub result <rid>` row; never raises."""
     try:
-        res = fleet.run_devin_sub(["result", rid], devin_sub)
+        res = (fleet.run_devin_sub(["result", rid], devin_sub) if batch is None else
+               batch.get(rid, {"ok": False, "reason": "missing_or_duplicate_result"}))
     except Exception as exc:
         res = {"ok": False,
                "reason": "result_exc:%s" % type(exc).__name__}
-    rj = res.get("result_json") or {}
+    rj = res["result_json"] if isinstance(res.get("result_json"), dict) else {}
     files = [str(f.get("path") if isinstance(f, dict) else f)
              for f in (rj.get("changedFiles") or [])][:12]
-    return {"run_id": rid, "ok": bool(res.get("ok")),
-            "state": res.get("state"), "accepted": res.get("accepted"),
+    accepted = res.get("accepted") if isinstance(res.get("accepted"), bool) else None
+    if batch is not None and accepted is True:
+        accepted = (res.get("ok") is True and res.get("state") == "DONE"
+                    and res.get("acceptanceStatus") == "PASS" and rj.get("status") in ("DONE", "PASS"))
+    return {"run_id": rid, "ok": res.get("ok") is True,
+            "state": res.get("state"), "accepted": accepted,
             "acceptanceStatus": res.get("acceptanceStatus"),
             "status": rj.get("status"),
             "summary": str(rj.get("summary") or "")[:160],
             "result_dir": (res.get("result_dir") or res.get("run_dir")
                            or res.get("resultDir")),
-            "changedFiles": files, "reason": res.get("reason")}
+            "changedFiles": files, "reason": res.get("reason"),
+            "reference": read_only_reference(res, rj)}
 
 def publish_runtime_completion(worker, store, devin_sub):
     detail = publish_runtime_completion_detail(worker, store, devin_sub)
@@ -197,23 +204,32 @@ def publish_runtime_completion(worker, store, devin_sub):
         worker["verifyEnqueueStatus"] = detail["status"]
     return bool(detail.get("ok"))
 
-def collect_results(run_ids, devin_sub=None, cap=MAX_PARALLEL):
+def collect_results(run_ids, devin_sub=None, cap=MAX_PARALLEL, *, workers=(), repo_root="."):
     """Fetch result artifacts and fill missing paths with one passive batch status."""
-    ids, seen = [], set()
-    for rid in run_ids:
-        if rid not in seen:
-            ids.append(rid)
-            if rid:
-                seen.add(rid)
-    rows = _pool(lambda rid: _result_row(rid, devin_sub), ids, cap)
-    unresolved = [r for r in rows if r["status"] and not r["result_dir"]]
+    ids = list(dict.fromkeys(run_ids))
+    if any(isinstance(rid, str) and progress.RUN_ID.fullmatch(rid) for rid in ids):
+        # Share one passive snapshot. Never replay a failed batch as individual requests.
+        try:
+            reply = fleet.run_devin_sub(["result", "--max-chars", "0", *progress.run_id_args(ids)], devin_sub)
+        except Exception as exc:
+            reply = {"ok": False, "reason": "result_exc:%s" % type(exc).__name__}
+        if reply.get("ok") is True and isinstance(reply.get("results"), list):
+            batch = progress.exact_rows(reply["results"], set(ids))
+        else:
+            batch = dict.fromkeys(ids, {"ok": False, "reason": reply.get("reason") or "batch_result_failed"})
+        rows = [_result_row(rid, devin_sub, batch) for rid in ids]
+        reuse_bound_result_dirs(rows, workers, repo_root)
+    else:
+        rows = _pool(lambda rid: _result_row(rid, devin_sub), ids, cap)
+    unresolved = [r for r in rows if r["ok"] and r["state"] in offload.TERMINAL_STATES
+                  and r["status"] and not r["result_dir"]]
     if unresolved:
         _, status = fleet._status_batch([r["run_id"] for r in unresolved], devin_sub)
         for row in unresolved:
             row["result_dir"] = status.get(row["run_id"], {}).get("result_dir")
     term = offload.TERMINAL_STATES
     return {"ok": bool(rows) and all(r["ok"] for r in rows),
-            "allAccepted": bool(rows) and all(r["accepted"] for r in rows),
+            "allAccepted": bool(rows) and all(r["accepted"] is True for r in rows),
             "allTerminal": bool(rows) and all(r["state"] in term
                                               for r in rows),
             "runs": rows}
@@ -241,7 +257,7 @@ def _rollup_row(w, run, build, repo_root, out_dir):
            "accepted": run.get("accepted"),
            "acceptanceStatus": run.get("acceptanceStatus"),
            "summary": run.get("summary"),
-           "changedFiles": run.get("changedFiles") or []}
+           "changedFiles": run.get("changedFiles") or [], "reference": run.get("reference")}
     rd = run.get("result_dir")
     if not rd:
         return row
@@ -262,7 +278,7 @@ def evidence_rollup(workers, devin_sub=None, repo_root=".", out_dir=None,
     """Batch result and evidence-packet rollup; packet failures degrade."""
     workers = list(workers)
     ids = [w.get("run_id") for w in workers if w.get("run_id")]
-    collect = collect or collect_results(ids, devin_sub, cap)
+    collect = collect or collect_results(ids, devin_sub, cap, workers=workers, repo_root=repo_root)
     by_id = {r["run_id"]: r for r in collect.get("runs") or []}
     build = packet_builder or sep.build_packet
     rows = _pool(lambda w: _rollup_row(w, by_id.get(w.get("run_id"), {})
