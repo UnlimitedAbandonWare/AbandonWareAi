@@ -1,0 +1,44 @@
+{
+  "schemaVersion": "awx.orchestra-signal.v1",
+  "fromTask": "memory-prompt-sync",
+  "toTask": null,
+  "fromChat": null,
+  "lastCheckpoint": null,
+  "ownedChanges": [],
+  "smokeUsed": 0,
+  "restartUsed": 0,
+  "openItems": [],
+  "askOnceAnswers": [],
+  "findings": [],
+  "atUtc": "2026-11-30T04:44:36.724806+00:00",
+  "parentId": null,
+  "from": "gptpro",
+  "kind": "verify-finding",
+  "lane": null,
+  "priority": "P2",
+  "evidenceTier": "보고됨",
+  "summary": "event=source_verified; commit=43848544624907800827477d9ec9875b8b2fc217; prompt=AW-PROMPT-20261130-2; input=4e3e719342ae302222956a1344d7d62694382ebd504fde62be2dbc3da13f00fd",
+  "notes": "{\"branch\":\"codex/owned-runtime-browser-restart\",\"event\":\"source_verified\",\"files\":[{\"blob_sha\":\"0fd038546cf97ea9f744abfd6c6fdecc4eab5472\",\"path\":\"docs/tri-agent-context/README.md\"},{\"blob_sha\":\"2d1de6b6653ab2f50c287db6db1322b4c4e64d39\",\"path\":\"llms.txt\"},{\"blob_sha\":\"33aa943e2018cb2ac1dc859b2daa6bcb0e029c64\",\"path\":\"scripts/git_branch_context.py\"},{\"blob_sha\":\"8328d70ab78d044dd036d4ea6851ff70caa5b2a1\",\"path\":\"scripts/grok_to_agy_memory_bridge.py\"},{\"blob_sha\":\"9399c126cdc4b43f8086219007ba2ee033ef7518\",\"path\":\"scripts/grokbot_memory_primer.py\"},{\"blob_sha\":\"ab1af0d542a6a8311e1e5230fddda713da4fc5d8\",\"path\":\"scripts/orchestra_signal.py\"}],\"origin\":\"gptpro\",\"prompt_hashes\":{\"ChatGPT_Pro\":\"162e455dfd33fc5dfff591d658a467834af0d8d64f46cce645ada955cc1e7177\",\"Codex\":\"21c42a801958f3c0c0c4a1233e31609f66f54698338fc97bfd1f6d8d01d51ca7\",\"UnlimitedAbandon\":\"c68917ec8dbe85cba870e7171445ad7d587b3d58c4660c83e49b55f3071ec03b\"},\"prompt_revision\":\"AW-PROMPT-20261130-2\",\"repository\":\"UnlimitedAbandonWare/AbandonWareAi\",\"source_commit\":\"43848544624907800827477d9ec9875b8b2fc217\",\"verification\":\"static_only\"}",
+  "files": [
+    "docs/tri-agent-context/README.md",
+    "llms.txt",
+    "scripts/git_branch_context.py",
+    "scripts/grok_to_agy_memory_bridge.py",
+    "scripts/grokbot_memory_primer.py",
+    "scripts/orchestra_signal.py"
+  ],
+  "budget": {
+    "liveCalls": 0,
+    "restarts": 0
+  },
+  "budgetUsed": {
+    "liveCalls": 0,
+    "restarts": 0
+  },
+  "status": "new",
+  "pasteFile": null,
+  "atKst": "2026-11-30 13:44 KST",
+  "children": [],
+  "roundtrips": 0,
+  "id": "b7b80d7a5392"
+}
