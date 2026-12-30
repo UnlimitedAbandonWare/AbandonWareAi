@@ -25,6 +25,7 @@ Use this skill when working in **Gemini 4 Carbon (High)** (or Carbon planner + H
      - **T3 (`T3_HYBRID_SLIM`)**: 3–6 files — `SOL 6.2 x2` (1 architect + 1 independent verifier) + `Devin 3..6`.
      - **T4 (`T4_CHALLENGER_CAMPAIGN`)**: Large multi-domain campaigns — `SOL 6.2 x5` (`sol-1..4` + independent `sol-5`) + `Devin <=20` dynamic DAG waves (`agy_fleet_validate` + `agy_fleet_launch`).
    - **Hydrogen (`HYDROGEN_ORCHESTRATOR`, `--model hydrogen`)**:
+     - **Adaptive direct-first**: For clear reversible `<= 2`-file edits, pass `--bounded-direct` (`H1_HYDROGEN_HIGH_DIRECT`, selective `Extra` once on 1st failure, pivot to SOL on 2nd failure) and follow [agy-hydrogen-execution](../agy-hydrogen-execution/SKILL.md).
      - **H0 (`H0_HYDROGEN_REUSE_ONLY`)**: `DIRECT_REUSE` trace hit — reuse verified artifact without direct compute.
      - **H1 (`H1_HYDROGEN_DELEGATED_MICRO`)**: `<=2` files — delegate directly to `Devin (1..2)` + optional `SOL 6.2 (1)` (`directWorkAllowed=False`, `summaryOnlyContext=True`, `32 KiB` budget).
      - **H2 (`H2_HYDROGEN_SOL_DESIGN_DEVIN_EXEC`)**: 3–6 files — `SOL 6.2 x2` + `Devin 3..10`.
