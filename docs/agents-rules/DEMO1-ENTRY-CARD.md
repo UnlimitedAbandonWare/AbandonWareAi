@@ -6,7 +6,7 @@
 - Intent: `data/agent-intents/BOARD.md` 읽고 `python -B scripts/orch/intent/intent.py declare --agent "<me>" --session-id "<task-id>" --brief "<brief-file>" --topic "<topic>"` → `check` → `heartbeat`(≤30분) → 종료 시 `done --output "<output-path>"` (SESSION-INTENT L6-16). exit 0/1/2, WARN≠PASS.
 - Preflight: `python -B scripts/agent_preflight.py --root .` (GUARD-COMMON L4). 경로/재시도 브레이크 `agent_work_guard.py check`.
 - Bus: `python -B scripts/awx_device_bus.py start` — registry ref + inbox 확인 (SHARED-RESOURCES L4).
-- Ledger(파일 변경 작업만): STATUS 읽기 → `work_journal.py open|note|close` → 변경 전 `codex_work_checkpoint.py` preimage → 변경 후 실검증 기록 (WORK-LEDGER L4-7).
+- Ledger(파일 변경 작업만): STATUS 읽기 → `work_journal.py open|note|close` → 변경 전 `codex_work_checkpoint.py` preimage → 변경 후 실검증 기록 (WORK-LEDGER L4-7). `TOOL_FIX`·체크포인트·단위 테스트 PASS는 해당 검사 범위로만 보고하며, `PRODUCT_FIX` DONE은 변경이 반영된 live 18180 수락 증거가 있을 때만 사용한다 (`DEMO1-PRODUCT-SURFACE-POLICY.md` §4·§7).
 - Plan: 3단계 이상이면 첫 도구 호출 전 `update_plan` 3~7단계; 단계마다 상태 갱신; 스킬은 INDEX.md에서 이름으로 골라 SKILL.md 1개씩만, 재독 금지(압축 후만 1회 허용); 마지막 메시지 첫 줄 `RESULT: PASS|PARTIAL|BLOCKED — …` (PLAN-SKILL-START L6-12).
 - Port: 병렬 서버는 `scripts/agent_port_lease.py`(`Agent-Port.bat`)로 acquire→start→health→verify→stop→release; `--owner`/`--session` 필수 (PORT-LEASE L4).
 - Commit(소유 경로 판정 후 1회): `python -B scripts/agent_git_vibe_commit.py --repo . --path "<owned-path>" --message-file "<message-file>"` 단일 진입점만 (GIT-LOCAL-FIRST L8, GUARD-COMMON L7).
